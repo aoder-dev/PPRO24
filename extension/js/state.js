@@ -115,6 +115,25 @@
     return n;
   }
 
+  /**
+   * Fills assignments from the characters the host read off the Main (Cut)
+   * markers. A cut that already has characters keeps them: local edits win, so
+   * a re-scan never undoes work done in the panel.
+   */
+  function restoreFromMarkers(assignments, cuts) {
+    var out = {};
+    Object.keys(assignments || {}).forEach(function (k) { out[k] = assignments[k]; });
+    var restored = 0;
+    (cuts || []).forEach(function (cut) {
+      var fromMarkers = cut.markerCharacters || [];
+      if (!fromMarkers.length) return;
+      if ((out[cut.index] || []).length) return;
+      out[cut.index] = fromMarkers.slice();
+      restored++;
+    });
+    return { assignments: out, restored: restored };
+  }
+
   /** Character -> ordered cut list (chronological by start). */
   function buildPlan(cuts, assignments) {
     var byChar = {};
@@ -139,6 +158,7 @@
     formatSequenceName: formatSequenceName,
     effectiveCharacters: effectiveCharacters,
     makeAssignments: makeAssignments,
+    restoreFromMarkers: restoreFromMarkers,
     assignedCount: assignedCount,
     buildPlan: buildPlan
   };

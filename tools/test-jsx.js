@@ -767,6 +767,24 @@ console.log('\nPanel modules (timecode.js, state.js)');
     store[S.STORAGE_KEY] = JSON.stringify({ characters: ['Lilith', 7, null] });
     assert.deepStrictEqual(Array.from(S.load().characters), ['Lilith']);
   });
+  ok('restores marker characters only where the panel has none', () => {
+    const cuts = [
+      { index: 1, markerCharacters: ['Lilith'] },
+      { index: 2, markerCharacters: ['Lilith', 'Cinderella'] },
+      { index: 3, markerCharacters: [] }
+    ];
+    const res = S.restoreFromMarkers({ 2: ['Priscilla'] }, cuts);
+    assert.strictEqual(res.restored, 1);
+    assert.deepStrictEqual(Array.from(res.assignments[1]), ['Lilith']);
+    assert.deepStrictEqual(Array.from(res.assignments[2]), ['Priscilla']);
+    assert.strictEqual(res.assignments[3], undefined);
+  });
+  ok('leaves assignments untouched when no cut carries markers', () => {
+    const res = S.restoreFromMarkers({ 1: ['Lilith'] }, [{ index: 1 }, { index: 2 }]);
+    assert.strictEqual(res.restored, 0);
+    assert.deepStrictEqual(Array.from(res.assignments[1]), ['Lilith']);
+    assert.deepStrictEqual(Object.keys(res.assignments), ['1']);
+  });
 }
 
 /* ── 11. CEP shim ────────────────────────────────────────────────────── */
@@ -810,7 +828,7 @@ console.log('\nCEP shim');
   });
 }
 
-/* ── 11. marker write-back ──────────────────────────────────────────── */
+/* ── 12. marker write-back ──────────────────────────────────────────── */
 console.log('\nMarker write-back');
 {
   const project = makeProject();
@@ -894,6 +912,64 @@ console.log('\nMarker write-back');
     const bad = invoke(ctx, 'writeMarkers', { sequenceId: 'nope', cuts: payload });
     assert.strictEqual(bad.ok, false);
     assert.match(bad.error, /No Main \(Cut\) sequence/);
+  });
+}
+
+/* ── 13. marker read-back on scan ───────────────────────────────────── */
+console.log('\nMarker read-back');
+{
+  const project = makeProject();
+  const source = buildSourceSequence(project);
+  // One orphan of ours, and a marker from another tool.
+  source.markers.createMarker(f(95) / TPS).name = 'Char: Nobody';
+  source.markers.createMarker(f(60) / TPS).name = 'Scene 2';
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+
+  invoke(ctx, 'writeMarkers', {
+    sequenceId: 'src',
+    cuts: [
+      { index: 1, start: cuts[0].start, end: cuts[0].end, clipName: cuts[0].clipName, characters: ['Lilith'] },
+      { index: 2, start: cuts[1].start, end: cuts[1].end, clipName: cuts[1].clipName, characters: ['Lilith', 'Cinderella'] }
+    ]
+  });
+
+  const res = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' });
+  ok('attaches the marker characters to each cut', () => {
+    assert.strictEqual(res.ok, true, res.error);
+    assert.deepStrictEqual(Array.from(res.data.cuts[0].markerCharacters), ['Lilith']);
+    assert.deepStrictEqual(Array.from(res.data.cuts[1].markerCharacters), ['Lilith', 'Cinderella']);
+    assert.deepStrictEqual(Array.from(res.data.cuts[2].markerCharacters), []);
+  });
+  ok('reports what it read and what did not line up with a cut', () => {
+    assert.strictEqual(res.data.markers.prefix, 'Char: ');
+    assert.strictEqual(res.data.markers.found, 3);
+    assert.strictEqual(res.data.markers.applied, 2);
+    assert.strictEqual(res.data.markers.orphaned, 1);
+    assert.match(res.data.warnings.join(' '), /1 marker\(s\) with the prefix/);
+  });
+  ok('ignores markers under a different prefix', () => {
+    const other = invoke(ctx, 'scanSequence', {
+      sequenceId: 'src', videoTrackIndex: 0, mode: 'clips', prefix: 'SPB '
+    });
+    assert.strictEqual(other.data.markers.found, 0);
+    assert.strictEqual(other.data.cuts[0].markerCharacters, undefined);
+  });
+  ok('parses marker names, including the (unassigned) placeholder', () => {
+    assert.deepStrictEqual(Array.from(ctx.spbMarkerCharacters('Char: Lilith, Cinderella', 'Char: ')), ['Lilith', 'Cinderella']);
+    assert.deepStrictEqual(Array.from(ctx.spbMarkerCharacters('Char: (unassigned)', 'Char: ')), []);
+    assert.deepStrictEqual(Array.from(ctx.spbMarkerCharacters('Char: Lilith, , Lilith', 'Char: ')), ['Lilith']);
+    assert.deepStrictEqual(Array.from(ctx.spbMarkerCharacters('Scene 3', 'Char: ')), []);
+  });
+  ok('survives a marker scan with no markers at all', () => {
+    const plain = makeProject();
+    buildSourceSequence(plain);
+    const clean = loadHost(plain);
+    const out = invoke(clean, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' });
+    assert.strictEqual(out.ok, true, out.error);
+    assert.strictEqual(out.data.markers.found, 0);
+    assert.strictEqual(out.data.markers.applied, 0);
+    assert.strictEqual(out.data.cuts[0].markerCharacters, undefined);
   });
 }
 

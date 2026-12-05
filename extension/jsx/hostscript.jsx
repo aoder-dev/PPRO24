@@ -1121,6 +1121,74 @@ function spbCreateMarker(markers, ticks, name, comments, colorIndex) {
     return marker;
 }
 
+function spbListHas(list, value) {
+    for (var i = 0; i < list.length; i++) { if (list[i] === value) { return true; } }
+    return false;
+}
+
+/**
+ * "Char: Lilith, Cinderella" -> ['Lilith', 'Cinderella'].
+ * The "(unassigned)" placeholder written when a build cannot delete markers
+ * means "no characters".
+ */
+function spbMarkerCharacters(name, prefix) {
+    var out = [], parts, i, part;
+    if (!spbStartsWith(String(name), prefix)) { return out; }
+    var rest = spbTrim(String(name).substring(prefix.length));
+    if (!rest || rest.indexOf('(unassigned)') === 0) { return out; }
+    parts = rest.split(',');
+    for (i = 0; i < parts.length; i++) {
+        part = spbTrim(parts[i]);
+        if (part && !spbListHas(out, part)) { out.push(part); }
+    }
+    return out;
+}
+
+/**
+ * Reads the panel's own markers off the Main (Cut) and hands every cut the
+ * character list that sits at its start, so the panel can restore the
+ * labelling when a project is reopened (no JSON export needed).
+ */
+function spbAttachMarkerCharacters(sequence, cuts, prefix, fps) {
+    var out = { prefix: prefix, found: 0, applied: 0, orphaned: 0 };
+    var markers = null;
+    try { markers = sequence.markers; } catch (e) { markers = null; }
+    if (!markers) { return out; }
+
+    var tol = Math.max(1, Math.round(spbFrameTicks(fps) / 2));
+    var n = spbMarkerCount(markers), i, j, k, marker, own = [], chars, hit;
+
+    for (i = 0; i < n; i++) {
+        marker = spbMarkerAt(markers, i);
+        if (!marker) { continue; }
+        if (!spbStartsWith(spbMarkerName(marker), prefix)) { continue; }
+        own.push({ ticks: spbMarkerStart(marker), name: spbMarkerName(marker) });
+    }
+    out.found = own.length;
+    if (!own.length) { return out; }
+
+    for (i = 0; i < cuts.length; i++) { cuts[i].markerCharacters = []; }
+
+    for (j = 0; j < own.length; j++) {
+        hit = -1;
+        for (i = 0; i < cuts.length; i++) {
+            if (Math.abs(spbTicks(cuts[i].start) - own[j].ticks) <= tol) { hit = i; break; }
+        }
+        if (hit < 0) { out.orphaned++; continue; }
+        chars = spbMarkerCharacters(own[j].name, prefix);
+        for (k = 0; k < chars.length; k++) {
+            if (!spbListHas(cuts[hit].markerCharacters, chars[k])) {
+                cuts[hit].markerCharacters.push(chars[k]);
+            }
+        }
+    }
+
+    for (i = 0; i < cuts.length; i++) {
+        if (cuts[i].markerCharacters.length) { out.applied++; }
+    }
+    return out;
+}
+
 /**
  * Writes the assignment of every cut supplied as a sequence marker on the
  * Main (Cut). Cuts with no characters clear the marker they previously had
@@ -1371,11 +1439,24 @@ function spbApiScanSequence(args) {
         warnings.push(truncated + ' marker segment(s) ran past the end of their clip and were shortened to the media bounds.');
     }
 
+    // Restore path: hand each cut whatever characters its marker carries.
+    var markerInfo = { prefix: spbMarkerPrefix(args.prefix), found: 0, applied: 0, orphaned: 0 };
+    try {
+        markerInfo = spbAttachMarkerCharacters(sequence, cuts, markerInfo.prefix, info.fps);
+    } catch (e4) {
+        warnings.push('Character markers could not be read back: ' + spbMsg(e4));
+    }
+    if (markerInfo.orphaned) {
+        warnings.push(markerInfo.orphaned + ' marker(s) with the prefix "' + markerInfo.prefix +
+            '" sit where no cut starts; they were ignored (re-cut since they were written?).');
+    }
+
     return {
         sequence: info,
         mode: used,
         videoTrackIndex: trackIndex,
         cuts: cuts,
+        markers: markerInfo,
         warnings: warnings
     };
 }

@@ -48,7 +48,7 @@ the CEP DevTools console (`SPBHost.evalScript('$._scenepack.invoke("ping","{}")'
 }
 ```
 
-### `scanSequence` → args `{sequenceId, videoTrackIndex, mode:"auto"|"clips"|"markers"}`
+### `scanSequence` → args `{sequenceId, videoTrackIndex, mode:"auto"|"clips"|"markers", prefix}`
 ```json
 {
   "sequence":{"sequenceId":"…","name":"STEPS_SDR","fps":23.976,"width":1920,"height":1080,
@@ -59,12 +59,28 @@ the CEP DevTools console (`SPBHost.evalScript('$._scenepack.invoke("ping","{}")'
   "cuts":[{"index":1,"start":0,"end":5040000000,"inPoint":0,"outPoint":5040000000,
            "duration":5040000000,"clipName":"STEPS","mediaId":"node-1",
            "mediaName":"STEPS.mov","mediaPath":"/Volumes/X/STEPS.mov",
-           "mediaDuration":840000000000,"truncated":false,"hasAudio":true,"track":"V1"}],
+           "mediaDuration":840000000000,"truncated":false,"hasAudio":true,"track":"V1",
+           "markerCharacters":["Lilith","Cinderella"]}],
+  "markers":{"prefix":"Char: ","found":2,"applied":1,"orphaned":1},
   "warnings":[]
 }
 ```
 All time values are **ticks** (254016000000 per second). `fpsSource` is
 `"fallback"` when the frame rate could not be read (25 is assumed for display).
+
+`markerCharacters` (read-back) is present only when the Main (Cut) carries at
+least one marker under `prefix`; it lists the characters whose marker starts at
+that cut (within half a frame), parsed from `prefix + "A, B"`. The `markers`
+block reports how many prefixed markers were `found`, how many cuts got
+characters (`applied`), and how many markers matched no cut start (`orphaned` —
+normally a sign the sequence was re-cut after the labels were written; those
+markers are reported in `warnings` and left untouched).
+
+The panel merges these into its assignments through
+`SPBState.restoreFromMarkers`, which only fills cuts that currently have **no**
+characters — a re-scan never overwrites in-session edits. That is also why the
+`(unassigned)` placeholder parses to an empty list: it means "this cut was
+deliberately cleared".
 
 ### `validateJob` → args `{sourceSequenceId, characters:[{character, cuts:[…]}], options}`
 Per-character dry run: `valid`, `failed`, `failures[]`, `warnings[]`,

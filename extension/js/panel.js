@@ -241,14 +241,17 @@
     host.call('scanSequence', {
       sequenceId: sequenceId,
       videoTrackIndex: Number($('videoTrackSelect').value || 0),
-      mode: $('detectMode').value
+      mode: $('detectMode').value,
+      prefix: $('markerPrefix').value
     }).then(function (res) {
       var previousCuts = state.cuts;
       var previousAssignments = state.assignments;
       state.source = res.sequence;
       state.cuts = res.cuts;
       state.scanMode = res.mode;
-      state.assignments = remapAssignments(previousCuts, previousAssignments, res.cuts, res.sequence.fps);
+      var remapped = remapAssignments(previousCuts, previousAssignments, res.cuts, res.sequence.fps);
+      var restored = S.restoreFromMarkers(remapped, res.cuts);
+      state.assignments = restored.assignments;
       state.selected = {};
       state.rowLimit = ROW_PAGE;
       settings.sourceSequenceId = sequenceId;
@@ -259,6 +262,14 @@
       log('Scanned ' + res.cuts.length + ' cut(s) from "' + res.sequence.name + '" · V' +
         (res.videoTrackIndex + 1) + ' · ' + res.mode + '.', 'ok');
       (res.warnings || []).forEach(function (w) { log(w, 'warn'); });
+      if (res.markers && res.markers.found) {
+        log('Read ' + res.markers.found + ' marker(s) with prefix "' + res.markers.prefix +
+          '" back off the Main (Cut)' +
+          (restored.restored ? '; characters restored on ' + restored.restored + ' cut(s).' : '.'),
+          res.markers.orphaned ? 'warn' : 'ok');
+      } else if (restored.restored) {
+        log('Characters restored on ' + restored.restored + ' cut(s) from markers.', 'ok');
+      }
       if (res.sequence.fpsSource === 'fallback') {
         log('Frame rate could not be read from the sequence; 25 fps is assumed for timecode display.', 'warn');
       }

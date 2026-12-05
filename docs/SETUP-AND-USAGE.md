@@ -88,8 +88,12 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
      clip in the marker comments. Re-running syncs in place (no duplicates), a
      cut you unassign loses its marker, and **Clear** removes only markers that
      start with the prefix — Scene Edit Detection's own `Scene N` markers stay.
-     The assignments are not read back from markers: JSON/CSV import remains the
-     way to restore a labelling session.
+     Scanning reads those markers back: reopen the project, press **Scan cuts**
+     and every cut with no assignment in the panel takes its characters from its
+     marker — no JSON import needed. Cuts already labelled in the panel keep
+     what they show, so a re-scan never overwrites work in progress; the log
+     says how many cuts were restored, and warns if markers no longer line up
+     with a cut start (the sequence was re-cut after labelling).
 3. **③ Bins & names** — set the root bin, decide on per-character sub-bins and
    the sequence pattern. The preview line shows the exact path:
    `Character Scenepacks / Lilith / Lilith`.
