@@ -74,7 +74,7 @@
   var BUSY_IDS = ['btnScan', 'btnBuild', 'btnValidate', 'btnRefreshSeqs', 'btnUseActive',
     'btnImport', 'btnExportJson', 'btnExportCsv', 'btnSelectAll', 'btnSelectNone', 'btnInvert',
     'btnWriteMarkers', 'btnClearMarkers', 'btnSelfTest', 'btnUndo', 'btnRedo',
-    'btnAssignSelection', 'btnReviewPrev', 'btnReviewNext', 'btnUndoMarkers'];
+    'btnAssignSelection', 'btnReviewPrev', 'btnReviewNext', 'btnUndoMarkers', 'btnExportXml'];
 
   function setBusy(busy) {
     state.busy = busy;
@@ -1422,6 +1422,35 @@
     saveText('scenepack-assignments.csv', buildCsv(), 'csv');
   }
 
+  /**
+   * Final Cut Pro XML of the scanned sequence, written by Premiere itself so
+   * the timeline can be opened in Resolve/FCP without rebuilding by hand.
+   */
+  function exportXml() {
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    var fs = cepFs();
+    if (!fs) {
+      log('File dialogs are not available in this host build, so the XML export needs a path from Premiere.', 'err');
+      return;
+    }
+    var base = state.source ? state.source.name : 'sequence';
+    var dialog = fs.showSaveDialog('Export Final Cut Pro XML', base + '.xml', ['xml']);
+    if (!dialog || dialog.err !== 0 || !dialog.data) {
+      if (dialog && dialog.err) { log('XML export cancelled or failed (code ' + dialog.err + ').', 'warn'); }
+      return;
+    }
+    setBusy(true);
+    setStatus('Exporting Final Cut Pro XML…');
+    host.call('exportXml', { sequenceId: sequenceId, path: dialog.data }).then(function (res) {
+      log('Exported "' + (res.sequenceName || base) + '" to ' + res.path, 'ok');
+      setStatus('XML exported', 'ok');
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('XML export failed', 'err');
+    }).then(function () { setBusy(false); });
+  }
+
   function parseCsv(text) {
     var rows = [], row = [], field = '', inQuotes = false, i, ch;
     for (i = 0; i < text.length; i++) {
@@ -1733,6 +1762,7 @@
     on($('seqSelect'), 'change', updateMarkerUndoButton);
     on($('btnExportJson'), 'click', exportJson);
     on($('btnExportCsv'), 'click', exportCsv);
+    on($('btnExportXml'), 'click', exportXml);
     on($('btnImport'), 'click', importFile);
   }
 

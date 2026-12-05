@@ -1788,6 +1788,45 @@ function spbReadManifest(sequence) {
 }
 
 /** Reads the manifest off a sequence resolved from an id. */
+/**
+ * Writes a Final Cut Pro 7 XML of a built sequence (or of the whole project)
+ * so the timeline can be opened in Resolve/FCP without a manual rebuild.
+ */
+function spbApiExportXml(args) {
+    spbEnsureProject();
+    var path = spbTrim(args.path == null ? '' : String(args.path));
+    if (!path) {
+        throw new Error('No output path was supplied for the XML export.');
+    }
+    if (args.projectWide) {
+        if (typeof app.project.exportFinalCutProXML !== 'function') {
+            throw new Error('This Premiere build does not expose Project.exportFinalCutProXML().');
+        }
+        try { app.project.exportFinalCutProXML(path, 1); } catch (e) {
+            throw new Error('Premiere refused the project XML export: ' + spbMsg(e));
+        }
+        return { mode: 'project', path: path, exported: true };
+    }
+
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No Main (Cut) sequence: nothing is active and the saved sequence is gone. Pick one and refresh.');
+    }
+    if (typeof sequence.exportAsFinalCutProXML !== 'function') {
+        throw new Error('This Premiere build does not expose Sequence.exportAsFinalCutProXML().');
+    }
+    try { sequence.exportAsFinalCutProXML(path); } catch (e2) {
+        throw new Error('Premiere refused the XML export: ' + spbMsg(e2));
+    }
+    return {
+        mode: 'sequence',
+        sequenceId: String(sequence.sequenceID),
+        sequenceName: spbDescribeSequence(sequence).name,
+        path: path,
+        exported: true
+    };
+}
+
 function spbApiReadManifest(args) {
     spbEnsureProject();
     var sequence = spbResolveSequence(args.sequenceId);
@@ -2620,6 +2659,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'getSelection') { data = spbApiGetSelection(args); }
         else if (command === 'auditSource') { data = spbApiAuditSource(args); }
         else if (command === 'readManifest') { data = spbApiReadManifest(args); }
+        else if (command === 'exportXml') { data = spbApiExportXml(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }
         else if (command === 'restoreMarkers') { data = spbApiRestoreMarkers(args); }

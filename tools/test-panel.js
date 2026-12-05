@@ -128,6 +128,16 @@ async function boot(options) {
   };
   window.confirm = () => true;
   window.alert = () => {};
+  if (opts.files) {
+    window.cep = {
+      fs: {
+        showSaveDialog(title, name, types) { return { err: 0, data: '/tmp/' + name }; },
+        showOpenDialog() { return { err: 0, data: [] }; },
+        writeFile() { return { err: 0 }; },
+        readFile() { return { err: 0, data: '' }; }
+      }
+    };
+  }
   ['lib/csinterface-lite.js', 'js/timecode.js', 'js/state.js', 'js/bridge.js', 'js/panel.js'].forEach((file) => {
     window.eval(fs.readFileSync(path.join(ROOT, 'extension', file), 'utf8'));
   });
@@ -741,6 +751,34 @@ async function main() {
       }
     });
     stale.window.close();
+  }
+
+  console.log('\nXML export');
+  {
+    const app = await boot({
+      files: true,
+      onEval: (script) => (script.indexOf('exportXml') >= 0
+        ? JSON.stringify({ ok: true, data: { exported: true, path: '/tmp/STEPS_SDR.xml', sequenceName: 'STEPS_SDR', sequenceId: 'src' } })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    d.getElementById('btnExportXml').click();
+    await settle(app.window, 8);
+    await ok('exports the scanned sequence through the host', () => {
+      if (!app.calls.some((s) => commandOf(s) === 'exportXml')) {
+        throw new Error('the panel never asked the host to export XML');
+      }
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('Exported "STEPS_SDR" to /tmp/STEPS_SDR.xml') < 0) {
+        throw new Error('the export was not logged: ' + text);
+      }
+      if (d.getElementById('status').textContent.indexOf('XML exported') < 0) {
+        throw new Error('the status did not confirm the export');
+      }
+    });
+    app.window.close();
   }
 
   console.log('\n' + checks + ' panel checks passed.');

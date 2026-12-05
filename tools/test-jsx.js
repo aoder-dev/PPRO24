@@ -237,6 +237,9 @@ function makeSequence(name, id, settings) {
     },
     // Documented API: the clips selected in this sequence's Timeline.
     getSelection() { return sequence._selected; },
+    _xmlExport: null,
+    // Documented API: writes a Final Cut Pro 7 XML of this sequence.
+    exportAsFinalCutProXML(path) { sequence._xmlExport = path; return true; },
     // Documented API: the Timeline playhead position, in ticks.
     setPlayerPosition(ticks) { sequence._playerPosition = ticks; return true; },
     getPlayerPosition() { return { ticks: sequence._playerPosition }; },
@@ -336,6 +339,11 @@ function makeProject() {
       return true;
     },
     // Documented API: deletes a sequence (and its project item) from the project.
+    _xmlExport: null,
+    exportFinalCutProXML(path, suppressUI) {
+      project._xmlExport = { path: path, suppressUI: suppressUI };
+      return true;
+    },
     deleteSequence(sequence) {
       const at = sequences.indexOf(sequence);
       if (at < 0) return false;
@@ -1746,6 +1754,47 @@ console.log('\nIncremental rebuild');
     const fresh = validate([{ character: 'Priscilla', cuts }]);
     assert.strictEqual(fresh.data.characters[0].unchanged, false);
     assert.strictEqual(fresh.data.characters[0].manifest, null);
+  });
+}
+
+/* ── 25. Final Cut Pro XML export ───────────────────────────────────── */
+console.log('\nXML export');
+{
+  const project = makeProject();
+  const source = buildSourceSequence(project);
+  const ctx = loadHost(project);
+
+  const res = invoke(ctx, 'exportXml', { sequenceId: 'src', path: '/tmp/STEPS.xml' });
+  ok('asks Premiere to write the sequence XML', () => {
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.data.exported, true);
+    assert.strictEqual(res.data.path, '/tmp/STEPS.xml');
+    assert.strictEqual(res.data.sequenceName, 'STEPS_SDR');
+    assert.strictEqual(source._xmlExport, '/tmp/STEPS.xml');
+  });
+
+  const wide = invoke(ctx, 'exportXml', { path: '/tmp/project.xml', projectWide: true });
+  ok('can export the whole project instead', () => {
+    assert.strictEqual(wide.data.mode, 'project');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(project._xmlExport)),
+      { path: '/tmp/project.xml', suppressUI: 1 });
+  });
+
+  ok('refuses an empty path', () => {
+    const bad = invoke(ctx, 'exportXml', { sequenceId: 'src', path: '   ' });
+    assert.strictEqual(bad.ok, false);
+    assert.match(bad.error, /No output path/);
+  });
+
+  ok('explains a host without the export API', () => {
+    const bare = makeProject();
+    bare.sequences.push(makeSequence('BARE', 'bare', makeSettings(1920, 1080, FPS, 2)));
+    const host2 = loadHost(bare);
+    const seq = bare.sequences.find((s) => s.sequenceID === 'bare');
+    seq.exportAsFinalCutProXML = undefined;
+    const bad = invoke(host2, 'exportXml', { sequenceId: 'bare', path: '/tmp/x.xml' });
+    assert.strictEqual(bad.ok, false);
+    assert.match(bad.error, /does not expose Sequence.exportAsFinalCutProXML/);
   });
 }
 
