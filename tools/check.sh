@@ -11,6 +11,41 @@ STATUS=0
 step() { printf '\n== %s ==\n' "$1"; }
 fail() { printf 'FAIL: %s\n' "$1"; STATUS=1; }
 
+step "Version consistency"
+node - <<'JS'
+const fs = require('fs');
+const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+const host = fs.readFileSync('extension/jsx/hostscript.jsx', 'utf8').match(/var SPB_VERSION = '([^']+)'/);
+const state = fs.readFileSync('extension/js/state.js', 'utf8').match(/var VERSION = '([^']+)'/);
+const csxs = fs.readFileSync('extension/CSXS/manifest.xml', 'utf8');
+const uxp = JSON.parse(fs.readFileSync('extension/uxp/manifest.json', 'utf8'));
+const bundle = csxs.match(/ExtensionBundleVersion="([^"]+)"/);
+const panel = csxs.match(/<Extension [^>]*Version="([^"]+)"/);
+const seen = {
+  'package-lock.json': lock.version,
+  'package-lock.json packages[""]': lock.packages && lock.packages[''] && lock.packages[''].version,
+  'hostscript.jsx SPB_VERSION': host && host[1],
+  'state.js VERSION': state && state[1],
+  'CSXS ExtensionBundleVersion': bundle && bundle[1],
+  'CSXS Extension Version': panel && panel[1],
+  'uxp/manifest.json version': uxp.version
+};
+const bad = Object.keys(seen).filter((k) => seen[k] !== pkg.version);
+if (bad.length) {
+  console.log('  FAIL package.json is ' + pkg.version + ' but ' +
+    bad.map((k) => k + '=' + seen[k]).join(', '));
+  process.exit(1);
+}
+console.log('  ok   every version field reads ' + pkg.version);
+JS
+[ $? -ne 0 ] && fail "version consistency"
+
+step "Shell script syntax"
+for f in tools/*.sh; do
+  if bash -n "$f"; then printf '  ok   %s\n' "$f"; else fail "$f"; fi
+done
+
 step "JavaScript syntax (panel)"
 for f in extension/lib/*.js extension/js/*.js extension/uxp/host-uxp.js; do
   [ -f "$f" ] || continue
@@ -71,6 +106,13 @@ else
   for f in extension/uxp/manifest.json; do
     node -e "JSON.parse(require('fs').readFileSync('$f','utf8'))" && printf '  ok   %s\n' "$f"
   done
+fi
+
+step "Timecode conversion tests (fuzz + drop-frame)"
+if node tools/test-timecode.js; then
+  printf '  ok   tools/test-timecode.js\n'
+else
+  fail "tools/test-timecode.js"
 fi
 
 step "Host logic tests (stubbed Premiere DOM)"

@@ -506,7 +506,7 @@ console.log('\nHost helpers');
   ok('answers ping', () => {
     const res = invoke(ctx, 'ping');
     assert.strictEqual(res.ok, true);
-    assert.strictEqual(res.data.version, '1.3.0');
+    assert.strictEqual(res.data.version, '1.4.0');
     assert.strictEqual(res.data.projectOpen, true);
   });
 }
@@ -929,6 +929,47 @@ console.log('\nPanel modules (timecode.js, state.js)');
     assert.strictEqual(S.loadSession('seq-2', 'fp'), null);
     S.saveSession('seq-1', 'fp', {});
     assert.deepStrictEqual(Object.keys(S.loadSession('seq-1', 'fp').assignments), []);
+  });
+  ok('rejects character names Premiere cannot use as a bin name', () => {
+    const bad = [
+      ['', 'empty'], ['   ', 'empty'], ['Lilith/V2', 'cannot use'], ['a:b', 'cannot use'],
+      ['Lilith.', 'dot or a space'], ['CON', 'device name'], ['nul', 'device name'],
+      ['x'.repeat(S.NAME_MAX + 1), 'longer than']
+    ];
+    bad.forEach(([name, expected]) => {
+      const res = S.validateCharacterName(name);
+      assert.strictEqual(res.ok, false, name + ' should have been rejected');
+      assert.match(res.issue, new RegExp(expected), name + ': ' + res.issue);
+    });
+  });
+  ok('accepts normal names, dots inside a name and non-ASCII', () => {
+    ['Lilith', 'Mr. Robot', 'Zoë', 'Priscilla 2', 'a'.repeat(S.NAME_MAX)].forEach((name) => {
+      const res = S.validateCharacterName(name);
+      assert.strictEqual(res.ok, true, name + ': ' + res.issue);
+    });
+    assert.strictEqual(S.validateCharacterName('  Lilith  ').name, 'Lilith');
+    assert.strictEqual(S.validateCharacterName('Char / One').name, 'Char - One');
+  });
+  ok('lists every unusable name in a roster', () => {
+    const issues = S.characterNameIssues(['Lilith', 'CON', '', 'ok']);
+    assert.strictEqual(issues.length, 2);
+    assert.strictEqual(issues[0].name, 'CON');
+  });
+  ok('merges settings stored on a sequence without inventing values', () => {
+    const base = S.defaults();
+    const merged = S.mergeSettings(base, {
+      namePattern: '{character}_{date}',
+      handlesEnabled: 'yes',           // wrong type, ignored
+      incrementalRebuild: true,
+      unknownSetting: 42,              // unknown key, ignored
+      characters: ['Lilith', 7, '', 'Cinderella']
+    });
+    assert.strictEqual(merged.namePattern, '{character}_{date}');
+    assert.strictEqual(merged.handlesEnabled, false);
+    assert.strictEqual(merged.incrementalRebuild, true);
+    assert.strictEqual(merged.unknownSetting, undefined);
+    assert.deepStrictEqual(Array.from(merged.characters), ['Lilith', 'Cinderella']);
+    assert.deepStrictEqual(Array.from(S.mergeSettings(base, null).characters), []);
   });
   ok('keeps a session per sequence instead of overwriting', () => {
     S.saveSession('seq-A', 'fpA', { 1: ['Lilith'] });
@@ -1953,6 +1994,199 @@ console.log('\nXML export');
     const bad = invoke(host2, 'exportXml', { sequenceId: 'bare', path: '/tmp/x.xml' });
     assert.strictEqual(bad.ok, false);
     assert.match(bad.error, /does not expose Sequence.exportAsFinalCutProXML/);
+  });
+}
+
+/* ── 26. settings stored on the sequence ─────────────────────────────── */
+console.log('\nSettings stored on the sequence');
+{
+  const project = makeProject();
+  const source = buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const markers = () => Array.from(source.markers._list, (m) => m.name);
+
+  const empty = invoke(ctx, 'readSettings', { sequenceId: 'src' });
+  ok('reports no stored settings for a fresh sequence', () => {
+    assert.strictEqual(empty.ok, true, empty.error);
+    assert.strictEqual(empty.data.settings, null);
+  });
+
+  const written = invoke(ctx, 'writeSettings', {
+    sequenceId: 'src',
+    settings: {
+      namePattern: '{character}_{date}', existingPolicy: 'version',
+      incrementalRebuild: true, characters: ['Lilith', 'Cinderella']
+    }
+  });
+  ok('stores the settings and roster on the sequence', () => {
+    assert.strictEqual(written.ok, true, written.error);
+    assert.strictEqual(written.data.saved, true);
+    assert.match(written.data.savedAt, /^\d{4}-\d{2}-\d{2}T/);
+    assert.ok(markers().indexOf('SPB settings') >= 0, 'no SPB settings record: ' + markers().join(', '));
+  });
+
+  const reloaded = loadHost(project);
+  const back = invoke(reloaded, 'readSettings', { sequenceId: 'src' });
+  ok('reads them back after a host reload', () => {
+    assert.strictEqual(back.data.settings.namePattern, '{character}_{date}');
+    assert.deepStrictEqual(Array.from(back.data.settings.characters), ['Lilith', 'Cinderella']);
+    assert.strictEqual(back.data.settings.incrementalRebuild, true);
+    assert.strictEqual(back.data.sequenceName, 'STEPS_SDR');
+  });
+
+  const cleared = invoke(reloaded, 'clearMarkers', { sequenceId: 'src' });
+  ok('a marker clear never touches the settings record', () => {
+    assert.strictEqual(cleared.data.removed, 0);
+    assert.strictEqual(invoke(reloaded, 'readSettings', { sequenceId: 'src' }).data.settings.namePattern, '{character}_{date}');
+  });
+
+  const again = invoke(reloaded, 'writeSettings', { sequenceId: 'src', settings: { namePattern: '{character}' } });
+  ok('updates the record in place instead of adding markers', () => {
+    assert.strictEqual(again.data.saved, true);
+    assert.strictEqual(markers().filter((n) => n === 'SPB settings').length, 1);
+    assert.strictEqual(invoke(reloaded, 'readSettings', { sequenceId: 'src' }).data.settings.namePattern, '{character}');
+  });
+
+  const huge = invoke(reloaded, 'writeSettings', {
+    sequenceId: 'src',
+    settings: { characters: Array.from({ length: 4000 }, (_, i) => 'a-rather-long-character-name-' + i) }
+  });
+  ok('refuses a record that would bloat the marker comment', () => {
+    assert.strictEqual(huge.data.saved, false);
+    assert.strictEqual(huge.data.reason, 'too-large');
+    // The old record is left alone, not half-written.
+    assert.strictEqual(invoke(reloaded, 'readSettings', { sequenceId: 'src' }).data.settings.namePattern, '{character}');
+  });
+
+  ok('refuses to write settings that are not an object', () => {
+    const bad = invoke(reloaded, 'writeSettings', { sequenceId: 'src' });
+    assert.strictEqual(bad.ok, false);
+    assert.match(bad.error, /settings object/);
+  });
+
+  ok('a custom prefix cannot swallow the settings record either', () => {
+    const custom = makeProject();
+    buildSourceSequence(custom);
+    const host2 = loadHost(custom);
+    assert.strictEqual(invoke(host2, 'writeSettings', { sequenceId: 'src', settings: { markerPrefix: 'SPB ' } }).data.saved, true);
+    const wipe = invoke(host2, 'clearMarkers', { sequenceId: 'src', prefix: 'SPB ' });
+    assert.strictEqual(wipe.data.removed, 0);
+    assert.strictEqual(invoke(host2, 'readSettings', { sequenceId: 'src' }).data.settings.markerPrefix, 'SPB ');
+  });
+}
+
+/* ── 27. marker history limits ────────────────────────────────────────── */
+console.log('\nMarker history limits');
+{
+  const project = makeProject();
+  const layout = [];
+  for (let i = 0; i < 600; i++) { layout.push({ start: f(i * 2), frames: 2, in: 0, out: 2 }); }
+  const source = buildSourceSequence(project, { clips: layout });
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  assert.strictEqual(cuts.length, 600);
+
+  const payload = cuts.map((c) => ({
+    index: c.index, start: c.start, end: c.end, clipName: c.clipName,
+    characters: c.index % 2 ? ['Lilith'] : []
+  }));
+  const write = invoke(ctx, 'writeMarkers', { sequenceId: 'src', cuts: payload });
+
+  ok('caps the stored history on a very long sequence', () => {
+    assert.strictEqual(write.ok, true, write.error);
+    assert.strictEqual(write.data.memorySaved, true);
+    // The result describes the whole timeline; only the stored record is capped.
+    assert.strictEqual(write.data.previous.length, 600);
+    assert.strictEqual(write.data.memoryTruncated.previous, 100);
+    assert.match(write.data.warnings.join(' '), /history was capped/);
+    const memory = invoke(ctx, 'readMarkerMemory', { sequenceId: 'src', prefix: 'Char: ' }).data.memory;
+    assert.strictEqual(memory.previous.length, 500);
+    assert.strictEqual(memory.truncated.previous, 100);
+  });
+
+  ok('drops a snapshot that would not fit instead of storing a lossy one', () => {
+    // A second write snapshots all 600 existing markers: too many to keep, and
+    // a partial snapshot would let Undo destroy the markers it left out.
+    const again = invoke(ctx, 'writeMarkers', { sequenceId: 'src', cuts: payload });
+    assert.strictEqual(again.data.memoryTruncated.snapshot, 100);
+    const memory = invoke(ctx, 'readMarkerMemory', { sequenceId: 'src', prefix: 'Char: ' }).data.memory;
+    assert.deepStrictEqual(Array.from(memory.snapshot), []);
+    assert.strictEqual(memory.snapshotComplete, false);
+    assert.match(again.data.warnings.join(' '), /Undo is disabled/);
+  });
+
+  ok('forgets the stored history on request without touching the markers', () => {
+    const before = Array.from(source.markers._list, (m) => m.name).filter((n) => n.indexOf('Char: ') === 0).length;
+    const cleared = invoke(ctx, 'clearMarkerMemory', { sequenceId: 'src', prefix: 'Char: ' });
+    assert.strictEqual(cleared.ok, true, cleared.error);
+    assert.strictEqual(cleared.data.cleared, true);
+    assert.strictEqual(invoke(ctx, 'readMarkerMemory', { sequenceId: 'src', prefix: 'Char: ' }).data.memory, null);
+    assert.strictEqual(Array.from(source.markers._list, (m) => m.name).indexOf('SPB markers'), -1);
+    assert.strictEqual(Array.from(source.markers._list, (m) => m.name).filter((n) => n.indexOf('Char: ') === 0).length, before);
+  });
+
+  ok('reports that there was nothing to forget', () => {
+    const nothing = invoke(ctx, 'clearMarkerMemory', { sequenceId: 'src', prefix: 'Char: ' });
+    assert.strictEqual(nothing.data.cleared, false);
+  });
+}
+
+/* ── 28. plan preview ─────────────────────────────────────────────────── */
+console.log('\nPlan preview');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+
+  const res = invoke(ctx, 'previewPlan', {
+    sourceSequenceId: 'src',
+    characters: [
+      { character: 'Lilith', cuts: cuts.slice(0, 2) },
+      { character: 'Cinderella', cuts: [cuts[2]] }
+    ],
+    options: options
+  });
+  ok('returns one row per cut with the sequence name and insert time', () => {
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.data.totalCuts, 3);
+    assert.strictEqual(res.data.characters.length, 2);
+    const lilith = res.data.characters[0];
+    assert.strictEqual(lilith.sequenceName, 'Lilith');
+    assert.strictEqual(lilith.binPath, 'Character Scenepacks / Lilith');
+    assert.strictEqual(lilith.clipCount, 2);
+    assert.strictEqual(lilith.durationTicks, f(17 + 15));
+    assert.strictEqual(lilith.cuts[0].insertTc, '00:00:00:00');
+    assert.strictEqual(lilith.cuts[1].insertTc, '00:00:00:17');
+    assert.strictEqual(lilith.cuts[0].startTc, '00:00:00:00');
+    assert.strictEqual(lilith.cuts[0].inFrame, 3);
+  });
+
+  ok('creates nothing in the project', () => {
+    assert.strictEqual(project.sequences.length, 1);
+    assert.strictEqual(project.rootItem._children.map((b) => b.name).indexOf('Character Scenepacks'), -1);
+  });
+
+  ok('plans around a cut whose media is gone and reports it', () => {
+    const bad = invoke(ctx, 'previewPlan', {
+      sourceSequenceId: 'src',
+      characters: [{
+        character: 'X',
+        cuts: [Object.assign({}, cuts[0], {
+          mediaId: 'missing-node', mediaPath: '/media/GONE.mov', mediaName: 'GONE.mov'
+        })]
+      }],
+      options: options
+    });
+    assert.strictEqual(bad.data.characters[0].clipCount, 0);
+    assert.strictEqual(bad.data.characters[0].failed, 1);
+    assert.strictEqual(bad.data.totalCuts, 0);
+    assert.match(bad.data.characters[0].failures[0].reason, /not in the project/);
   });
 }
 

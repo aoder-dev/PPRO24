@@ -17,6 +17,7 @@
   var host = window.SPBHost;
 
   var settings = S.load();
+  var PANEL_VERSION = S.VERSION;
   var ROW_PAGE = 250;
 
   var state = {
@@ -32,6 +33,8 @@
     focused: null,         // cutIndex of the keyboard cursor
     reviewCharacter: '',   // '' = every cut, otherwise one character's queue
     rowLimit: ROW_PAGE,
+    hostVersion: '',
+    projectName: '',
     busy: false
   };
 
@@ -51,10 +54,22 @@
 
   function nextFrame() { return new Promise(function (resolve) { setTimeout(resolve, 20); }); }
 
-  function log(message, level) {
+  /**
+   * A log line. Pass a cut index to attach a "Show" button that reveals that
+   * cut in the table, so an audit or a failed insert is one click from the fix
+   * instead of a number to hunt down.
+   */
+  function log(message, level, cutIndex) {
     var body = $('logBody');
     if (!body) { return; }
     var line = mk('div', level ? 'l-' + level : '', '[' + new Date().toLocaleTimeString() + '] ' + message);
+    if (cutIndex !== undefined && cutIndex !== null) {
+      var jump = mk('button', 'log-jump', 'Show');
+      jump.type = 'button';
+      jump.setAttribute('data-cut', String(cutIndex));
+      jump.title = 'Reveal cut #' + cutIndex + ' in the cut table';
+      line.appendChild(jump);
+    }
     body.appendChild(line);
     while (body.childNodes.length > 300) { body.removeChild(body.firstChild); }
     body.scrollTop = body.scrollHeight;
@@ -74,7 +89,8 @@
   var BUSY_IDS = ['btnScan', 'btnBuild', 'btnValidate', 'btnRefreshSeqs', 'btnUseActive',
     'btnImport', 'btnExportJson', 'btnExportCsv', 'btnSelectAll', 'btnSelectNone', 'btnInvert',
     'btnWriteMarkers', 'btnClearMarkers', 'btnSelfTest', 'btnUndo', 'btnRedo',
-    'btnAssignSelection', 'btnReviewPrev', 'btnReviewNext', 'btnUndoMarkers', 'btnExportXml'];
+    'btnAssignSelection', 'btnReviewPrev', 'btnReviewNext', 'btnUndoMarkers', 'btnExportXml',
+    'btnPlanCsv', 'btnDiagnostics', 'btnForgetMarkers'];
 
   function setBusy(busy) {
     state.busy = busy;
@@ -182,7 +198,100 @@
     settings.detectMode = $('detectMode').value;
     settings.videoTrackIndex = Number($('videoTrackSelect').value || 0);
     settings.markerPrefix = $('markerPrefix').value;
+    saveSettings();
+  }
+
+  /* Settings and roster are stored on the sequence as well as in the browser,
+     so a project opened on another machine does not come up with an empty
+     roster and a default naming pattern. */
+  var settingsTimer = null;
+  var settingsPendingFor = '';
+  var settingsLoadedFor = '';
+  var settingsWriteWarned = false;
+
+  function currentSettingsSnapshot() {
+    return {
+      rootBinName: settings.rootBinName,
+      perCharBin: settings.perCharBin,
+      namePattern: settings.namePattern,
+      existingPolicy: settings.existingPolicy,
+      keepPreviousBuild: settings.keepPreviousBuild,
+      incrementalRebuild: settings.incrementalRebuild,
+      placement: settings.placement,
+      audioMode: settings.audioMode,
+      handlesEnabled: settings.handlesEnabled,
+      handleFrames: settings.handleFrames,
+      handlesSceneSafe: settings.handlesSceneSafe,
+      detectMode: settings.detectMode,
+      videoTrackIndex: settings.videoTrackIndex,
+      markerPrefix: settings.markerPrefix,
+      characters: (settings.characters || []).slice()
+    };
+  }
+
+  function saveSettings() {
     S.save(settings);
+    // Remember which sequence the edit belonged to: a write that lands after
+    // the user switched sequences must not overwrite the new one's record.
+    settingsPendingFor = $('seqSelect').value || '';
+    if (settingsTimer) { clearTimeout(settingsTimer); }
+    settingsTimer = setTimeout(function () {
+      settingsTimer = null;
+      writeSequenceSettings();
+    }, 500);
+  }
+
+  function writeSequenceSettings() {
+    var sequenceId = settingsPendingFor || $('seqSelect').value;
+    if (!sequenceId) { return Promise.resolve(null); }
+    if (state.busy) {
+      // Never compete with a scan or a build: the bridge allows one host call
+      // at a time, so a settings write would fail (or make the build fail).
+      if (settingsTimer) { clearTimeout(settingsTimer); }
+      settingsTimer = setTimeout(function () {
+        settingsTimer = null;
+        writeSequenceSettings();
+      }, 800);
+      return Promise.resolve(null);
+    }
+    return host.call('writeSettings', {
+      sequenceId: sequenceId,
+      settings: currentSettingsSnapshot()
+    }).then(function (res) {
+      if (res && res.saved === false && !settingsWriteWarned) {
+        settingsWriteWarned = true;
+        log('Settings could not be stored on the sequence (' + (res.reason || 'refused') +
+          '); they stay in this panel only.', 'warn');
+      }
+      return res;
+    }).catch(function (err) {
+      if (!settingsWriteWarned) {
+        settingsWriteWarned = true;
+        log('Settings were not stored on the sequence: ' + err.message, 'warn');
+      }
+      return null;
+    });
+  }
+
+  function loadSequenceSettings(sequenceId) {
+    if (!sequenceId || sequenceId === settingsLoadedFor) { return Promise.resolve(null); }
+    settingsLoadedFor = sequenceId;
+    return host.call('readSettings', { sequenceId: sequenceId }).then(function (res) {
+      var stored = res && res.settings;
+      if (!stored) { return null; }
+      settings = S.mergeSettings(settings, stored);
+      settings.sourceSequenceId = sequenceId;
+      S.save(settings);
+      syncInputs();
+      renderAll();
+      log('Applied the settings and roster stored on this sequence' +
+        (res.savedAt ? ' (' + String(res.savedAt).slice(0, 10) + ')' : '') + '.', 'ok');
+      return stored;
+    }).catch(function () {
+      // Let a later render retry: the bridge may have been busy.
+      if (settingsLoadedFor === sequenceId) { settingsLoadedFor = ''; }
+      return null;
+    });
   }
 
   /* ── sequences ───────────────────────────────────────────────────────── */
@@ -190,6 +299,7 @@
     return host.call('getSequences', {}).then(function (res) {
       state.sequences = res.sequences || [];
       state.activeSequenceId = res.activeSequenceId || '';
+      state.projectName = res.projectName || '';
       renderSequenceSelect();
       if (!state.sequences.length) { log('This project contains no sequences yet.', 'warn'); }
       return res;
@@ -207,6 +317,8 @@
       var empty = mk('option', '', 'No sequences in project');
       empty.value = '';
       select.appendChild(empty);
+      // Every sequence is gone: the cuts on screen cannot be built any more.
+      if (state.source) { resetScanState(); }
       return;
     }
     state.sequences.forEach(function (seq) {
@@ -217,10 +329,28 @@
     var ids = state.sequences.map(function (s) { return s.sequenceId; });
     if (previous && ids.indexOf(previous) >= 0) { select.value = previous; }
     else if (state.activeSequenceId && ids.indexOf(state.activeSequenceId) >= 0) { select.value = state.activeSequenceId; }
+    // The cuts on screen must belong to the sequence in the picker: building
+    // with another sequence's cuts was possible after a switch.
+    if (state.source && state.source.sequenceId && state.source.sequenceId !== select.value) {
+      resetScanState();
+    }
     renderTrackSelect();
     // Undo marker write is per sequence and stored on it, so pick it back up
-    // whenever the selected sequence changes.
-    loadMarkerMemory(select.value, $('markerPrefix').value);
+    // whenever the selected sequence changes; the same goes for the settings
+    // and roster written to the sequence.
+    loadSequenceRecords(select.value);
+  }
+
+  /*
+   * The bridge runs one host call at a time, so the two per-sequence reads are
+   * chained instead of fired together: a concurrent call would be rejected as
+   * "another host command is already running" and the settings would silently
+   * not apply.
+   */
+  function loadSequenceRecords(sequenceId) {
+    return loadMarkerMemory(sequenceId, $('markerPrefix').value)
+      .catch(function () { return null; })
+      .then(function () { return loadSequenceSettings(sequenceId); });
   }
 
   function renderTrackSelect() {
@@ -257,6 +387,22 @@
       if (names && names.length) { out[cut.index] = names.slice(); }
     });
     return out;
+  }
+
+  /** Drops a scan that belongs to a different sequence than the picker shows. */
+  function resetScanState() {
+    state.source = null;
+    state.cuts = [];
+    state.assignments = {};
+    state.selected = {};
+    state.focused = null;
+    state.scanMode = '';
+    state.fingerprint = '';
+    state.rowLimit = ROW_PAGE;
+    history.past.length = 0;
+    history.future.length = 0;
+    renderAll();
+    updateHistoryButtons();
   }
 
   function scan() {
@@ -301,7 +447,7 @@
       seekLastIndex = null;
       state.rowLimit = ROW_PAGE;
       settings.sourceSequenceId = sequenceId;
-      S.save(settings);
+      saveSettings();
       renderAll();
       setProgress(1, '');
       setStatus(res.cuts.length + ' cuts scanned', 'ok');
@@ -489,6 +635,36 @@
     return focusCut(rows[next].index);
   }
 
+  /**
+   * Jumps to a cut from a log line: clears the filters that would hide it,
+   * shows every row, focuses it and moves the playhead. This is what turns an
+   * audit warning into something the user can act on.
+   */
+  function revealCut(index) {
+    var cut = cutByIndex(Number(index));
+    if (!cut) {
+      log('Cut #' + index + ' is not in the current scan; re-scan the sequence.', 'warn');
+      return;
+    }
+    state.filter = '';
+    $('cutFilter').value = '';
+    state.assignFilter = 'all';
+    $('assignFilter').value = 'all';
+    state.reviewCharacter = '';
+    $('reviewCharacter').value = '';
+    // Show enough rows to reach the cut, not the whole timeline: a 5,000-cut
+    // sequence must not re-render every row to reveal one warning.
+    state.rowLimit = ROW_PAGE;
+    var rows = visibleCuts();
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].index === cut.index) { state.rowLimit = Math.max(ROW_PAGE, i + 1); break; }
+    }
+    renderTable();
+    renderReviewMeta();
+    focusCut(cut.index);
+    setStatus('Cut #' + cut.index + ' \u00b7 ' + TC.ticksToTimecode(cut.start, fps()), 'ok');
+  }
+
   function nextUnlabelled() {
     var rows = visibleCuts();
     if (!rows.length) { return; }
@@ -516,8 +692,13 @@
   }
 
   function assignName(name, label) {
-    var clean = S.sanitizeName(name);
-    if (!clean) { return false; }
+    var check = S.validateCharacterName(name);
+    if (!check.ok) {
+      log('Character name "' + String(name) + '" ' + check.issue + '.', 'err');
+      setStatus('That character name cannot be used', 'err');
+      return false;
+    }
+    var clean = check.name;
     var targets = targetsForAssignment();
     if (!targets.length) {
       log('Select a cut, or move the keyboard cursor onto one, before pressing ' + (label || 'a shortcut') + '.', 'warn');
@@ -530,9 +711,33 @@
       state.assignments[index] = next;
     });
     if (!hasCharacter(clean)) { settings.characters.push(clean); }
-    S.save(settings);
+    saveSettings();
     renderAll();
     log('Assigned ' + clean + ' to ' + targets.length + ' cut(s).', 'ok');
+    return true;
+  }
+
+  /** Names that would not survive as a bin or sequence name. */
+  function characterNameProblems(entries) {
+    // Only the characters that would actually be built: an unused roster name
+    // must not block a build that never touches it.
+    var names = entries
+      ? entries.map(function (entry) { return entry.character; })
+      : roster();
+    return S.characterNameIssues(names);
+  }
+
+  /** Logs every unusable name and returns true when the action must stop. */
+  function reportNameProblems(action, entries) {
+    var problems = characterNameProblems(entries);
+    if (!problems.length) { return false; }
+    log('Cannot ' + action + ': ' + problems.length +
+      ' character name(s) would fail as a bin or sequence name.', 'err');
+    problems.slice(0, 10).forEach(function (p) {
+      log('  "' + p.name + '" ' + p.issue + '.', 'err');
+    });
+    if (problems.length > 10) { log('  \u2026and ' + (problems.length - 10) + ' more.', 'err'); }
+    setStatus('Fix the character names first', 'err');
     return true;
   }
 
@@ -598,9 +803,18 @@
   }
 
   function bulkAssign(add) {
-    var names = $('bulkChar').value.split(',')
-      .map(function (n) { return S.sanitizeName(n); })
-      .filter(function (n) { return !!n; });
+    var names = [], bad = [];
+    $('bulkChar').value.split(',').forEach(function (raw) {
+      if (!String(raw).replace(/^\s+|\s+$/g, '')) { return; }
+      var check = S.validateCharacterName(raw);
+      if (!check.ok) { bad.push('"' + String(raw).replace(/^\s+|\s+$/g, '') + '" ' + check.issue); }
+      else { names.push(check.name); }
+    });
+    if (add && bad.length) {
+      bad.forEach(function (issue) { log('Cannot assign ' + issue + '.', 'err'); });
+      setStatus('Fix the character name first', 'err');
+      return;
+    }
     // Unassign clears the selection/filter and needs no character name;
     // assigning obviously does.
     if (add && !names.length) { log('Type a character name (or several, comma separated) first.', 'err'); return; }
@@ -627,7 +841,7 @@
         if (!hasCharacter(name)) { settings.characters.push(name); }
       });
     }
-    S.save(settings);
+    saveSettings();
     renderAll();
     log((add ? 'Assigned ' + names.join(', ') : 'Unassigned') + ' on ' + targets.length + ' cut(s).', 'ok');
   }
@@ -797,13 +1011,19 @@
   }
 
   function addCharacter(name) {
-    var clean = S.sanitizeName(name);
-    if (!clean) { return; }
+    var check = S.validateCharacterName(name);
+    if (!check.ok) {
+      log('Character name "' + String(name) + '" ' + check.issue + '.', 'err');
+      setStatus('That character name cannot be used', 'err');
+      return false;
+    }
+    var clean = check.name;
     if (!hasCharacter(clean)) { settings.characters.push(clean); }
-    S.save(settings);
+    saveSettings();
     renderRoster();
     renderPatternPreview();
     updateCounts();
+    return true;
   }
 
   function removeCharacter(name) {
@@ -814,7 +1034,7 @@
       if (next.length) { state.assignments[index] = next; }
       else { delete state.assignments[index]; }
     });
-    S.save(settings);
+    saveSettings();
     renderAll();
     log('Removed character "' + name + '" and its assignments.', 'warn');
   }
@@ -937,7 +1157,7 @@
         ' (' + TC.humanDuration(c.durationTicks) + ')' +
         (c.unchanged ? ' \u00b7 unchanged since its last build' : ''), c.failed ? 'warn' : '');
       (c.warnings || []).forEach(function (w) { log('    ' + w, 'warn'); });
-      (c.failures || []).forEach(function (f) { log('    cut #' + f.index + ': ' + f.reason, 'err'); });
+      (c.failures || []).forEach(function (f) { log('    cut #' + f.index + ': ' + f.reason, 'err', f.index); });
       if (c.failed > (c.failures || []).length) {
         log('    \u2026and ' + (c.failed - c.failures.length) + ' more skipped cut(s).', 'warn');
       }
@@ -963,11 +1183,15 @@
         return res;
       }
       res.issues.forEach(function (issue) {
-        log('Source audit \u00b7 cut #' + (issue.index || '?') + ': ' + issue.detail,
-          issue.type === 'offline' ? 'err' : 'warn');
+        var cut = cutByIndex(Number(issue.index));
+        var where = cut
+          ? 'cut #' + cut.index + ' (' + TC.ticksToTimecode(cut.start, fps()) + ')'
+          : 'cut #' + (issue.index || '?');
+        log('Source audit \u00b7 ' + where + ': ' + issue.detail,
+          issue.type === 'offline' ? 'err' : 'warn', cut ? cut.index : null);
       });
       log('Source audit found ' + res.issues.length + ' issue(s) on V' + (res.videoTrackIndex + 1) +
-        '; the scan may have misread this track.', 'warn');
+        '; the scan may have misread this track. Press Show on an issue to jump to that cut.', 'warn');
       setStatus('Source audit: ' + res.issues.length + ' issue(s)', 'warn');
       return res;
     }).catch(function (err) {
@@ -986,6 +1210,7 @@
       log('Choose a Main (Cut) sequence first.', 'err');
       return Promise.resolve(null);
     }
+    if (reportNameProblems('validate the plan', payload)) { return Promise.resolve(null); }
     setBusy(true);
     setStatus('Auditing the source\u2026');
     setProgress(0.2, 'Auditing source');
@@ -1022,6 +1247,7 @@
     }
     var sequenceId = $('seqSelect').value;
     if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    if (reportNameProblems('build', payload)) { return; }
 
     var opts = collectOptions();
     var total = payload.length;
@@ -1136,12 +1362,12 @@
               } else {
                 log('  verification failed:', 'err');
                 (res.verification.issues || []).forEach(function (issue) {
-                  log('    ' + issue.detail, 'err');
+                  log('    ' + issue.detail, 'err', issue.index || null);
                 });
               }
             }
             (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
-            (res.failures || []).forEach(function (f) { log('  cut #' + f.index + ': ' + f.reason, 'err'); });
+            (res.failures || []).forEach(function (f) { log('  cut #' + f.index + ': ' + f.reason, 'err', f.index); });
           }, function (err) {
             skipped += entry.cuts.length;
             log(entry.character + ' failed: ' + err.message, 'err');
@@ -1206,6 +1432,72 @@
     }).then(function () { setBusy(false); });
   }
 
+  /* ── diagnostics ─────────────────────────────────────────────────────── */
+  /*
+   * Bug reports about a panel that cannot be run on the developer's machine
+   * arrive as prose. This gathers the versions, the scanned source, the
+   * settings and the tail of the activity log into one paste.
+   */
+  function diagnosticsText() {
+    var lines = [];
+    lines.push('Character Scenepack Builder diagnostics');
+    lines.push('panel: v' + PANEL_VERSION);
+    lines.push('hostscript: ' + (state.hostVersion ? 'v' + state.hostVersion : 'not connected'));
+    lines.push('badge: ' + $('hostBadge').textContent);
+    lines.push('project: ' + (state.projectName || '(unknown)'));
+    lines.push('sequence: ' + ($('seqSelect').value || 'none') + ' \u00b7 V' +
+      (Number($('videoTrackSelect').value || 0) + 1));
+    if (state.source) {
+      lines.push('source: ' + state.source.name + ' \u00b7 ' + state.source.fps + ' fps \u00b7 ' +
+        state.cuts.length + ' cuts \u00b7 detected from ' + (state.scanMode || '?'));
+    } else {
+      lines.push('source: not scanned');
+    }
+    lines.push('assigned: ' + S.assignedCount(state.assignments) + ' \u00b7 characters: ' + roster().length);
+    lines.push('settings: ' + JSON.stringify(currentSettingsSnapshot()));
+    var memory = cachedMarkerMemory($('seqSelect').value, $('markerPrefix').value);
+    lines.push('marker history: ' + (memory && memory.snapshot && memory.snapshot.length
+      ? memory.snapshot.length + ' marker(s) to undo' : 'none'));
+    lines.push('--- recent log ---');
+    lines.push(($('logBody') ? $('logBody').textContent : '').slice(-2000));
+    return lines.join('\n');
+  }
+
+  function copyText(text) {
+    try {
+      var area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.top = '-1000px';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      var copied = !!(document.execCommand && document.execCommand('copy'));
+      document.body.removeChild(area);
+      if (copied) { return true; }
+    } catch (e) { /* fall through to the clipboard API */ }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (e2) { /* fall through to the log */ }
+    return false;
+  }
+
+  function diagnostics() {
+    var text = diagnosticsText();
+    if (copyText(text)) {
+      log('Diagnostics copied (' + text.length + ' characters). Paste them into the report.', 'ok');
+      setStatus('Diagnostics copied', 'ok');
+      return;
+    }
+    log('The clipboard is not available here; the diagnostics follow.', 'warn');
+    log(text, '');
+    setStatus('Diagnostics written to the log', 'warn');
+  }
+
   /* ── marker write-back ───────────────────────────────────────────────── */
   /* The previous names and the undo snapshot live on the Main (Cut) as an
      `SPB markers` marker (JSON in its comments), so they survive a panel
@@ -1251,11 +1543,13 @@
     if (!button) { return; }
     var sequenceId = $('seqSelect').value;
     var memory = cachedMarkerMemory(sequenceId, $('markerPrefix').value);
-    var ready = !!(memory && memory.snapshot && memory.snapshot.length);
+    var ready = !!(memory && memory.snapshot && memory.snapshot.length && memory.snapshotComplete !== false);
     button.disabled = state.busy || !ready;
     button.title = ready
       ? 'Restore ' + memory.snapshot.length + ' marker(s) as they were before the last write'
-      : 'Nothing to undo yet: write markers first';
+      : (memory && memory.snapshotComplete === false
+        ? 'Undo is unavailable: the snapshot was too large to store safely. The markers themselves are unchanged.'
+        : 'Nothing to undo yet: write markers first');
   }
 
   function markerPayload() {
@@ -1310,9 +1604,15 @@
       (res.conflicts || []).forEach(function (c) {
         log('  cut #' + c.index + ': kept "' + c.currentName + '" instead of "' + c.wanted + '".', 'warn');
       });
+      var truncated = res.memoryTruncated || { previous: 0, snapshot: 0 };
       setCachedMarkerMemory(sequenceId, prefix, {
         previous: res.previous || [],
-        snapshot: res.snapshot || [],
+        // Mirror what was actually stored: a snapshot too large to store is
+        // not offered as an undo, even in this session, so the panel and the
+        // sequence never disagree about what can be restored.
+        snapshot: truncated.snapshot ? [] : (res.snapshot || []),
+        snapshotComplete: !truncated.snapshot,
+        truncated: truncated,
         savedAt: new Date().toISOString()
       });
       updateMarkerUndoButton();
@@ -1332,6 +1632,26 @@
     }).then(function () { setBusy(false); });
   }
 
+  function forgetMarkerMemory() {
+    var sequenceId = $('seqSelect').value;
+    var prefix = $('markerPrefix').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    setBusy(true);
+    host.call('clearMarkerMemory', { sequenceId: sequenceId, prefix: prefix }).then(function (res) {
+      setCachedMarkerMemory(sequenceId, prefix, null);
+      log(res && res.cleared
+        ? 'Cleared the stored marker history for "' + res.prefix + '". Hand-edit detection restarts with the next write.'
+        : 'There was no stored marker history for this sequence and prefix.', 'ok');
+      setStatus(res && res.cleared ? 'Marker history cleared' : 'Nothing to clear', 'ok');
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Could not clear the marker history', 'err');
+    }).then(function () {
+      setBusy(false);
+      updateMarkerUndoButton();
+    });
+  }
+
   function undoMarkerWrite() {
     var sequenceId = $('seqSelect').value;
     var prefix = $('markerPrefix').value;
@@ -1339,6 +1659,11 @@
     var memory = cachedMarkerMemory(sequenceId, prefix);
     if (!memory || !memory.snapshot) {
       log('There is no marker write to undo for this sequence and prefix.', 'warn');
+      return;
+    }
+    if (memory.snapshotComplete === false) {
+      log('Undo is not available for this write: the snapshot was too large to store on the sequence. ' +
+        'The markers were not changed by this panel since then.', 'warn');
       return;
     }
     setBusy(true);
@@ -1500,6 +1825,63 @@
     }).then(function () { setBusy(false); });
   }
 
+  /**
+   * The exact build plan (sequence names, insert times, media ranges) exported
+   * as CSV before anything is created. Built by the host, so the names and
+   * positions in the file are the ones the build would really use.
+   */
+  function planCsv(res) {
+    var lines = ['character,sequence_name,bin,index,clip_name,start_tc,end_tc,insert_tc,in_frame,out_frame,duration_frames'];
+    var frame = Math.max(1, TC.frameTicks(fps()));
+    var rows = 0;
+    (res.characters || []).forEach(function (entry) {
+      (entry.cuts || []).forEach(function (cut) {
+        lines.push([
+          csvCell(entry.character), csvCell(entry.sequenceName), csvCell(entry.binPath),
+          cut.index, csvCell(cut.clipName), cut.startTc, cut.endTc, cut.insertTc,
+          cut.inFrame, cut.outFrame, Math.round(cut.durationTicks / frame)
+        ].join(','));
+        rows++;
+      });
+    });
+    return { text: lines.join('\n'), rows: rows };
+  }
+
+  function exportPlan() {
+    var payload = planPayload();
+    if (!payload.length) { log('Nothing to plan: no cut has a character yet.', 'err'); return; }
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    if (reportNameProblems('export the plan', payload)) { return; }
+    setBusy(true);
+    setStatus('Building the plan\u2026');
+    host.call('previewPlan', {
+      sourceSequenceId: sequenceId,
+      characters: payload,
+      options: collectOptions(),
+      videoTrackIndex: Number($('videoTrackSelect').value || 0)
+    }).then(function (res) {
+      var csv = planCsv(res);
+      if (!csv.rows) {
+        log('The plan has no insertable cut: every source clip failed validation.', 'err');
+        setStatus('The plan is empty', 'err');
+        return;
+      }
+      saveText('scenepack-plan.csv', csv.text, 'csv');
+      log('Plan: ' + res.characters.length + ' character(s), ' + csv.rows + ' clip(s), ' +
+        TC.humanDuration(res.totalDurationTicks) + ' of timeline. Nothing was created.', 'ok');
+      (res.characters || []).forEach(function (entry) {
+        (entry.failures || []).forEach(function (f) {
+          log('  ' + entry.character + ' \u00b7 cut #' + f.index + ': ' + f.reason, 'err', f.index);
+        });
+      });
+      setStatus('Plan exported', 'ok');
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Plan export failed', 'err');
+    }).then(function () { setBusy(false); });
+  }
+
   function parseCsv(text) {
     var rows = [], row = [], field = '', inQuotes = false, i, ch;
     for (i = 0; i < text.length; i++) {
@@ -1637,7 +2019,17 @@
     }
 
     state.assignments = imported;
-    S.save(settings);
+    saveSettings();
+    var badNames = S.characterNameIssues(
+      Object.keys(imported).reduce(function (all, key) { return all.concat(imported[key] || []); }, [])
+    );
+    var reported = {};
+    badNames.forEach(function (p) {
+      var key = p.name + '|' + p.issue;
+      if (reported[key]) { return; }
+      reported[key] = true;
+      log('Imported name "' + p.name + '" ' + p.issue + '; fix it before building.', 'warn');
+    });
     renderAll();
     log('Imported assignments for ' + applied + ' cut(s) from ' + sourcePath +
       (clearedRows ? ' \u00b7 ' + clearedRows + ' cut(s) cleared by an empty row' : '') +
@@ -1659,8 +2051,16 @@
   function wireEvents() {
     on($('btnReloadHost'), 'click', function () {
       setStatus('Reloading host script\u2026');
-      host.boot(true).then(function () {
-        log('hostscript.jsx reloaded.', 'ok');
+      host.boot(true).then(function (version) {
+        state.hostVersion = String(version);
+        $('hostBadge').textContent = 'Premiere Pro \u00b7 hostscript v' + version;
+        var notice = $('skewWarning');
+        if (state.hostVersion === PANEL_VERSION) {
+          if (notice) { notice.hidden = true; notice.textContent = ''; }
+        } else {
+          warnVersionSkew(state.hostVersion);
+        }
+        log('hostscript.jsx reloaded (v' + version + ').', 'ok');
         setStatus('Host reloaded', 'ok');
         return refreshSequences();
       }).catch(function (err) {
@@ -1828,7 +2228,18 @@
       loadMarkerMemory($('seqSelect').value, $('markerPrefix').value);
     });
     on($('seqSelect'), 'change', function () {
-      loadMarkerMemory($('seqSelect').value, $('markerPrefix').value);
+      if (state.source && state.source.sequenceId && state.source.sequenceId !== $('seqSelect').value) {
+        resetScanState();
+        setStatus('Sequence changed \u2014 scan it to load its cuts', '');
+      }
+      loadSequenceRecords($('seqSelect').value);
+    });
+    on($('btnForgetMarkers'), 'click', forgetMarkerMemory);
+    on($('btnDiagnostics'), 'click', diagnostics);
+    on($('btnPlanCsv'), 'click', exportPlan);
+    on($('logBody'), 'click', function (ev) {
+      var cut = ev.target && ev.target.getAttribute ? ev.target.getAttribute('data-cut') : null;
+      if (cut !== null && cut !== undefined) { revealCut(Number(cut)); }
     });
     on($('btnExportJson'), 'click', exportJson);
     on($('btnExportCsv'), 'click', exportCsv);
@@ -1837,6 +2248,24 @@
   }
 
   /* ── boot ────────────────────────────────────────────────────────────── */
+  /**
+   * A copied install (the docs also describe copying instead of symlinking)
+   * can leave an old hostscript.jsx next to a new panel. Host and panel talk
+   * over a command list, so a mismatch shows up as a missing command much
+   * later; say it at boot instead.
+   */
+  function warnVersionSkew(hostVersion) {
+    var notice = $('skewWarning');
+    var text = 'Panel v' + PANEL_VERSION + ' is running with hostscript v' + hostVersion +
+      '. Re-run tools/install-cep.sh (or copy extension/ again) and reload the host before building.';
+    if (notice) {
+      notice.textContent = text;
+      notice.hidden = false;
+    }
+    log(text, 'err');
+    setStatus('Panel and hostscript versions differ', 'err');
+  }
+
   function init() {
     applyTheme();
     try {
@@ -1852,8 +2281,10 @@
     setProgress(0, '');
 
     host.boot().then(function (version) {
+      state.hostVersion = String(version);
       $('hostBadge').textContent = 'Premiere Pro \u00b7 hostscript v' + version;
       log('Connected to hostscript v' + version + '.', 'ok');
+      if (state.hostVersion !== PANEL_VERSION) { warnVersionSkew(state.hostVersion); }
       return refreshSequences();
     }).catch(function (err) {
       $('hostBadge').textContent = 'Host not connected';

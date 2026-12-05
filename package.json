@@ -1,12 +1,14 @@
 {
   "name": "character-scenepack-builder",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "CEP panel that builds per-character scenepack sequences in Premiere Pro 2024.",
   "scripts": {
     "check": "bash tools/check.sh",
     "test:host": "node tools/test-jsx.js",
-    "test:panel": "node tools/test-panel.js"
+    "test:panel": "node tools/test-panel.js",
+    "test:timecode": "node tools/test-timecode.js",
+    "package": "bash tools/package.sh"
   },
   "devDependencies": {
     "jsdom": "^31.0.1"

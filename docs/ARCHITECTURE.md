@@ -36,7 +36,7 @@ the CEP DevTools console (`SPBHost.evalScript('$._scenepack.invoke("ping","{}")'
 
 ### `ping`
 ```json
-{"version":"1.3.0","app":"24.6.0","project":"STEPS.prproj","projectOpen":true}
+{"version":"1.4.0","app":"24.6.0","project":"STEPS.prproj","projectOpen":true}
 ```
 
 ### `getSequences`
@@ -191,8 +191,48 @@ assignment reuses it, so duplicates still cannot pile up).
 Deletes only the markers whose name starts with the prefix, back to front so the
 collection is not renumbered mid-loop. Returns `found`, `removed`, `refused`,
 `totalMarkers`. `refused > 0` means the host exposes no marker delete API. The
-`SPB manifest` and `SPB markers` records do not share the prefix, so clearing
-assignments never destroys the build record or the undo memory.
+`SPB manifest`, `SPB markers` and `SPB settings` records are matched by exact
+name (never by prefix), so clearing assignments never destroys the build record,
+the undo memory or the sequence settings — even when the user's prefix is `SPB `.
+
+### `clearMarkerMemory` → args `{sequenceId, prefix}`
+Forgets the undo history for one prefix without touching any marker on the
+timeline. Returns `{cleared}` (`false` when there was nothing stored). Backs the
+panel's **Forget undo** button, so a sequence does not have to carry a history
+its owner does not want any more.
+
+### `readSettings` → args `{sequenceId}`
+```json
+{"sequenceId":"…","sequenceName":"STEPS_SDR","savedAt":"2026-12-05T…",
+ "settings":{"namePattern":"{character}","perCharBin":true,"characters":["Lilith"]}}
+```
+`settings` is `null` when the sequence carries no record. The panel merges it
+over its defaults with `SPBState.mergeSettings`, which only accepts known keys
+whose type matches, so a corrupt or newer record can never invent a setting.
+
+### `writeSettings` → args `{sequenceId, settings}`
+```json
+{"sequenceId":"…","saved":true,"reason":"","savedAt":"2026-12-05T…"}
+```
+Stored in an `SPB settings` marker at tick 0 (JSON in its comments). The panel
+writes it debounced, never while a scan/build holds the bridge, and a record over
+16000 characters is refused with `saved:false, reason:"too-large"` instead of
+writing a marker comment Premiere may truncate.
+
+### `previewPlan` → args `{sourceSequenceId, characters:[{character,cuts}], options, videoTrackIndex}`
+```json
+{"sequence":{"name":"STEPS_SDR","fps":23.976},
+ "characters":[{"character":"Lilith","sequenceName":"Lilith",
+                 "binPath":"Character Scenepacks / Lilith","clipCount":2,
+                 "durationTicks":…,"failed":0,"failures":[],
+                 "cuts":[{"index":1,"clipName":"STEPS","startTc":"00:00:00:00",
+                          "endTc":"00:00:00:17","insertTc":"00:00:00:00",
+                          "inFrame":3,"outFrame":20,"durationTicks":…}]}],
+ "totalCuts":2,"totalDurationTicks":…}
+```
+Runs the same `spbPlan` the build uses but creates nothing: no bin, no sequence,
+no media marks. This is what **Plan CSV** exports, so the times and names in the
+file are the ones the build would really use rather than a second implementation.
 
 ### `restoreMarkers` → args `{sequenceId, prefix, markers:[{start,name,comments}]}`
 One-step undo of a marker write: removes every prefixed marker and recreates the
@@ -518,6 +558,15 @@ prefixed marker and recreates the snapshot exactly; the host then consumes the
 memory (deleting the `SPB markers` marker when nothing is left to remember), so
 the button offers one step, not an unbounded history.
 
+Size: both lists are capped at 500 entries, because a 5,000-cut sequence would
+otherwise put a huge JSON string in one marker comment. `previous` keeps the
+newest 500 (hand-edit detection then covers those markers). A snapshot that
+would be truncated is **dropped entirely** (`snapshot: []`, `snapshotComplete:
+false`) rather than stored partially: `restoreMarkers` deletes every marker
+before putting the snapshot back, so a partial snapshot would destroy the
+markers it left out. Undo is simply unavailable for that write, and the panel
+says why instead of losing markers.
+
 The same record holds the names the panel wrote last time (`previous`), so on the
 next write a marker whose current name is neither the wanted name nor the last
 written one was edited by hand; the default `onConflict: "preserve"` keeps it and
@@ -525,7 +574,18 @@ reports it, and the host also supports `replace`. This still holds on the first
 write after a reload, because the panel reads `previous` back off the sequence
 (`readMarkerMemory`) instead of keeping it in the browser.
 
-### 3.11 Final Cut Pro XML export
+### 3.11 Settings and roster on the sequence
+
+`SPB settings` (tick 0, JSON comments) holds the naming pattern, the build
+options, the scan source and the roster. The browser copy stays as a fast local
+cache, but the sequence wins when it has a record, so the same project on another
+machine keeps its roster. Writes are debounced by 500 ms and skipped while a
+host call is in flight, because the bridge allows one command at a time; a
+failed write is reported once, not on every keystroke. The panel only reads the
+record when the selected sequence actually changes, so a refresh never clobbers
+edits made in the panel.
+
+### 3.12 Final Cut Pro XML export
 
 For handing the edit to Resolve/FCP the panel calls `Sequence.exportAsFinalCutProXML(path)`
 (project-wide: `app.project.exportFinalCutProXML(path, 1)`). The call returns
@@ -563,6 +623,10 @@ which is also useful feedback).
 | Audio requested but no audio track | video-only insert + warning |
 | Locked source track | clips still read; if `overwriteClip` is refused the cut is reported as a failure (Premiere does not expose a reliable track-lock flag through ExtendScript) |
 | Unassigned cuts | never inserted; the panel shows `assigned / total` and validates only what is assigned |
+| Character name that Premiere cannot use | rejected when typed/assigned, warned about when imported, and the build stops with the list before any host call |
+| Settings record too large for a marker comment | `writeSettings` returns `saved:false, reason:"too-large"` and leaves the previous record in place |
+| Marker snapshot too large to store | undo is not offered for that write (`snapshotComplete:false`); the markers themselves are untouched |
+| Panel and hostscript versions differ | a banner at boot (and after ↻ reload) names both versions and points at `tools/install-cep.sh` |
 | Post-build verification mismatch | the build is kept but `verified:false` is reported and stored, so the next incremental run rebuilds it |
 | Source audit finds gaps/overlaps/offline media | advisory warnings only; validation and the build still run |
 | XML export refused or writes nothing | `ok:false` from the call, or `file.exists:false` from the probe; the panel never reports success in that case |

@@ -16,6 +16,10 @@
  *      buildCharacter    -> one character: bin + sequence + contiguous inserts
  *      writeMarkers      -> sync assignments to sequence markers on the Main (Cut)
  *      readMarkerMemory  -> previous names + undo snapshot stored on the sequence
+ *      clearMarkerMemory -> forget the stored undo history for one prefix
+ *      previewPlan       -> the exact insert plan (times, names) without building
+ *      readSettings      -> panel settings + roster stored on the sequence
+ *      writeSettings     -> store the panel settings + roster on the sequence
  *      clearMarkers      -> remove only the markers written under a prefix
  *      selfTest          -> create a throwaway bin/sequence, verify the DOM, delete it
  *
@@ -27,7 +31,7 @@
  * ============================================================================
  */
 
-var SPB_VERSION = '1.3.0';
+var SPB_VERSION = '1.4.0';
 var SPB_TPS = 254016000000;   // Premiere's ticks per second
 var SPB_MEDIA = {};           // nodeId -> ProjectItem (live references)
 var SPB_DURATIONS = {};       // nodeId -> media duration in ticks
@@ -1126,6 +1130,7 @@ function spbPlan(args, info) {
             outPoint: outT,
             duration: dur,
             insertAt: insertAt,
+            start: spbTicks(cut.start),
             clipName: cut.clipName || spbItemName(item)
         });
         cursor = insertAt + dur;
@@ -1274,7 +1279,7 @@ function spbStartsWith(text, prefix) {
  */
 function spbIsRecordMarker(name) {
     var s = String(name == null ? '' : name);
-    return s === SPB_MANIFEST_MARKER || s === SPB_MARKER_MEMORY;
+    return s === SPB_MANIFEST_MARKER || s === SPB_MARKER_MEMORY || s === SPB_SETTINGS_MARKER;
 }
 
 /** Our assignment marker nearest to the given tick, within tol (half a frame). */
@@ -1595,15 +1600,24 @@ function spbApiWriteMarkers(args) {
     // Assignment markers only: the `SPB markers` record must not inflate the
     // "N marker(s) on the sequence" the panel reports.
     var totalMarkers = spbMarkerCount(markers);
-    var memorySaved = spbWriteMarkerMemory(sequence, prefix, {
+    var memory = spbWriteMarkerMemory(sequence, prefix, {
         prefix: prefix,
         previous: lastWritten,
         snapshot: snapshot,
         savedAt: new Date().toISOString()
     });
+    var memorySaved = memory.saved;
+    var memoryTruncated = { previous: memory.truncated.previous, snapshot: memory.truncated.snapshot };
     if (!memorySaved) {
         warnings.push('The marker write could not be recorded on the sequence; ' +
             'hand-edit detection and Undo marker write will not survive a panel reload.');
+    }
+    if (memorySaved && (memoryTruncated.previous || memoryTruncated.snapshot)) {
+        warnings.push('The marker history was capped at ' + SPB_MARKER_MEMORY_LIMIT + ' entries (' +
+            (memoryTruncated.previous + memoryTruncated.snapshot) + ' older entries dropped), because this ' +
+            'sequence is long enough for the record to get large.' +
+            (memoryTruncated.snapshot ? ' Undo is disabled for this write: the snapshot was too large to store safely.'
+                : ' Hand-edit detection covers the newest markers only.'));
     }
 
     return {
@@ -1623,6 +1637,7 @@ function spbApiWriteMarkers(args) {
         snapshot: snapshot,
         previous: lastWritten,
         memorySaved: memorySaved,
+        memoryTruncated: memoryTruncated,
         failures: failures,
         warnings: warnings
     };
@@ -1894,6 +1909,21 @@ function spbWriteMarkerMemoryStore(sequence, store) {
     }
 }
 
+/*
+ * A long sequence would otherwise write a snapshot for every marker into one
+ * marker comment. Keeping the newest entries keeps Undo useful where it
+ * matters and keeps the record small; the drop counts are reported so the
+ * panel can say that undo is partial instead of silently restoring half a
+ * timeline.
+ */
+var SPB_MARKER_MEMORY_LIMIT = 500;
+
+function spbCapList(list, limit) {
+    if (!list) { return { list: [], dropped: 0 }; }
+    if (list.length <= limit) { return { list: list, dropped: 0 }; }
+    return { list: list.slice(list.length - limit), dropped: list.length - limit };
+}
+
 function spbReadMarkerMemory(sequence, prefix) {
     var store = spbReadMarkerMemoryStore(sequence);
     var entry = store.entries[prefix];
@@ -1902,14 +1932,33 @@ function spbReadMarkerMemory(sequence, prefix) {
         prefix: prefix,
         previous: entry.previous || [],
         snapshot: entry.snapshot || [],
-        savedAt: entry.savedAt || ''
+        savedAt: entry.savedAt || '',
+        snapshotComplete: entry.snapshotComplete !== false,
+        truncated: entry.truncated || { previous: 0, snapshot: 0 }
     };
 }
 
 function spbWriteMarkerMemory(sequence, prefix, entry) {
     var store = spbReadMarkerMemoryStore(sequence);
-    store.entries[prefix] = entry;
-    return spbWriteMarkerMemoryStore(sequence, store);
+    var previous = spbCapList(entry.previous || [], SPB_MARKER_MEMORY_LIMIT);
+    var snapshot = spbCapList(entry.snapshot || [], SPB_MARKER_MEMORY_LIMIT);
+    // Undo deletes every marker and puts the snapshot back, so a partial
+    // snapshot would destroy the markers it left out. When the snapshot does
+    // not fit, drop it entirely: no undo is far better than a lossy undo.
+    var snapshotComplete = snapshot.dropped === 0;
+    store.entries[prefix] = {
+        prefix: prefix,
+        previous: previous.list,
+        snapshot: snapshotComplete ? snapshot.list : [],
+        snapshotComplete: snapshotComplete,
+        savedAt: entry.savedAt || new Date().toISOString(),
+        truncated: { previous: previous.dropped, snapshot: snapshot.dropped }
+    };
+    return {
+        saved: spbWriteMarkerMemoryStore(sequence, store),
+        truncated: { previous: previous.dropped, snapshot: snapshot.dropped },
+        snapshotComplete: snapshotComplete
+    };
 }
 
 function spbClearMarkerMemory(sequence, prefix) {
@@ -1917,6 +1966,23 @@ function spbClearMarkerMemory(sequence, prefix) {
     if (!store.entries[prefix]) { return true; }
     delete store.entries[prefix];
     return spbWriteMarkerMemoryStore(sequence, store);
+}
+
+/** Forgets the undo history for one prefix (the panel's "Forget undo"). */
+function spbApiClearMarkerMemory(args) {
+    var prefix = spbMarkerPrefix(args.prefix);
+    var sequence = null;
+    if (args.sequenceId) {
+        try { sequence = spbResolveSequence(args.sequenceId); } catch (e) { sequence = null; }
+    }
+    if (!sequence) { return { sequenceId: '', prefix: prefix, cleared: false }; }
+    var had = !!spbReadMarkerMemory(sequence, prefix);
+    var removed = spbClearMarkerMemory(sequence, prefix);
+    return {
+        sequenceId: String(sequence.sequenceID),
+        prefix: prefix,
+        cleared: !!(had && removed)
+    };
 }
 
 /** Read-only: the panel uses it to enable Undo marker write after a reload. */
@@ -1931,6 +1997,163 @@ function spbApiReadMarkerMemory(args) {
         sequenceId: String(sequence.sequenceID),
         prefix: prefix,
         memory: spbReadMarkerMemory(sequence, prefix)
+    };
+}
+
+/* ---------------------------------------------------------------------------
+ * Settings record: naming pattern, build options and roster on the sequence
+ * -------------------------------------------------------------------------
+ * The panel used to keep these in the browser only, so the same project opened
+ * on another machine lost its roster and naming pattern. They now live in an
+ * `SPB settings` marker (JSON in its comments) next to the build manifest, so
+ * they travel with the project and with any copy of the sequence.
+ */
+var SPB_SETTINGS_MARKER = 'SPB settings';
+var SPB_SETTINGS_SCHEMA = 'character-scenepacks/settings';
+var SPB_SETTINGS_MAX_CHARS = 16000;
+
+function spbReadSettings(sequence) {
+    var marker = spbFindNamedMarker(sequence, SPB_SETTINGS_MARKER);
+    if (!marker) { return null; }
+    var text = spbMarkerComments(marker);
+    if (!text) { return null; }
+    var parsed = null;
+    try { parsed = SPB_JSON.parse(text); } catch (e) { return null; }
+    if (!parsed || typeof parsed !== 'object') { return null; }
+    if (!parsed.settings || typeof parsed.settings !== 'object') { return null; }
+    return {
+        schema: SPB_SETTINGS_SCHEMA,
+        version: spbNum(parsed.version) || 1,
+        savedAt: String(parsed.savedAt || ''),
+        settings: parsed.settings
+    };
+}
+
+/** {saved, reason, savedAt}: reason is 'too-large' when the record was refused. */
+function spbWriteSettings(sequence, settings) {
+    var markers = null;
+    try { markers = sequence.markers; } catch (e) { return { saved: false, reason: 'no-markers' }; }
+    if (!markers) { return { saved: false, reason: 'no-markers' }; }
+    var savedAt = new Date().toISOString();
+    var text = SPB_JSON.stringify({
+        schema: SPB_SETTINGS_SCHEMA,
+        version: 1,
+        savedAt: savedAt,
+        settings: settings || {}
+    });
+    if (text.length > SPB_SETTINGS_MAX_CHARS) {
+        return { saved: false, reason: 'too-large' };
+    }
+    try {
+        var marker = spbFindNamedMarker(sequence, SPB_SETTINGS_MARKER);
+        if (!marker) {
+            marker = markers.createMarker(0);
+            if (!marker) { return { saved: false, reason: 'no-marker' }; }
+            marker.name = SPB_SETTINGS_MARKER;
+        }
+        marker.comments = text;
+        return { saved: true, reason: '', savedAt: savedAt };
+    } catch (e2) {
+        return { saved: false, reason: 'refused' };
+    }
+}
+
+function spbApiReadSettings(args) {
+    var sequence = null;
+    if (args.sequenceId) {
+        try { sequence = spbResolveSequence(args.sequenceId); } catch (e) { sequence = null; }
+    }
+    if (!sequence) { return { sequenceId: '', sequenceName: '', settings: null, savedAt: '' }; }
+    var record = spbReadSettings(sequence);
+    return {
+        sequenceId: String(sequence.sequenceID),
+        sequenceName: spbItemName(sequence.projectItem),
+        settings: record ? record.settings : null,
+        savedAt: record ? record.savedAt : ''
+    };
+}
+
+function spbApiWriteSettings(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No sequence to store the settings on: pick one and refresh.');
+    }
+    if (!args.settings || typeof args.settings !== 'object') {
+        throw new Error('writeSettings needs a settings object.');
+    }
+    var res = spbWriteSettings(sequence, args.settings);
+    return {
+        sequenceId: String(sequence.sequenceID),
+        saved: res.saved,
+        reason: res.reason || '',
+        savedAt: res.savedAt || ''
+    };
+}
+
+/* ---------------------------------------------------------------------------
+ * Plan preview: what a build would do, without touching the project
+ * -------------------------------------------------------------------------
+ * validateJob already reports per-character totals; this returns the per-cut
+ * rows (position, media range, insert time) so the plan can be exported and
+ * reviewed before anything is created.
+ */
+function spbApiPreviewPlan(args) {
+    spbEnsureProject();
+    var source = spbResolveSequence(args.sourceSequenceId);
+    if (!source) {
+        throw new Error('The Main (Cut) sequence is no longer available. Re-scan and try again.');
+    }
+    var info = spbDescribeSequence(source);
+    var opts = spbNormalizeOptions(args.options);
+    spbWarmMediaRegistry(source);
+    var trackIndex = Math.max(0, Math.round(spbNum(args.videoTrackIndex)));
+    var bounds = (opts.handles.enabled && opts.handles.sceneSafe)
+        ? spbTrackBounds(source, trackIndex, info) : [];
+    var chars = args.characters || [];
+    var out = [], totalDuration = 0, totalCuts = 0, i, j, step, rows, character, plan, dur;
+
+    for (i = 0; i < chars.length; i++) {
+        character = spbSanitizeName(chars[i].character) || 'Character';
+        plan = spbPlan({ cuts: chars[i].cuts || [], options: args.options, bounds: bounds }, info);
+        rows = [];
+        dur = 0;
+        for (j = 0; j < plan.steps.length; j++) {
+            step = plan.steps[j];
+            rows.push({
+                index: step.index,
+                clipName: step.clipName,
+                startTc: spbTc(step.start, info.fps),
+                endTc: spbTc(step.start + step.duration, info.fps),
+                insertTc: spbTc(step.insertAt, info.fps),
+                insertTicks: step.insertAt,
+                inFrame: Math.round(step.inPoint / spbFrameTicks(info.fps)),
+                outFrame: Math.round(step.outPoint / spbFrameTicks(info.fps)),
+                durationTicks: step.duration
+            });
+            dur += step.duration;
+        }
+        totalDuration += dur;
+        totalCuts += rows.length;
+        out.push({
+            character: character,
+            sequenceName: spbFormatName(opts.namePattern, character, info.name, 1),
+            binPath: opts.rootBinName + (opts.perCharBin ? ' / ' + character : ''),
+            cuts: rows,
+            clipCount: rows.length,
+            durationTicks: dur,
+            failed: plan.failures.length,
+            failures: plan.failures.slice(0, 10),
+            warnings: plan.warnings
+        });
+    }
+
+    return {
+        sequence: { name: info.name, fps: info.fps },
+        characters: out,
+        totalCuts: totalCuts,
+        totalDurationTicks: totalDuration,
+        options: opts
     };
 }
 
@@ -2831,6 +3054,10 @@ function spbInvoke(command, argsJson) {
         else if (command === 'auditSource') { data = spbApiAuditSource(args); }
         else if (command === 'readManifest') { data = spbApiReadManifest(args); }
         else if (command === 'readMarkerMemory') { data = spbApiReadMarkerMemory(args); }
+        else if (command === 'clearMarkerMemory') { data = spbApiClearMarkerMemory(args); }
+        else if (command === 'readSettings') { data = spbApiReadSettings(args); }
+        else if (command === 'writeSettings') { data = spbApiWriteSettings(args); }
+        else if (command === 'previewPlan') { data = spbApiPreviewPlan(args); }
         else if (command === 'exportXml') { data = spbApiExportXml(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }

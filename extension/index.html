@@ -14,9 +14,12 @@
       <h1>Character Scenepacks</h1>
       <span class="sub" id="hostBadge">Premiere Pro —</span>
     </div>
+    <button class="btn ghost sm" id="btnDiagnostics" title="Copy the versions, source, settings and recent log to the clipboard for a bug report">Diagnostics</button>
     <button class="btn ghost sm" id="btnSelfTest" title="Create a throwaway bin and sequence, check the Premiere calls this panel needs, then delete them">Self-test</button>
     <button class="btn ghost sm" id="btnReloadHost" title="Re-evaluate hostscript.jsx">&#8635;</button>
   </header>
+
+  <p class="notice" id="skewWarning" hidden></p>
 
   <main class="app-body">
 
@@ -84,6 +87,7 @@
         <button class="btn xs" id="btnExportJson" title="Export character assignments as JSON">Export JSON</button>
         <button class="btn xs" id="btnExportCsv" title="Export character assignments as CSV">CSV</button>
         <button class="btn xs" id="btnExportXml" title="Export the scanned sequence as Final Cut Pro XML (Resolve/FCP handoff)">XML</button>
+        <button class="btn xs" id="btnPlanCsv" title="Export the exact insert plan (names, times, ranges) as CSV without creating anything">Plan CSV</button>
         <button class="btn xs" id="btnImport" title="Import assignments from JSON or CSV">Import</button>
       </div>
 
@@ -92,6 +96,7 @@
         <button class="btn xs" id="btnWriteMarkers" title="Write the assignments as sequence markers on the Main (Cut)">Write markers</button>
         <button class="btn xs ghost" id="btnClearMarkers" title="Delete only the markers that start with this prefix">Clear</button>
         <button class="btn xs ghost" id="btnUndoMarkers" disabled title="Put back the markers as they were before the last write">Undo marker write</button>
+        <button class="btn xs ghost" id="btnForgetMarkers" title="Delete the marker history stored on this sequence (the write itself stays)">Forget undo</button>
       </div>
 
       <div class="row tight">

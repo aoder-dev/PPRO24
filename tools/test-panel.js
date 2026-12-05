@@ -69,7 +69,7 @@ function scanPayload() {
 }
 
 function defaultEval(script) {
-  if (script.indexOf('$._scenepack.version') >= 0) { return '1.3.0'; }
+  if (script.indexOf('$._scenepack.version') >= 0) { return '1.4.0'; }
   const match = /invoke\("([^"]+)"/.exec(script);
   if (!match) { return 'undefined'; }
   const command = match[1];
@@ -92,7 +92,7 @@ function defaultEval(script) {
       ]
     };
   }
-  else if (command === 'ping') { data = { version: '1.3.0', projectOpen: true }; }
+  else if (command === 'ping') { data = { version: '1.4.0', projectOpen: true }; }
   return JSON.stringify({ ok: true, data: data });
 }
 
@@ -194,7 +194,7 @@ async function main() {
     await ok('boots, connects to the host and lists sequences', () => {
       const options = Array.from(d.querySelectorAll('#seqSelect option'), (o) => o.value);
       if (options.indexOf('src') < 0) { throw new Error('sequence select was not populated: ' + options.join(', ')); }
-      if (d.getElementById('hostBadge').textContent.indexOf('1.3.0') < 0) {
+      if (d.getElementById('hostBadge').textContent.indexOf('1.4.0') < 0) {
         throw new Error('host badge did not report the host version: ' + d.getElementById('hostBadge').textContent);
       }
     });
@@ -556,10 +556,23 @@ async function main() {
     press(app.window, d.body, '1');
     d.getElementById('btnValidate').click();
     await settle(app.window, 8);
-    await ok('logs each source issue and warns about the scan', () => {
+    await ok('logs each source issue with its timecode and a jump to the cut', () => {
       const text = d.getElementById('logBody').textContent;
-      if (text.indexOf('cut #2: Gap of 3 frame') < 0) { throw new Error('the issue was not logged: ' + text); }
+      if (text.indexOf('cut #2 (00:00:00:20): Gap of 3 frame') < 0) { throw new Error('the issue was not logged: ' + text); }
       if (text.indexOf('Source audit found 1 issue') < 0) { throw new Error('the summary was not logged'); }
+      const jump = d.querySelector('#logBody .log-jump[data-cut="2"]');
+      if (!jump) { throw new Error('the issue has no Show button'); }
+    });
+
+    await ok('Show on a source issue reveals that cut', () => {
+      d.querySelector('#logBody .log-jump[data-cut="2"]').click();
+      const focused = d.querySelector('#cutTable .cut-row.focus');
+      if (!focused || focused.getAttribute('data-index') !== '2') {
+        throw new Error('the cut was not focused: ' + (focused && focused.getAttribute('data-index')));
+      }
+      if (d.getElementById('status').textContent.indexOf('Cut #2') < 0) {
+        throw new Error('the status line did not confirm the jump: ' + d.getElementById('status').textContent);
+      }
     });
     app.window.close();
   }
@@ -957,6 +970,268 @@ async function main() {
       }
       if (d.getElementById('status').textContent.indexOf('XML export wrote no file') < 0) {
         throw new Error('the status still claims success: ' + d.getElementById('status').textContent);
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nVersion skew, settings on the sequence and diagnostics');
+  {
+    const app = await boot({
+      onEval: (script) => (script.indexOf('$._scenepack.version') >= 0
+        ? '1.3.4'
+        : defaultEval(script))
+    });
+    const d = app.document;
+    await ok('warns when the panel and hostscript versions differ', () => {
+      const notice = d.getElementById('skewWarning');
+      if (notice.hidden) { throw new Error('the skew banner stayed hidden'); }
+      if (notice.textContent.indexOf('1.3.4') < 0 || notice.textContent.indexOf('v1.4.0') < 0) {
+        throw new Error('the banner does not name both versions: ' + notice.textContent);
+      }
+      const log = d.getElementById('logBody').textContent;
+      if (log.indexOf('is running with hostscript v1.3.4') < 0) {
+        throw new Error('the skew was not logged: ' + log);
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot();
+    const d = app.document;
+    await ok('says nothing when the versions match', () => {
+      if (!d.getElementById('skewWarning').hidden) {
+        throw new Error('a matching host produced a warning: ' + d.getElementById('skewWarning').textContent);
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      onEval: (script) => (script.indexOf('readSettings') >= 0
+        ? JSON.stringify({
+          ok: true,
+          data: {
+            sequenceId: 'src', sequenceName: 'STEPS_SDR', savedAt: '2026-11-01T10:00:00.000Z',
+            settings: { namePattern: '{character}_{date}', perCharBin: false, characters: ['Lilith', 'Cinderella'] }
+          }
+        })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    await settle(app.window, 8);
+    await ok('applies the settings and roster stored on the sequence', () => {
+      if (d.getElementById('namePattern').value !== '{character}_{date}') {
+        throw new Error('the stored name pattern was not applied: ' + d.getElementById('namePattern').value);
+      }
+      if (d.getElementById('perCharBin').checked !== false) {
+        throw new Error('the stored per-character-bin setting was not applied');
+      }
+      const chips = Array.from(d.querySelectorAll('#charRoster .chip'), (c) => c.textContent);
+      if (!chips.some((t) => t.indexOf('Lilith') >= 0) || !chips.some((t) => t.indexOf('Cinderella') >= 0)) {
+        throw new Error('the stored roster is missing: ' + chips.join(' | '));
+      }
+      if (d.getElementById('logBody').textContent.indexOf('stored on this sequence') < 0) {
+        throw new Error('the restore was not reported');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot();
+    const d = app.document;
+    d.getElementById('charInput').value = 'CON';
+    d.getElementById('btnAddChar').click();
+    await settle(app.window, 3);
+    await ok('refuses a character name Premiere cannot use', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('device name') < 0) { throw new Error('the refusal was not explained: ' + text); }
+      const chips = Array.from(d.querySelectorAll('#charRoster .chip'), (c) => c.textContent);
+      if (chips.some((t) => t.indexOf('CON') >= 0)) { throw new Error('the invalid name reached the roster'); }
+    });
+    await ok('still accepts a normal name afterwards', () => {
+      d.getElementById('charInput').value = 'Lilith';
+      d.getElementById('btnAddChar').click();
+      const chips = Array.from(d.querySelectorAll('#charRoster .chip'), (c) => c.textContent);
+      if (!chips.some((t) => t.indexOf('Lilith') >= 0)) { throw new Error('a valid name was not added'); }
+    });
+    app.window.close();
+  }
+
+  console.log('\nCopy diagnostics');
+  {
+    const app = await boot();
+    const d = app.document;
+    d.execCommand = () => true;
+    d.getElementById('btnDiagnostics').click();
+    await ok('copies a diagnostic report to the clipboard', () => {
+      if (d.getElementById('logBody').textContent.indexOf('Diagnostics copied') < 0) {
+        throw new Error('the copy was not reported: ' + d.getElementById('logBody').textContent);
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot();
+    const d = app.document;
+    d.getElementById('btnDiagnostics').click();
+    await ok('falls back to the activity log when there is no clipboard', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('clipboard is not available') < 0) { throw new Error('no fallback message: ' + text); }
+      if (text.indexOf('panel: v1.4.0') < 0) { throw new Error('the report is missing the panel version: ' + text); }
+    });
+    app.window.close();
+  }
+
+  console.log('\nPlan export');
+  {
+    const app = await boot({
+      files: true,
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => (script.indexOf('previewPlan') >= 0
+        ? JSON.stringify({
+          ok: true,
+          data: {
+            sequence: { name: 'STEPS_SDR', fps: FPS },
+            characters: [{
+              character: 'Lilith', sequenceName: 'Lilith', binPath: 'Character Scenepacks / Lilith',
+              clipCount: 1, durationTicks: f(17), failed: 0, failures: [], warnings: [],
+              cuts: [{
+                index: 1, clipName: 'STEPS', startTc: '00:00:00:00', endTc: '00:00:00:17',
+                insertTc: '00:00:00:00', inFrame: 3, outFrame: 20, durationTicks: f(17)
+              }]
+            }],
+            totalCuts: 1, totalDurationTicks: f(17)
+          }
+        })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    const writes = [];
+    app.window.cep.fs.writeFile = (path, text) => { writes.push({ path: path, text: text }); return { err: 0 }; };
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+    d.getElementById('btnPlanCsv').click();
+    await settle(app.window, 8);
+    await ok('exports the exact insert plan as CSV without building', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('Plan: 1 character(s), 1 clip(s)') < 0) { throw new Error('the plan was not reported: ' + text); }
+      if (text.indexOf('Nothing was created') < 0) { throw new Error('the report does not say nothing was built'); }
+      if (!writes.length) { throw new Error('no CSV was written'); }
+      if (writes[0].text.indexOf('sequence_name') < 0 || writes[0].text.indexOf('Lilith') < 0) {
+        throw new Error('the CSV is missing the plan columns: ' + writes[0].text);
+      }
+      if (app.calls.filter((s) => commandOf(s) === 'buildCharacter').length !== 0) {
+        throw new Error('the plan export built something');
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nName preflight and marker history');
+  {
+    const csv = [
+      'index,start_tc,end_tc,start_ticks,clip_name,characters',
+      '3,00:00:01:16,00:00:03:16,' + f(40) + ',STEPS,CON'
+    ].join('\n');
+    const app = await boot({
+      files: true,
+      openFile: { path: '/tmp/badname.csv', data: csv }
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    d.getElementById('btnImport').click();
+    await settle(app.window, 6);
+    await ok('warns about an imported name that cannot be used', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('Imported name "CON"') < 0) { throw new Error('the import warning is missing: ' + text); }
+    });
+    await ok('refuses to build until that name is fixed', () => {
+      d.getElementById('btnBuild').click();
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('Cannot build: 1 character name(s)') < 0) {
+        throw new Error('the build was not blocked: ' + text);
+      }
+      if (app.calls.filter((s) => commandOf(s) === 'buildCharacter').length !== 0) {
+        throw new Error('a build ran with an unusable character name');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      onEval: (script) => {
+        if (script.indexOf('readMarkerMemory') >= 0) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              sequenceId: 'src', prefix: 'Char: ',
+              memory: {
+                previous: [], truncated: { previous: 0, snapshot: 0 },
+                snapshot: [{ start: 0, name: 'Char: Lilith', comments: '' }]
+              }
+            }
+          });
+        }
+        if (script.indexOf('clearMarkerMemory') >= 0) {
+          return JSON.stringify({ ok: true, data: { sequenceId: 'src', prefix: 'Char: ', cleared: true } });
+        }
+        return defaultEval(script);
+      }
+    });
+    const d = app.document;
+    await settle(app.window, 6);
+    await ok('offers the forget button when a history is stored', () => {
+      if (d.getElementById('btnUndoMarkers').disabled) { throw new Error('undo should be enabled'); }
+      if (d.getElementById('btnForgetMarkers').disabled) { throw new Error('forget should be enabled'); }
+    });
+    d.getElementById('btnForgetMarkers').click();
+    await settle(app.window, 6);
+    await ok('forgets the history and disables undo', () => {
+      if (d.getElementById('logBody').textContent.indexOf('Cleared the stored marker history') < 0) {
+        throw new Error('the clear was not reported');
+      }
+      if (!d.getElementById('btnUndoMarkers').disabled) { throw new Error('undo stayed enabled'); }
+    });
+    app.window.close();
+  }
+
+  console.log('\nSwitching sequences');
+  {
+    const app = await boot();
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    const select = d.getElementById('seqSelect');
+    select.value = 'other';
+    select.dispatchEvent(new app.window.Event('change', { bubbles: true }));
+    await settle(app.window, 5);
+    await ok('drops the previous sequence\u2019s cuts when the picker changes', () => {
+      if (d.querySelectorAll('#cutTable .cut-row').length !== 0) {
+        throw new Error('the old sequence\u2019s cuts stayed in the table');
+      }
+      if (d.getElementById('cutCount').textContent.indexOf('0 cuts') < 0) {
+        throw new Error('the cut count was not reset: ' + d.getElementById('cutCount').textContent);
+      }
+      if (d.getElementById('status').textContent.indexOf('Sequence changed') < 0) {
+        throw new Error('the switch was not explained: ' + d.getElementById('status').textContent);
+      }
+    });
+    await ok('refuses to build after a switch instead of using the old cuts', () => {
+      d.getElementById('btnBuild').click();
+      if (d.getElementById('logBody').textContent.indexOf('Assign at least one cut') < 0) {
+        throw new Error('the build was not stopped: ' + d.getElementById('logBody').textContent);
+      }
+      if (app.calls.filter((s) => commandOf(s) === 'buildCharacter').length !== 0) {
+        throw new Error('a build ran against the previous sequence\u2019s cuts');
       }
     });
     app.window.close();

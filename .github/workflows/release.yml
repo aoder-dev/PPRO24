@@ -1,0 +1,50 @@
+name: Release
+
+# Pushing a tag such as v1.4.0 runs the checks, verifies that the tag matches
+# package.json, builds dist/com.scenepack.builder-<version>.zip and attaches it
+# to the GitHub release, so installing no longer means cloning the source.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Check
+        run: bash tools/check.sh
+
+      # A tag that disagrees with the version inside the panel would publish a
+      # ZIP whose header says something else than the release title.
+      - name: Tag matches package.json version
+        run: |
+          set -euo pipefail
+          version="$(node -e "process.stdout.write(String(require('./package.json').version))")"
+          expected="v${version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json (${version}); expected ${expected}. Bump every version first, or re-tag."
+            exit 1
+          fi
+          echo "tag ${GITHUB_REF_NAME} matches package.json ${version}"
+
+      - name: Package
+        run: bash tools/package.sh
+
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true

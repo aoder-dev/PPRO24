@@ -223,6 +223,21 @@ input[type="number"] { width: 62px; }
 .log .l-warn { color: var(--warn); }
 .log .l-ok { color: var(--ok); }
 
+/* Version-skew banner: the panel and hostscript must be installed together. */
+.notice {
+  margin: 0; padding: 6px 9px; font-size: 10.5px; line-height: 1.4;
+  color: var(--err); background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+}
+
+/* "Show" button on a log line that points at a cut. */
+.log-jump {
+  margin-left: 6px; padding: 0 5px; font: inherit; font-size: 9.5px;
+  color: var(--accent); background: transparent;
+  border: 1px solid var(--line); border-radius: 3px; cursor: pointer;
+}
+.log-jump:hover { border-color: var(--accent); }
+
 /* Scrollbars */
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 5px; }

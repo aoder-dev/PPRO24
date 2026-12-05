@@ -5,9 +5,14 @@
 (function (global) {
   'use strict';
 
+  var VERSION = '1.4.0';
   var STORAGE_KEY = 'scenepack.builder.settings.v1';
   var SESSION_KEY = 'scenepack.builder.session.v1';
   var ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\u0000-\u001f]/g;
+  // Same characters, without the /g flag: a global regex is stateful in test().
+  var ILLEGAL_TEST = /[\\/:*?"<>|\u0000-\u001f]/;
+  var NAME_MAX = 64;
+  var RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
   function defaults() {
     return {
@@ -155,6 +160,61 @@
     return String(name == null ? '' : name).replace(ILLEGAL_NAME_CHARS, '-').replace(/\s+/g, ' ').trim();
   }
 
+  /**
+   * Checks a character name BEFORE it is sanitised: silently turning "A/B"
+   * into "A-B" is how a bin ends up with a name nobody typed. Returns
+   * {ok, name, issue}; `name` is the sanitised form to use when ok.
+   */
+  function validateCharacterName(raw) {
+    var text = String(raw == null ? '' : raw);
+    var trimmed = text.replace(/^\s+|\s+$/g, '');
+    var name = sanitizeName(text);
+    if (!trimmed) { return { ok: false, name: '', issue: 'is empty' }; }
+    var bad = ILLEGAL_TEST.exec(trimmed);
+    if (bad) {
+      return { ok: false, name: name, issue: 'contains "' + bad[0] + '", which Premiere cannot use in a bin or sequence name' };
+    }
+    if (/^\.+$/.test(trimmed)) { return { ok: false, name: name, issue: 'is only dots' }; }
+    if (/[. ]$/.test(trimmed)) { return { ok: false, name: name, issue: 'ends with a dot or a space' }; }
+    if (RESERVED_NAMES.test(trimmed)) { return { ok: false, name: name, issue: 'is a device name Windows reserves (CON, NUL, COM1 …)' }; }
+    if (name.length > NAME_MAX) {
+      return { ok: false, name: name, issue: 'is longer than ' + NAME_MAX + ' characters' };
+    }
+    return { ok: true, name: name, issue: '' };
+  }
+
+  /** Every unusable name in a list, as {name, issue}. */
+  function characterNameIssues(names) {
+    var out = [];
+    (names || []).forEach(function (raw) {
+      var res = validateCharacterName(raw);
+      if (!res.ok) { out.push({ name: String(raw == null ? '' : raw), issue: res.issue }); }
+    });
+    return out;
+  }
+
+  /**
+   * Applies settings stored on the sequence over the current ones. Only known
+   * keys are taken, and only when their type matches, so a corrupt record can
+   * never turn a checkbox into a string or invent a setting.
+   */
+  function mergeSettings(base, saved) {
+    var out = {};
+    var src = base || defaults();
+    Object.keys(src).forEach(function (k) { out[k] = src[k]; });
+    if (!saved || typeof saved !== 'object') { return out; }
+    Object.keys(out).forEach(function (k) {
+      var value = saved[k];
+      if (value === undefined || value === null) { return; }
+      var want = typeof out[k];
+      if (want !== 'undefined' && typeof value !== want && !(want === 'object' && typeof value === 'object')) { return; }
+      out[k] = value;
+    });
+    if (!Array.isArray(out.characters)) { out.characters = []; }
+    out.characters = out.characters.filter(function (name) { return typeof name === 'string' && name !== ''; });
+    return out;
+  }
+
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
 
   /**
@@ -245,6 +305,8 @@
   }
 
   global.SPBState = {
+    VERSION: VERSION,
+    NAME_MAX: NAME_MAX,
     STORAGE_KEY: STORAGE_KEY,
     SESSION_KEY: SESSION_KEY,
     fingerprintCuts: fingerprintCuts,
@@ -255,6 +317,9 @@
     load: load,
     save: save,
     sanitizeName: sanitizeName,
+    validateCharacterName: validateCharacterName,
+    characterNameIssues: characterNameIssues,
+    mergeSettings: mergeSettings,
     formatSequenceName: formatSequenceName,
     effectiveCharacters: effectiveCharacters,
     makeAssignments: makeAssignments,

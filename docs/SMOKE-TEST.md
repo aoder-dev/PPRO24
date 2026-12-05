@@ -69,7 +69,14 @@ selected; pick one and run it again.
    it had before the last write (including the one you edited by hand). The button
    then disables itself: it undoes one write, not the whole history. The snapshot
    is kept in an `SPB markers` marker at `00:00:00:00` (JSON in its comment),
-   separate from the `Char:` namespace and the `SPB manifest` record.
+   separate from the `Char:` namespace and the `SPB manifest` record. On a very
+   long sequence the history is capped; if the snapshot itself could not be
+   stored, the button explains that undo is unavailable for that write instead of
+   restoring part of it. **Forget undo** removes the record and the button
+   disables.
+   Note the panel's own bookkeeping markers at `00:00:00:00`: `SPB manifest` on a
+   built sequence, `SPB markers` after a marker write, `SPB settings` after any
+   settings change. All three must survive **Clear** with a prefix of `SPB `.
 8. **Close and reopen the panel** (Window ▸ Extensions), then write markers again
    after renaming one by hand → the hand edit is still reported as `kept`, and
    **Undo marker write** is enabled again without a new write. This is the check
@@ -98,15 +105,33 @@ selected; pick one and run it again.
     FCP) → the cut order and durations match the Main (Cut). If the path cannot be
     written, the panel must say `no file was written` rather than reporting
     success.
-15. **Build** with several characters and press **Cancel** → it stops after the
+15. **Plan CSV**: press **Plan CSV** → a CSV opens with one row per inserted
+    clip, the sequence name each row lands in and the insert timecode; the project
+    must be unchanged (no new bins or sequences) and the log must say
+    `Nothing was created`.
+16. **Settings travel with the project**: set a non-default pattern, a roster and
+    a build option, then check the Markers panel for one `SPB settings` marker at
+    `00:00:00:00`. Close the panel, clear the browser storage for the extension if
+    you can, reopen → the pattern and roster come back from the sequence. Open the
+    project on another machine and confirm the same.
+17. **Name validation**: type `CON`, `Lilith/V2` or a 70-character name into the
+    roster → each is refused with the reason and nothing is added. Import a CSV
+    with `CON` → the log warns, and **Build** stops with the name listed before
+    any host call.
+18. **Build** with several characters and press **Cancel** → it stops after the
     character being built, keeps what was finished, and says so.
-16. **Self-test** again after all of this → still 0 failed (proves nothing was left
+19. **Self-test** again after all of this → still 0 failed (proves nothing was left
     behind or corrupted).
 
 ## 3. Where to look when something is off
 
 - Panel with `Host not connected`: the JSX failed to evaluate. Click the ↻
   **reload** button and read the log; a syntax error names the line.
+- Banner reading `Panel v… is running with hostscript v…`: a half-updated install.
+  Re-run `tools/install-cep.sh` (or copy `extension/` again) and press ↻. Building
+  with mismatched halves is how a new command shows up as "Unknown command".
+- **Diagnostics** copies everything needed for a report: both versions, the
+  project and sequence, the scan summary, the settings and the last log lines.
 - DevTools: `http://localhost:8092` while the panel is open (`.debug` in the
   bundle sets the port).
 - Every host call is logged with its result, so a bug report can be reconstructed

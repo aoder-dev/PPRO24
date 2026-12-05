@@ -25,6 +25,17 @@ New-Item -ItemType SymbolicLink -Path "$env:APPDATA\Adobe\CEP\extensions\com.sce
 Or just run `tools/install-cep.sh` (macOS/Git Bash), which does the link and
 prints the debug-mode command for your OS.
 
+**Without the repo**: download `com.scenepack.builder-<version>.zip` from the
+latest GitHub release, unzip it so the folder `com.scenepack.builder` (with
+`index.html`, `js/`, `jsx/`, `CSXS/` inside) sits in the CEP `extensions`
+folder, then enable `PlayerDebugMode` below. The release ZIP deliberately omits
+`.debug` (the DevTools port) — build it yourself with `bash tools/package.sh` if
+you want that file.
+
+Keep the panel and the host script from the same release: the panel compares its
+version with the one `hostscript.jsx` reports and shows a banner when a copied
+install mixed two versions.
+
 ## 2. Allow unsigned panels (PlayerDebugMode)
 
 Premiere Pro 23.x and 24.x use CEP 11; some builds read the CSXS.12 key. Set
@@ -47,8 +58,9 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
 
 1. Open a project and a sequence.
 2. **Window ▸ Extensions ▸ Character Scenepack Builder**.
-3. The header should read `Premiere Pro · hostscript v1.3.0`. If it says
-   `Host not connected`, see §7.
+3. The header should read `Premiere Pro · hostscript v1.4.0`, with no banner
+   underneath. A banner naming two versions means a half-updated install (see
+   §7); `Host not connected` also means the JSX failed to evaluate, see §7.
 4. Remote debugging (optional): with the panel open, browse
    `http://localhost:8092` in Chrome/Edge. Console snippets:
    ```js
@@ -168,6 +180,10 @@ created empty).
 | Timecodes look wrong | `fpsSource:"fallback"` in the meta line means the frame rate was unreadable and 25 fps is assumed for display only — the inserted media is unaffected. |
 | Inserts land at the wrong place | *Original Main (Cut) timecode* keeps source positions; switch to *Contiguous* for back-to-back packs. |
 | Exported file missing | Export uses the CEP file dialogs (`window.cep.fs`); if the host does not provide them the JSON is printed into the activity log instead. |
+| Banner: panel and hostscript versions differ | A copied install is half-updated. Re-run `tools/install-cep.sh` (or copy `extension/` again), then press ↻ in the header. |
+| A character name is refused | Premiere cannot use it as a bin/sequence name: `/ \ : * ? " < > |`, a trailing dot or space, a Windows device name (`CON`, `NUL`, `COM1`…) or more than 64 characters. Rename it and add it again. |
+| "Settings could not be stored on the sequence" | The record exceeded the marker comment limit (a very large roster). Trim the roster or the naming pattern; the panel keeps working from its local copy. |
+| Reporting a bug | Press **Diagnostics**: both versions, project/sequence, scan summary, settings and the last log lines are copied to the clipboard (or printed into the activity log when the clipboard is unavailable). |
 
 ## 8. Uninstall
 

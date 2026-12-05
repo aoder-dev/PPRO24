@@ -6,8 +6,8 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 
 ```
 ┌───────────────────────────────────────────────────────────┐
-│ Character Scenepacks               [Self-test] ↻ (reload) │  header
-│ Premiere Pro · hostscript v1.3.0                          │
+│ Character Scenepacks  [Diagnostics][Self-test] ↻ (reload) │  header
+│ Premiere Pro · hostscript v1.4.0                          │
 ├───────────────────────────────────────────────────────────┤
 │ ① MAIN (CUT) SOURCE                                       │
 │ [ STEPS_SDR  ·  active           ▾ ] [Refresh] [Active]   │
@@ -16,9 +16,9 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 ├───────────────────────────────────────────────────────────┤
 │ ② CUTS & CHARACTERS                          148 cuts · … │
 │ [Filter by clip name or #index____]  [All cuts ▾]         │
-│ [Select all][Clear][Invert][Undo][Redo] [JSON][CSV][XML][Import]│
+│ [Select all][Clear][Invert][Undo][Redo] [JSON][CSV][XML][Plan CSV][Import]│
 │ Review [All characters ▾]  [‹ Prev] [Next ›]  148 cuts · …│
-│ [Char: ] [Write markers][Clear][Undo marker write]         │
+│ [Char: ] [Write markers][Clear][Undo marker write][Forget undo]│
 │ [Character name (bulk assign) ▾] [Assign][Unassign][Timeline sel]│
 │ ↑/↓ or J/K move · 1–9 assign · Space next unlabelled · Esc │
 │ ┌───────────────────────────────────────────────────────┐ │
@@ -58,15 +58,15 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 
 | Area | Controls | Notes |
 |---|---|---|
-| Header | host badge, reload button | Badge shows the hostscript version once the bridge boots; ↻ re-runs `$.evalFile` after you edit the JSX. |
+| Header | host badge, **Diagnostics**, **Self-test**, reload button | Badge shows the hostscript version once the bridge boots; ↻ re-runs `$.evalFile` after you edit the JSX. **Diagnostics** copies panel/host versions, project, scanned source, settings and the log tail for a bug report (and prints it into the log when there is no clipboard). A banner under the header appears only when the panel and hostscript versions differ, naming both. |
 | ① Source | sequence select, Refresh, Active, detect mode, video track, Scan | Sequence options are annotated `· active`. Track list is rebuilt from the selected sequence's `videoTracks` count. |
 | Meta line | one line of chips | `name · WxH · fps (assumed) · PAR · channels · cuts · detected from clips|markers`. |
-| ② Cuts | filter, assignment filter, select all/clear/invert, undo/redo, import/export (JSON, CSV, XML), bulk field, review picker, table | Table is a CSS grid, header row is `position: sticky`. |
+| ② Cuts | filter, assignment filter, select all/clear/invert, undo/redo, import/export (JSON, CSV, XML, **Plan CSV**), bulk field, review picker, table | Table is a CSS grid, header row is `position: sticky`. **Plan CSV** asks the host for the exact insert plan and saves it without creating anything, so names/times can be reviewed before a build. A log line about a cut carries a **Show** button that clears the filters and jumps to that cut. |
 | Review row | character picker, Prev, Next, meta | `All characters` or one roster character. `Prev`/`Next` walk the **filtered** list and move the keyboard cursor + playhead, so a review pass never loses its place. Meta reads `Lilith · 12 cut(s) · 1:24`, and the picker resets to `All characters` if that character is removed. |
 | Bulk row | character field (datalist), Assign, Unassign, **Assign Timeline selection** | Assign/Unassign cover the selected cuts, or every cut in the current view when nothing is selected. **Assign Timeline selection** reads `Sequence.getSelection()` and matches clips to scanned cuts by start *and* end within one frame. |
 | Shortcut hint | one meta line under the bulk row | Documents the keyboard cursor without opening a help panel. |
 | Table row | checkbox, index, in→out TC, clip name, character chips | Click a row to select; chip `×` removes one character from that cut; `*` after the name means a marker segment was shortened to the clip. |
-| Markers row | prefix field, **Write markers**, **Clear**, **Undo marker write** | `Write markers` syncs one sequence marker per cut onto the Main (Cut) — `prefix + characters`, `prefix + (unlabelled)` or `prefix + (cleared)` — so the labelling survives in the project. `Clear` deletes only markers with that prefix; markers from other tools and the `SPB manifest` record are untouched. **Undo marker write** restores the exact marker set from before the last write (stored per sequence + prefix in an `SPB markers` marker on the Main (Cut)) and then disables itself; because it lives on the sequence, it survives closing the panel and opening the project on another machine. The same prefix is used by **Scan cuts** to restore characters from markers, so changing it starts a separate, parallel set of markers. |
+| Markers row | prefix field, **Write markers**, **Clear**, **Undo marker write** | `Write markers` syncs one sequence marker per cut onto the Main (Cut) — `prefix + characters`, `prefix + (unlabelled)` or `prefix + (cleared)` — so the labelling survives in the project. `Clear` deletes only markers with that prefix; markers from other tools and the `SPB manifest` record are untouched. **Undo marker write** restores the exact marker set from before the last write (stored per sequence + prefix in an `SPB markers` marker on the Main (Cut)) and then disables itself; because it lives on the sequence, it survives closing the panel and opening the project on another machine. **Forget undo** deletes that history without touching the markers. The same prefix is used by **Scan cuts** to restore characters from markers, so changing it starts a separate, parallel set of markers. |
 | ③ Naming | root bin, per-character bin, pattern, policy, keep-previous-build, incremental rebuild, preview, roster | Preview line renders the exact bin path + sequence name the host will create. Roster chips show how many cuts each character owns. **Keep a copy of the previous build** clones the sequence into `<root>/_Previous builds` before a reuse-clear; **Rebuild only changed characters** skips characters whose manifest matches the current cuts, settings and source. |
 | ④ Assembly | placement radios, handles toggle + frames, scene-safe toggle, audio mode | Handles and the scene-safe toggle are disabled while handles are off; the note under the row explains the active clamp rule. |
 | Header | host badge, Self-test, reload | Self-test builds and deletes a throwaway bin + sequence and logs one line per DOM call; see [SMOKE-TEST.md](SMOKE-TEST.md). |
