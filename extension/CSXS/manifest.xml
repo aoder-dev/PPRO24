@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Character Scenepack Builder — CEP manifest.
+  Premiere Pro 2024 (24.x) loads CEP 11 panels only; UXP panels start at 25.2.
+  Host range is left open above 24 so the same build keeps loading on 25.x while
+  the UXP port in extension/uxp/ is developed.
+-->
+<ExtensionManifest Version="7.0"
+                   ExtensionBundleId="com.scenepack.builder"
+                   ExtensionBundleVersion="1.0.0"
+                   ExtensionBundleName="Character Scenepack Builder"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <ExtensionList>
+    <Extension Id="com.scenepack.builder.panel" Version="1.0.0"/>
+  </ExtensionList>
+
+  <ExecutionEnvironment>
+    <HostList>
+      <!-- PPRO = Premiere Pro. [22.0,99.9] keeps 2022+ working; 24.0 is the target. -->
+      <Host Name="PPRO" Version="[22.0,99.9]"/>
+    </HostList>
+    <LocaleList>
+      <Locale Code="All"/>
+    </LocaleList>
+    <RequiredRuntimeList>
+      <!-- Premiere Pro 23.x and 24.x ship CEP 11. -->
+      <RequiredRuntime Name="CSXS" Version="11.0"/>
+    </RequiredRuntimeList>
+  </ExecutionEnvironment>
+
+  <DispatchInfoList>
+    <Extension Id="com.scenepack.builder.panel">
+      <DispatchInfo>
+        <Resources>
+          <MainPath>./index.html</MainPath>
+          <!-- Loaded automatically by CEP; the panel also re-evaluates it on demand
+               (Reload host button) after you edit hostscript.jsx. -->
+          <ScriptPath>./jsx/hostscript.jsx</ScriptPath>
+        </Resources>
+        <Lifecycle>
+          <AutoVisible>true</AutoVisible>
+        </Lifecycle>
+        <UI>
+          <Type>Panel</Type>
+          <Menu>Character Scenepack Builder</Menu>
+          <Geometry>
+            <Size>
+              <Height>760</Height>
+              <Width>470</Width>
+            </Size>
+            <MinSize>
+              <Height>480</Height>
+              <Width>380</Width>
+            </MinSize>
+            <MaxSize>
+              <Height>2000</Height>
+              <Width>1200</Width>
+            </MaxSize>
+          </Geometry>
+        </UI>
+      </DispatchInfo>
+    </Extension>
+  </DispatchInfoList>
+</ExtensionManifest>

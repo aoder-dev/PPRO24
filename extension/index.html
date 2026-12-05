@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Character Scenepack Builder</title>
+  <link rel="stylesheet" href="css/panel.css"/>
+</head>
+<body>
+<div class="app">
+
+  <header class="app-head">
+    <div class="title-wrap">
+      <h1>Character Scenepacks</h1>
+      <span class="sub" id="hostBadge">Premiere Pro —</span>
+    </div>
+    <button class="btn ghost sm" id="btnReloadHost" title="Re-evaluate hostscript.jsx">&#8635;</button>
+  </header>
+
+  <main class="app-body">
+
+    <!-- ───────────── 1. SOURCE ───────────── -->
+    <section class="card" id="cardSource">
+      <div class="card-head"><h2><span class="step">1</span>Main (Cut) source</h2></div>
+      <div class="row">
+        <select id="seqSelect" class="grow" aria-label="Main (Cut) sequence"></select>
+        <button class="btn sm" id="btnRefreshSeqs" title="Re-read sequences from the project">Refresh</button>
+        <button class="btn sm" id="btnUseActive" title="Use the sequence currently open in the Timeline">Active</button>
+      </div>
+      <div class="row wrap">
+        <label class="field grow">
+          <span>Detect cuts from</span>
+          <select id="detectMode">
+            <option value="auto">Auto (clips, else markers)</option>
+            <option value="clips">Cut clips on track</option>
+            <option value="markers">Scene markers</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Video track</span>
+          <select id="videoTrackSelect"></select>
+        </label>
+        <button class="btn primary" id="btnScan">Scan cuts</button>
+      </div>
+      <p class="meta-line" id="sourceMeta">No sequence scanned yet.</p>
+    </section>
+
+    <!-- ───────────── 2. CUTS + ASSIGNMENT ───────────── -->
+    <section class="card" id="cardCuts">
+      <div class="card-head">
+        <h2><span class="step">2</span>Cuts &amp; characters</h2>
+        <span class="count" id="cutCount">0 cuts</span>
+      </div>
+
+      <div class="row wrap">
+        <input id="cutFilter" class="grow" type="search" placeholder="Filter by clip name or #index"/>
+        <select id="assignFilter" aria-label="Assignment filter">
+          <option value="all">All cuts</option>
+          <option value="assigned">Assigned only</option>
+          <option value="unassigned">Unassigned only</option>
+        </select>
+      </div>
+
+      <div class="row wrap tight">
+        <button class="btn xs" id="btnSelectAll">Select all</button>
+        <button class="btn xs" id="btnSelectNone">Clear</button>
+        <button class="btn xs" id="btnInvert">Invert</button>
+        <span class="spacer"></span>
+        <button class="btn xs" id="btnExportJson" title="Export character assignments as JSON">Export JSON</button>
+        <button class="btn xs" id="btnExportCsv" title="Export character assignments as CSV">CSV</button>
+        <button class="btn xs" id="btnImport" title="Import assignments from JSON or CSV">Import</button>
+      </div>
+
+      <div class="row tight">
+        <input id="bulkChar" class="grow" list="charOptions" placeholder="Character name (bulk assign to selection)"/>
+        <datalist id="charOptions"></datalist>
+        <button class="btn sm" id="btnBulkAssign">Assign</button>
+        <button class="btn sm ghost" id="btnBulkClear">Unassign</button>
+      </div>
+
+      <div class="cuts">
+        <div class="cut-row head">
+          <span class="cut-sel"></span>
+          <span class="cut-idx">#</span>
+          <span class="cut-times">In &rarr; Out</span>
+          <span class="cut-name">Clip</span>
+          <span class="cut-chips">Characters</span>
+        </div>
+        <div id="cutTable" role="table" aria-label="Detected cuts"></div>
+      </div>
+      <button class="btn xs block" id="btnMore" hidden>Show more cuts</button>
+    </section>
+
+    <!-- ───────────── 3. BINS / NAMING ───────────── -->
+    <section class="card" id="cardNaming">
+      <div class="card-head"><h2><span class="step">3</span>Bins &amp; sequence names</h2></div>
+      <div class="row wrap">
+        <label class="field grow">
+          <span>Root bin</span>
+          <input id="rootBinName" type="text" placeholder="Character Scenepacks"/>
+        </label>
+        <label class="check">
+          <input id="perCharBin" type="checkbox"/>
+          <span>Per-character sub-bin</span>
+        </label>
+      </div>
+      <div class="row wrap">
+        <label class="field grow">
+          <span>Sequence name pattern</span>
+          <input id="namePattern" type="text" placeholder="{character}"/>
+        </label>
+        <label class="field">
+          <span>If sequence exists</span>
+          <select id="existingPolicy">
+            <option value="reuse">Reuse &amp; rebuild</option>
+            <option value="version">Create versioned copy</option>
+          </select>
+        </label>
+      </div>
+      <p class="meta-line">Tokens: <code>{character}</code> <code>{source}</code> <code>{date}</code> <code>{time}</code> <code>{index}</code></p>
+      <p class="meta-line" id="patternPreview"></p>
+
+      <div class="roster-wrap">
+        <div class="row tight">
+          <input id="charInput" class="grow" type="text" placeholder="Add character (e.g. Lilith)"/>
+          <button class="btn sm" id="btnAddChar">Add</button>
+        </div>
+        <div class="roster" id="charRoster"></div>
+      </div>
+    </section>
+
+    <!-- ───────────── 4. ASSEMBLY ───────────── -->
+    <section class="card" id="cardAssembly">
+      <div class="card-head"><h2><span class="step">4</span>Assembly</h2></div>
+
+      <div class="radio-list">
+        <label class="radio">
+          <input type="radio" name="placement" value="contiguous" id="placementContiguous" checked/>
+          <span><strong>Contiguous scenepack</strong><em>Back-to-back clips, zero gaps, Main (Cut) order.</em></span>
+        </label>
+        <label class="radio">
+          <input type="radio" name="placement" value="timecode" id="placementTimecode"/>
+          <span><strong>Original Main (Cut) timecode</strong><em>Clips sit at their source positions; gaps are preserved.</em></span>
+        </label>
+      </div>
+
+      <div class="row wrap">
+        <label class="check">
+          <input id="handlesEnabled" type="checkbox"/>
+          <span>Frame handles</span>
+        </label>
+        <label class="field slim">
+          <span>Frames &plusmn;</span>
+          <input id="handleFrames" type="number" min="0" max="120" step="1" value="6"/>
+        </label>
+        <label class="field grow">
+          <span>Audio</span>
+          <select id="audioMode">
+            <option value="none">Video only (clean scenepack)</option>
+            <option value="linked">Video + linked audio</option>
+          </select>
+        </label>
+      </div>
+      <p class="meta-line" id="handleNote">Handles are clamped to the source media bounds.</p>
+    </section>
+
+  </main>
+
+  <footer class="app-foot">
+    <div class="progress" aria-hidden="true"><div class="bar" id="progressBar"></div></div>
+    <div class="foot-row">
+      <span id="status" class="status">Ready</span>
+      <span id="progressText" class="muted"></span>
+    </div>
+    <div class="foot-actions">
+      <button class="btn" id="btnValidate">Validate plan</button>
+      <button class="btn primary grow" id="btnBuild">Build scenepacks</button>
+    </div>
+    <details class="log">
+      <summary>Activity log</summary>
+      <pre id="logBody"></pre>
+    </details>
+  </footer>
+
+</div>
+
+<script src="lib/csinterface-lite.js"></script>
+<script src="js/timecode.js"></script>
+<script src="js/state.js"></script>
+<script src="js/bridge.js"></script>
+<script src="js/panel.js"></script>
+</body>
+</html>

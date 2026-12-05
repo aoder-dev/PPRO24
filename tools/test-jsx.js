@@ -1,0 +1,720 @@
+#!/usr/bin/env node
+/*
+ * test-jsx.js — runs extension/jsx/hostscript.jsx against a stubbed Premiere DOM.
+ *
+ * This is not an emulator: it models only the ExtendScript surface the host
+ * script touches (Project, Bin, Sequence, Track, TrackItem, ProjectItem, Marker)
+ * so the algorithms can be checked without Premiere Pro:
+ *
+ *   · JSON shim round-trip (ExtendScript has no JSON)
+ *   · tick/time helpers and naming tokens
+ *   · clip scan and scene-marker scan (incl. auto mode fallback)
+ *   · handle clamping at head (frame 0) and tail (media end)
+ *   · contiguous insert positions (zero gaps) vs original-timecode positions
+ *   · video-only vs linked-audio insertion, source mark capture/restore
+ *   · bin creation, sequence reuse / versioning, settings mismatch reporting
+ *   · the {"ok":…} / {"ok":false,"error":…} protocol
+ *
+ * Also loads the panel's pure modules (timecode.js, state.js) and checks the
+ * conversions/formatting the UI relies on.
+ */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+
+const ROOT = path.resolve(__dirname, '..');
+const TPS = 254016000000;
+const FPS = 24;
+const FRAME = TPS / FPS;            // 10584000000 ticks
+const f = (frames) => frames * FRAME;
+
+let checks = 0;
+function ok(name, fn) {
+  fn();
+  checks++;
+  console.log('  ok   ' + name);
+}
+
+/* ── stubbed Premiere DOM ─────────────────────────────────────────────── */
+
+function collection(arr) {
+  return new Proxy(arr, {
+    get(target, prop) {
+      if (typeof prop === 'string') {
+        if (prop === 'numItems' || prop === 'numTracks' || prop === 'numSequences' || prop === 'numMarkers') {
+          return target.length;
+        }
+        if (/^\d+$/.test(prop)) return target[Number(prop)];
+      }
+      return target[prop];
+    }
+  });
+}
+
+function makeMedia(name, mediaPath, nodeId, frames) {
+  const item = {
+    nodeId,
+    name,
+    durationTicks: f(frames),
+    _in: null,
+    _out: null,
+    children: undefined,
+    getMediaPath() { return mediaPath; },
+    getProjectMetadata() { return ''; },                    // force the getOutPoint path
+    getInPoint() { return item._in === null ? null : { ticks: item._in }; },
+    getOutPoint() { return { ticks: item._out === null ? item.durationTicks : item._out }; },
+    setInPoint(ticks) { item._in = ticks; return true; },
+    setOutPoint(ticks) { item._out = ticks; return true; },
+    clearInPoint() { item._in = null; },
+    clearOutPoint() { item._out = null; }
+  };
+  return item;
+}
+
+function makeBin(name, nodeId) {
+  const children = [];
+  return {
+    nodeId,
+    name,
+    _children: children,
+    children: collection(children),
+    createBin(childName) {
+      const child = makeBin(childName, 'bin-' + childName + '-' + children.length);
+      children.push(child);
+      return child;
+    },
+    getMediaPath() { return ''; }
+  };
+}
+
+function makeSettings(width, height, fps, channels) {
+  return {
+    videoFrameWidth: width,
+    videoFrameHeight: height,
+    videoPixelAspectRatio: 1,
+    audioChannelCount: channels,
+    audioSampleRate: 48000,
+    videoFrameRate: { ticks: TPS / fps, seconds: fps }
+  };
+}
+
+function makeTrack(kind, sequence) {
+  const clips = [];
+  const track = {
+    kind,
+    _clips: clips,
+    clips: collection(clips),
+    overwriteClip(item, ticks) {
+      const inTicks = item._in === null ? 0 : item._in;
+      const outTicks = item._out === null ? item.durationTicks : item._out;
+      const clip = {
+        start: { ticks },
+        end: { ticks: ticks + (outTicks - inTicks) },
+        inPoint: { ticks: inTicks },
+        outPoint: { ticks: outTicks },
+        projectItem: item,
+        name: item.name,
+        markers: collection([]),
+        // what the insert actually carried at call time
+        _insertedIn: inTicks,
+        _insertedOut: outTicks
+      };
+      clip.remove = function () {
+        const idx = clips.indexOf(clip);
+        if (idx >= 0) clips.splice(idx, 1);
+        if (sequence) sequence._recalc();
+        return true;
+      };
+      clips.push(clip);
+      if (sequence) sequence._recalc();
+      return true;
+    },
+    insertClip(item, ticks) { return track.overwriteClip(item, ticks); }
+  };
+  return track;
+}
+
+function makeSequence(name, id, settings) {
+  const sequence = {
+    name,
+    sequenceID: id,
+    _settings: settings,
+    _markers: [],
+    _refuseSetSettings: false,
+    markers: collection([]),
+    end: { ticks: 0 },
+    getSettings() { return sequence._settings; },
+    setSettings(next) {
+      if (sequence._refuseSetSettings) throw new Error('setSettings is not supported for this sequence');
+      // Some host/media combinations accept the call and keep media settings.
+      if (sequence._ignoreSetSettings) return;
+      sequence._settings = next;
+    },
+    _recalc() {
+      let max = 0;
+      const tracks = sequence.videoTracks._clips.concat(sequence.audioTracks._clips);
+      tracks.forEach((track) => track._clips.forEach((clip) => {
+        if (clip.end.ticks > max) max = clip.end.ticks;
+      }));
+      sequence.end.ticks = max;
+    }
+  };
+  const vTrack = makeTrack('video', sequence);
+  const aTrack = makeTrack('audio', sequence);
+  sequence.videoTracks = collection([vTrack]);
+  sequence.audioTracks = collection([aTrack]);
+  sequence.videoTracks._clips = [vTrack];
+  sequence.audioTracks._clips = [aTrack];
+  sequence.projectItem = { nodeId: 'seq-' + id, name, children: undefined };
+  return sequence;
+}
+
+function makeProject() {
+  const root = makeBin('Root', 'root');
+  const sequences = [];
+  let counter = 0;
+
+  const project = {
+    name: 'Test.prproj',
+    rootItem: root,
+    sequences: collection(sequences),
+    activeSequence: null,
+    _sequences: sequences,
+    _nextSequenceSettings: null,
+    _ignoreSetSettings: false,
+    createNewSequenceFromClips(name, items, bin) {
+      counter += 1;
+      const settings = project._nextSequenceSettings || makeSettings(1920, 1080, FPS, 2);
+      const sequence = makeSequence(name, 'gen-' + counter, settings);
+      sequence._ignoreSetSettings = !!project._ignoreSetSettings;
+      // Premiere pre-fills V1 (and A1) with the reference clip; the item's own
+      // source marks are left as they were.
+      const item = items[0];
+      const savedIn = item._in;
+      const savedOut = item._out;
+      item._in = 0;
+      item._out = item.durationTicks;
+      sequence.videoTracks[0].overwriteClip(item, 0);
+      item._in = savedIn;
+      item._out = savedOut;
+      if (bin && bin._children) bin._children.push(sequence.projectItem);
+      sequences.push(sequence);
+      return sequence;
+    },
+    createNewSequence(name, id) {
+      counter += 1;
+      const sequence = makeSequence(name, id || ('gen-' + counter), makeSettings(1280, 720, FPS, 2));
+      sequences.push(sequence);
+      return sequence;
+    },
+    openSequence(id) {
+      project.activeSequence = sequences.find((s) => s.sequenceID === id) || null;
+      return true;
+    }
+  };
+  return project;
+}
+
+function buildSourceSequence(project, options) {
+  const opts = options || {};
+  const media = makeMedia('STEPS.mov', '/media/STEPS.mov', 'node-media-1', 100);
+  project.rootItem.children.push(media);
+
+  const sequence = makeSequence('STEPS_SDR', 'src', makeSettings(1920, 1080, FPS, 2));
+  project.sequences.push(sequence);
+
+  const layout = opts.markerClip ? [] : (opts.clips || [
+    { start: 0, frames: 17, in: 3, out: 20, audio: false },
+    { start: f(20), frames: 15, in: 30, out: 45, audio: true },
+    { start: f(40), frames: 48, in: 50, out: 98, audio: false }
+  ]);
+
+  layout.forEach((spec) => {
+    const clipTrack = sequence.videoTracks[0]._clips;
+    clipTrack.push({
+      start: { ticks: spec.start },
+      end: { ticks: spec.start + f(spec.frames) },
+      inPoint: { ticks: f(spec.in) },
+      outPoint: { ticks: f(spec.out) },
+      projectItem: media,
+      name: 'STEPS',
+      markers: collection([])
+    });
+    if (spec.audio) {
+      sequence.audioTracks[0]._clips.push({
+        start: { ticks: spec.start },
+        end: { ticks: spec.start + f(spec.frames) },
+        inPoint: { ticks: f(spec.in) },
+        outPoint: { ticks: f(spec.out) },
+        projectItem: media,
+        name: 'STEPS',
+        markers: collection([])
+      });
+    }
+  });
+
+  // marker layout: one long clip and scene markers in sequence time
+  (opts.markers || []).forEach((framesAt) => {
+    sequence._markers.push({ start: { ticks: f(framesAt) }, name: 'Scene ' + framesAt });
+  });
+  sequence.markers = collection(sequence._markers);
+  if (opts.markerClip) {
+    sequence.videoTracks[0]._clips.push({
+      start: { ticks: 0 },
+      end: { ticks: f(opts.markerClip.frames) },
+      inPoint: { ticks: 0 },
+      outPoint: { ticks: f(opts.markerClip.frames) },
+      projectItem: media,
+      name: 'STEPS',
+      markers: collection([])
+    });
+  }
+  if (opts.end) sequence.end.ticks = f(opts.end);
+  else sequence._recalc();
+  return sequence;
+}
+
+function loadHost(project) {
+  const source = fs.readFileSync(path.join(ROOT, 'extension/jsx/hostscript.jsx'), 'utf8');
+  const sandbox = {
+    $: {},
+    app: { version: '24.6.0', project },
+    console
+  };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(source, context, { filename: 'hostscript.jsx' });
+  return context;
+}
+
+function invoke(ctx, command, args) {
+  return JSON.parse(ctx.$._scenepack.invoke(command, JSON.stringify(args || {})));
+}
+
+function mediaFromBin(bin, name) {
+  let found = null;
+  const walk = (item) => {
+    if (!item || found) return;
+    if (item.name === name && !item.children) { found = item; return; }
+    const kids = item.children;
+    if (!kids) return;
+    for (let i = 0; i < kids.numItems; i++) walk(kids[i]);
+  };
+  walk(bin);
+  return found;
+}
+
+/* ── 1. JSON shim ─────────────────────────────────────────────────────── */
+console.log('\nJSON shim');
+{
+  const ctx = loadHost(makeProject());
+  const J = ctx.SPB_JSON;
+  ok('round-trips a nested payload byte-for-byte', () => {
+    const sample = {
+      a: 1, b: [true, false, null], neg: -12.5,
+      text: 'quote " backslash \\ newline \n tab \t tab-end',
+      nested: { arms: [{ character: 'Lilith', cuts: [1, 2] }] },
+      unicode: 'ünïcødé — ok'
+    };
+    const text = J.stringify(sample);
+    assert.strictEqual(J.stringify(J.parse(text)), text);
+  });
+  ok('rejects malformed JSON', () => {
+    assert.throws(() => J.parse('{bad}'));
+    assert.throws(() => J.parse('[1,2'));
+  });
+  ok('escapes control characters', () => {
+    assert.strictEqual(J.stringify('a\u0001b'), '"a\\u0001b"');
+  });
+}
+
+/* ── 2. ticks / naming ───────────────────────────────────────────────── */
+console.log('\nHost helpers');
+{
+  const ctx = loadHost(makeProject());
+  ok('converts Time objects and seconds to ticks', () => {
+    assert.strictEqual(ctx.spbTicks({ ticks: 123 }), 123);
+    assert.strictEqual(ctx.spbTicks({ seconds: 2 }), 2 * TPS);
+    assert.strictEqual(ctx.spbTicks(null), 0);
+    assert.strictEqual(ctx.spbFrameTicks(24), FRAME);
+  });
+  ok('sanitises bin/sequence names', () => {
+    assert.strictEqual(ctx.spbSanitizeName('  Lilith/V2  '), 'Lilith-V2');
+    assert.strictEqual(ctx.spbSanitizeName('a:b*c?"d"<e>|f'), 'a-b-c--d--e--f');
+    assert.strictEqual(ctx.spbSanitizeName('   '), '');
+  });
+  ok('expands naming tokens', () => {
+    assert.strictEqual(ctx.spbFormatName('{character}', 'Lilith', 'STEPS', 1), 'Lilith');
+    assert.strictEqual(ctx.spbFormatName('{character}_{index}', 'Priscilla', 'STEPS', 3), 'Priscilla_3');
+    assert.match(ctx.spbFormatName('{character}_{date}', 'Lilith', 'STEPS', 1), /^Lilith_\d{4}-\d{2}-\d{2}$/);
+  });
+  ok('answers ping', () => {
+    const res = invoke(ctx, 'ping');
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.data.version, '1.0.0');
+    assert.strictEqual(res.data.projectOpen, true);
+  });
+}
+
+/* ── 3. clip scan ────────────────────────────────────────────────────── */
+console.log('\nClip scan');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const res = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' });
+
+  ok('returns one cut per timeline clip', () => {
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.data.cuts.length, 3);
+    assert.deepStrictEqual(res.data.cuts.map((c) => c.index), [1, 2, 3]);
+    assert.strictEqual(res.data.mode, 'clips');
+  });
+  ok('reports sequence settings', () => {
+    assert.strictEqual(res.data.sequence.fps, 24);
+    assert.strictEqual(res.data.sequence.width, 1920);
+    assert.strictEqual(res.data.sequence.audioChannels, 2);
+    assert.strictEqual(res.data.sequence.name, 'STEPS_SDR');
+  });
+  ok('carries media in/out and source identity', () => {
+    const cut = res.data.cuts[0];
+    assert.strictEqual(cut.inPoint, f(3));
+    assert.strictEqual(cut.outPoint, f(20));
+    assert.strictEqual(cut.duration, f(17));
+    assert.strictEqual(cut.mediaId, 'node-media-1');
+    assert.strictEqual(cut.mediaPath, '/media/STEPS.mov');
+    assert.strictEqual(cut.mediaDuration, f(100));
+  });
+  ok('detects linked audio per cut', () => {
+    assert.deepStrictEqual(res.data.cuts.map((c) => c.hasAudio), [false, true, false]);
+  });
+  ok('fails clearly when the sequence id is unknown', () => {
+    const bad = invoke(ctx, 'scanSequence', { sequenceId: 'nope', videoTrackIndex: 0, mode: 'auto' });
+    assert.strictEqual(bad.ok, false);
+    assert.match(bad.error, /No Main \(Cut\) sequence/);
+  });
+  ok('fails clearly for a missing video track', () => {
+    const bad = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 4, mode: 'clips' });
+    assert.strictEqual(bad.ok, false);
+    assert.match(bad.error, /no video track V5/);
+  });
+}
+
+/* ── 4. marker scan ─────────────────────────────────────────────────── */
+console.log('\nScene marker scan');
+{
+  const project = makeProject();
+  buildSourceSequence(project, { markerClip: { frames: 100 }, markers: [0, 20, 50], end: 90 });
+  const ctx = loadHost(project);
+
+  const auto = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'auto' });
+  ok('auto mode prefers markers over a single clip', () => {
+    assert.strictEqual(auto.ok, true, auto.error);
+    assert.strictEqual(auto.data.mode, 'markers');
+    assert.strictEqual(auto.data.cuts.length, 3);
+  });
+  ok('derives media ranges from marker positions', () => {
+    const cuts = auto.data.cuts;
+    assert.deepStrictEqual(cuts.map((c) => c.start), [0, f(20), f(50)]);
+    assert.deepStrictEqual(cuts.map((c) => c.end), [f(20), f(50), f(90)]);
+    assert.deepStrictEqual(cuts.map((c) => c.inPoint), [0, f(20), f(50)]);
+    assert.deepStrictEqual(cuts.map((c) => c.outPoint), [f(20), f(50), f(90)]);
+  });
+  const forced = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' });
+  ok('explicit clips mode ignores markers', () => {
+    assert.strictEqual(forced.data.mode, 'clips');
+    assert.strictEqual(forced.data.cuts.length, 1);
+  });
+}
+
+/* ── 5. planning / validation ───────────────────────────────────────── */
+console.log('\nPlan validation');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const scan = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' });
+  const cuts = scan.data.cuts;
+
+  const base = invoke(ctx, 'validateJob', {
+    sourceSequenceId: 'src',
+    characters: [{ character: 'Lilith', cuts }],
+    options: { placement: 'contiguous', audioMode: 'none', handles: { enabled: false, frames: 0 } }
+  });
+
+  ok('sums the contiguous timeline length', () => {
+    assert.strictEqual(base.ok, true, base.error);
+    assert.strictEqual(base.data.characters[0].valid, 3);
+    assert.strictEqual(base.data.characters[0].durationTicks, f(17 + 15 + 48));
+    assert.strictEqual(base.data.characters[0].sequenceName, 'Lilith');
+  });
+
+  const clamped = invoke(ctx, 'validateJob', {
+    sourceSequenceId: 'src',
+    characters: [{ character: 'Lilith', cuts }],
+    options: { placement: 'contiguous', audioMode: 'none', handles: { enabled: true, frames: 5 } }
+  });
+  ok('reports head and tail handle clamps', () => {
+    const row = clamped.data.characters[0];
+    assert.strictEqual(row.headClamps, 1);          // cut 1 starts at frame 3, 5-frame handle → 0
+    assert.strictEqual(row.tailClamps, 1);          // cut 3 ends at frame 98 of 100
+    assert.strictEqual(row.durationTicks, f(25 + 25 + 55));
+  });
+
+  const multi = invoke(ctx, 'validateJob', {
+    sourceSequenceId: 'src',
+    characters: [
+      { character: 'Lilith', cuts: [cuts[0], cuts[1]] },
+      { character: 'Cinderella', cuts: [cuts[2]] }
+    ],
+    options: { handles: { enabled: false, frames: 0 } }
+  });
+  ok('plans several characters independently', () => {
+    assert.deepStrictEqual(multi.data.characters.map((c) => c.valid), [2, 1]);
+    assert.strictEqual(multi.data.totalDurationTicks, f(17 + 15 + 48));
+  });
+
+  const missing = invoke(ctx, 'validateJob', {
+    sourceSequenceId: 'src',
+    characters: [{ character: 'Ghost', cuts: [{ index: 1, inPoint: 0, outPoint: f(5), mediaId: 'gone' }] }],
+    options: {}
+  });
+  ok('skips cuts whose media is gone', () => {
+    assert.strictEqual(missing.data.characters[0].valid, 0);
+    assert.strictEqual(missing.data.characters[0].failed, 1);
+    assert.match(missing.data.characters[0].failures[0].reason, /not in the project/);
+  });
+}
+
+/* ── 6. contiguous build ────────────────────────────────────────────── */
+console.log('\nContiguous build');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const scan = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' });
+  const cuts = scan.data.cuts;
+  const media = mediaFromBin(project.rootItem, 'STEPS.mov');
+
+  const res = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src',
+    character: 'Lilith',
+    cuts,
+    options: {
+      rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+      existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+      handles: { enabled: false, frames: 0 }
+    }
+  });
+
+  ok('creates the character bin and sequence', () => {
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.data.binPath, 'Character Scenepacks / Lilith');
+    assert.strictEqual(res.data.sequenceName, 'Lilith');
+    assert.strictEqual(res.data.created, true);
+    assert.strictEqual(res.data.inserted, 3);
+    assert.strictEqual(res.data.skipped, 0);
+  });
+  ok('inserts back-to-back with zero gaps', () => {
+    const sequence = project.sequences.find((s) => s.sequenceID === res.data.sequenceId);
+    const clips = sequence.videoTracks[0]._clips;
+    assert.deepStrictEqual(clips.map((c) => c.start.ticks), [0, f(17), f(17 + 15)]);
+    assert.deepStrictEqual(clips.map((c) => c.end.ticks), [f(17), f(17 + 15), f(17 + 15 + 48)]);
+  });
+  ok('uses the requested media ranges', () => {
+    const sequence = project.sequences.find((s) => s.sequenceID === res.data.sequenceId);
+    const clips = sequence.videoTracks[0]._clips;
+    assert.deepStrictEqual(clips.map((c) => c._insertedIn), [f(3), f(30), f(50)]);
+    assert.deepStrictEqual(clips.map((c) => c._insertedOut), [f(20), f(45), f(98)]);
+  });
+  ok('leaves audio untouched in video-only mode', () => {
+    const sequence = project.sequences.find((s) => s.sequenceID === res.data.sequenceId);
+    assert.strictEqual(sequence.audioTracks[0]._clips.length, 0);
+  });
+  ok('restores the master clip source marks to their pre-build equivalent', () => {
+    // getOutPoint() reports the media end for unmarked footage, so "no out mark"
+    // and "out mark at the media end" are the same insertion range.
+    assert.ok(media._in === null || media._in === 0, 'in mark left at ' + media._in);
+    assert.ok(media._out === null || media._out === media.durationTicks,
+      'out mark left at ' + media._out);
+  });
+  ok('opens the new sequence in the timeline', () => {
+    assert.strictEqual(project.activeSequence.sequenceID, res.data.sequenceId);
+  });
+}
+
+/* ── 7. handles, timecode placement, linked audio ───────────────────── */
+console.log('\nHandles, timecode placement, audio');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+
+  const handled = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Handles', cuts,
+    options: {
+      rootBinName: 'Character Scenepacks', perCharBin: false, namePattern: '{character}',
+      placement: 'contiguous', audioMode: 'none', handles: { enabled: true, frames: 5 }
+    }
+  });
+  ok('applies clamped handles around each cut', () => {
+    assert.strictEqual(handled.ok, true, handled.error);
+    const sequence = project.sequences.find((s) => s.sequenceID === handled.data.sequenceId);
+    const clips = sequence.videoTracks[0]._clips;
+    assert.deepStrictEqual(clips.map((c) => c._insertedIn), [0, f(25), f(45)]);
+    assert.deepStrictEqual(clips.map((c) => c._insertedOut), [f(25), f(50), f(100)]);
+    assert.deepStrictEqual(clips.map((c) => c.start.ticks), [0, f(25), f(50)]);
+    assert.strictEqual(handled.data.headClamps, 1);
+    assert.strictEqual(handled.data.tailClamps, 1);
+    assert.strictEqual(handled.data.binPath, 'Character Scenepacks');
+  });
+
+  const timed = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Timecode', cuts,
+    options: {
+      rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}_TC',
+      placement: 'timecode', audioMode: 'linked', handles: { enabled: false, frames: 0 }
+    }
+  });
+  ok('keeps the original Main (Cut) positions in timecode mode', () => {
+    assert.strictEqual(timed.ok, true, timed.error);
+    const sequence = project.sequences.find((s) => s.sequenceID === timed.data.sequenceId);
+    assert.deepStrictEqual(sequence.videoTracks[0]._clips.map((c) => c.start.ticks), [0, f(20), f(40)]);
+    assert.strictEqual(sequence.name, 'Timecode_TC');
+  });
+  ok('adds linked audio in linked mode', () => {
+    const sequence = project.sequences.find((s) => s.sequenceID === timed.data.sequenceId);
+    assert.deepStrictEqual(sequence.audioTracks[0]._clips.map((c) => c.start.ticks), [0, f(20), f(40)]);
+    assert.strictEqual(sequence.audioTracks[0]._clips.length, 3);
+  });
+}
+
+/* ── 8. reuse / versioning / settings ───────────────────────────────── */
+console.log('\nReuse, versioning, settings');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+
+  const first = invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts, options });
+  const second = invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts, options });
+  ok('reuses and rebuilds an existing sequence without duplicating clips', () => {
+    assert.strictEqual(second.ok, true, second.error);
+    assert.strictEqual(second.data.reused, true);
+    assert.strictEqual(second.data.sequenceId, first.data.sequenceId);
+    const sequence = project.sequences.find((s) => s.sequenceID === second.data.sequenceId);
+    assert.strictEqual(sequence.videoTracks[0]._clips.length, 3);
+    assert.match(second.data.warnings.join(' '), /Reused "Lilith" and cleared 3 existing clip/);
+  });
+  ok('creates a versioned copy when asked', () => {
+    const third = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Lilith', cuts,
+      options: Object.assign({}, options, { existingPolicy: 'version' })
+    });
+    assert.strictEqual(third.data.sequenceName, 'Lilith (2)');
+    assert.strictEqual(third.data.created, true);
+  });
+  ok('reports a frame-size mismatch instead of failing', () => {
+    // Media is 4K and the host ignores setSettings: the build must still finish,
+    // but say so.
+    project._nextSequenceSettings = makeSettings(3840, 2160, FPS, 2);
+    project._ignoreSetSettings = true;
+    const mismatch = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Priscilla', cuts, options
+    });
+    assert.strictEqual(mismatch.ok, true, mismatch.error);
+    assert.match(mismatch.data.warnings.join(' '), /width is 3840, Main \(Cut\) is 1920/);
+  });
+}
+
+/* ── 9. error protocol ──────────────────────────────────────────────── */
+console.log('\nProtocol');
+{
+  const ctx = loadHost(makeProject());
+  ok('reports unknown commands', () => {
+    const res = invoke(ctx, 'nope');
+    assert.strictEqual(res.ok, false);
+    assert.match(res.error, /Unknown command/);
+  });
+  ok('reports unreadable arguments', () => {
+    const res = JSON.parse(ctx.$._scenepack.invoke('ping', '{broken'));
+    assert.strictEqual(res.ok, false);
+    assert.match(res.error, /Could not read the arguments/);
+  });
+  ok('builds nothing when no cut is supplied', () => {
+    const res = JSON.parse(ctx.$._scenepack.invoke('buildCharacter', JSON.stringify({
+      sourceSequenceId: 'missing', character: 'X', cuts: []
+    })));
+    assert.strictEqual(res.ok, false);
+    assert.match(res.error, /no longer available/);
+  });
+}
+
+/* ── 10. panel pure modules ─────────────────────────────────────────── */
+console.log('\nPanel modules (timecode.js, state.js)');
+{
+  const store = {};
+  const win = {
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); }
+    }
+  };
+  const sandbox = { window: win, JSON, Math, Date, String, Number, Object, Array, isFinite, parseInt, parseFloat };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'extension/js/timecode.js'), 'utf8'), context);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'extension/js/state.js'), 'utf8'), context);
+  const TC = win.TC;
+  const S = win.SPBState;
+
+  ok('converts ticks and frames to non-drop timecode', () => {
+    assert.strictEqual(TC.framesToTimecode(0, 24), '00:00:00:00');
+    assert.strictEqual(TC.framesToTimecode(24 * 3661 + 5, 24), '01:01:01:05');
+    assert.strictEqual(TC.ticksToTimecode(f(3), 24), '00:00:00:03');
+    assert.strictEqual(TC.framesToTicks(3, 24), f(3));
+  });
+  ok('handles drop-frame at 29.97', () => {
+    assert.strictEqual(TC.framesToTimecode(1800, 29.97), '00:01:00;02');
+    assert.strictEqual(TC.framesToTimecode(17982, 29.97), '00:10:00;00');
+  });
+  ok('parses timecode back to ticks', () => {
+    assert.strictEqual(TC.timecodeToTicks('00:00:00:03', 24), f(3));
+    assert.strictEqual(TC.timecodeToTicks('nonsense', 24), -1);
+  });
+  ok('expands the same naming tokens as the host', () => {
+    assert.strictEqual(S.formatSequenceName('{character}', { character: 'Lilith' }), 'Lilith');
+    assert.strictEqual(S.formatSequenceName('{character}_v{index}', { character: 'Lilith', index: 2 }), 'Lilith_v2');
+    assert.strictEqual(S.sanitizeName('Lilith/V2'), 'Lilith-V2');
+  });
+  ok('de-duplicates the roster and sorts it', () => {
+    const names = S.effectiveCharacters(['Lilith', 'lilith', 'Priscilla'], { 1: ['Cinderella'] });
+    // Array.from() normalises the vm realm's array prototype before comparing.
+    assert.deepStrictEqual(Array.from(names), ['Cinderella', 'Lilith', 'Priscilla']);
+  });
+  ok('builds one ordered plan per character', () => {
+    const cuts = [{ index: 1, start: 0 }, { index: 2, start: f(20) }];
+    const plan = S.buildPlan(cuts, { 1: ['B', 'A'], 2: ['B'] });
+    assert.deepStrictEqual(Array.from(plan, (p) => p.character), ['A', 'B']);
+    assert.deepStrictEqual(Array.from(plan[1].cuts, (c) => c.index), [1, 2]);
+  });
+  ok('persists settings through localStorage', () => {
+    const saved = S.defaults();
+    saved.rootBinName = 'Custom Packs';
+    saved.handlesEnabled = true;
+    S.save(saved);
+    const loaded = S.load();
+    assert.strictEqual(loaded.rootBinName, 'Custom Packs');
+    assert.strictEqual(loaded.handlesEnabled, true);
+  });
+}
+
+console.log('\n' + checks + ' checks passed.');

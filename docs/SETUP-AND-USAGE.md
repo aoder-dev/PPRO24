@@ -1,0 +1,147 @@
+# Setup, usage and troubleshooting
+
+## 1. Install the panel (unsigned CEP)
+
+CEP only loads extensions from fixed folders. Link (recommended, keeps edits live)
+or copy the `extension/` folder there under the bundle id
+`com.scenepack.builder`:
+
+**macOS**
+```bash
+# system-wide (needs sudo once)
+sudo ln -sfn "$(pwd)/extension" "/Library/Application Support/Adobe/CEP/extensions/com.scenepack.builder"
+# …or per user
+ln -sfn "$(pwd)/extension" "$HOME/Library/Application Support/Adobe/CEP/extensions/com.scenepack.builder"
+```
+
+**Windows (PowerShell)**
+```powershell
+# system-wide
+New-Item -ItemType SymbolicLink -Path "C:\Program Files (x86)\Common Files\Adobe\CEP\extensions\com.scenepack.builder" -Target "$PWD\extension"
+# …or per user
+New-Item -ItemType SymbolicLink -Path "$env:APPDATA\Adobe\CEP\extensions\com.scenepack.builder" -Target "$PWD\extension"
+```
+
+Or just run `tools/install-cep.sh` (macOS/Git Bash), which does the link and
+prints the debug-mode command for your OS.
+
+## 2. Allow unsigned panels (PlayerDebugMode)
+
+Premiere Pro 23.x and 24.x use CEP 11; some builds read the CSXS.12 key. Set
+both to be safe, then restart Premiere Pro.
+
+**macOS**
+```bash
+defaults write com.adobe.CSXS.11 PlayerDebugMode 1
+defaults write com.adobe.CSXS.12 PlayerDebugMode 1
+killall cfprefsd          # make the change visible to running apps
+```
+
+**Windows** — registry, `String` value `PlayerDebugMode = 1` under both:
+```
+HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.11
+HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
+```
+
+## 3. Load it in Premiere Pro 2024
+
+1. Open a project and a sequence.
+2. **Window ▸ Extensions ▸ Character Scenepack Builder**.
+3. The header should read `Premiere Pro · hostscript v1.0.0`. If it says
+   `Host not connected`, see §7.
+4. Remote debugging (optional): with the panel open, browse
+   `http://localhost:8092` in Chrome/Edge. Console snippets:
+   ```js
+   SPBHost.evalScript('$._scenepack.invoke("ping","{}")')
+   await SPBHost.call('getSequences', {})
+   ```
+
+## 4. Prepare the Main (Cut) sequence
+
+1. Put the movie on `V1` of a new sequence (`STEPS_SDR` in the example).
+2. Select the sequence in the Project panel and run
+   **Sequence ▸ Scene Edit Detection** (Apply to: *Sequence*, or *Clips*).
+   - *Apply to Sequence* splits the timeline into cut clips → detected by the
+     default **Auto** mode.
+   - *Apply to Clips* leaves one long clip with **clip markers**. Auto mode
+     falls back to markers; the cut markers are converted from source time to
+     sequence time for you.
+3. Keep any audio on `A1` if you want the *Video + linked audio* option.
+
+## 5. Build a scenepack
+
+1. **① Source** — pick `STEPS_SDR` (it defaults to the active sequence), leave
+   *Auto*, choose `V1`, press **Scan cuts**. The meta line confirms
+   `1920×1080 · 23.976 fps · 2 ch · N cuts`.
+2. **② Cuts** — assign characters:
+   - click a chip `×` to remove one, or
+   - tick several rows and type a name in the bulk field → **Assign**
+     (comma separated adds several characters to the same cut), or
+   - **Import** a JSON/CSV you prepared externally (see
+     [ASSIGNMENTS-FORMAT.md](ASSIGNMENTS-FORMAT.md)).
+   Filters (*Assigned only*, *Unassigned only*, the text box) narrow the table;
+   bulk actions apply to the selection, or to everything visible when nothing is
+   selected.
+3. **③ Bins & names** — set the root bin, decide on per-character sub-bins and
+   the sequence pattern. The preview line shows the exact path:
+   `Character Scenepacks / Lilith / Lilith`.
+4. **④ Assembly** —
+   - *Contiguous scenepack* (default): back-to-back, zero gaps, Main (Cut) order.
+   - *Original Main (Cut) timecode*: same positions as the source timeline.
+   - *Frame handles*: ±N frames, clamped to the media; head clamps at frame 0,
+     tail clamps at the media end, unknown media length ⇒ tail handles skipped.
+   - *Audio*: video-only (clean scenepack) or video + linked audio.
+5. **Validate plan** — read-only: per character `valid/requested`, target
+   sequence name, duration, clamp warnings and skipped cuts.
+6. **Build scenepacks** — validates again, then builds one character per host
+   call. Progress reads `Building Lilith (1/3)`.
+7. Premiere opens each new sequence as it is built. Finished sequences land in
+   the bins you configured; the log ends with
+   `Finished: 42 clip(s) inserted, 0 skipped.`
+
+### Rebuilds
+
+`If sequence exists` governs collisions with the sequence name:
+
+| Policy | Behaviour |
+|---|---|
+| **Reuse & rebuild** | Empties every track of the existing sequence and rebuilds it in place. Destructive by design — that is what makes re-running after fixing assignments cheap. |
+| **Create versioned copy** | Leaves the old sequence alone and creates `Lilith (2)`. |
+
+Bins are never deleted, and a character with no assigned cuts is skipped (never
+created empty).
+
+## 6. Handling the edge cases
+
+| Situation | What the panel does |
+|---|---|
+| No sequence selected / active | `Choose a Main (Cut) sequence first.` / `No sequence is open in the Timeline.` |
+| Sequence with no cuts | Scan fails with a hint to run Scene Edit Detection or change the mode. |
+| Multi-character scene | Assign several characters to the same cut; it is inserted into **each** character's pack. |
+| Unassigned cuts | Ignored by the build; the header shows `assigned / total` so nothing is silently lost. |
+| Cuts from an offline/renamed clip | Skipped individually with `cut #N: Source media is not in the project…`; the rest still builds. |
+| Handles beyond media | Clamped; the log reports `N cut(s) had handles clamped at the end of their media.` |
+| Marker segment longer than its clip | Shortened to the clip, marked with `*` in the table. |
+| Locked track | Reading still works; if Premiere refuses an insert the cut is reported as `Insert failed: …` rather than failing the whole character. |
+| Sequence settings cannot match | Build proceeds and reports the mismatch (`width is 3840, Main (Cut) is 1920`). |
+| Panel closed mid-build | The in-flight character finishes; the rest are simply not requested. Re-run with *Reuse & rebuild*. |
+
+## 7. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| No menu entry under **Window ▸ Extensions** | Wrong folder name (must be the bundle id `com.scenepack.builder`), or `PlayerDebugMode` not set, or Premiere was not restarted. |
+| Menu entry, panel blank | `manifest.xml` must point at `./index.html`; check the CEP log at `~/Library/Logs/CSXS/CEP11-PPRO.log` (macOS) or `%TEMP%\CEP11-PPRO.log`. |
+| `Host not connected` | `jsx/hostscript.jsx` failed to evaluate. Open DevTools (port 8092) and run `SPBHost.evalScript('$.evalFile("/full/path/to/jsx/hostscript.jsx")')` — the returned error is the actual syntax/runtime error. `tools/check.sh` catches most syntax problems before you get here. |
+| `Unreadable host response` | The JSX returned something that is not JSON — usually an uncaught error outside `spbInvoke`; reload the host with ↻ and re-check the log. |
+| Scan finds 1 cut only | The sequence was not actually split: switch *Detect from* to **Scene markers**, or re-run Scene Edit Detection with *Apply to: Sequence*. |
+| Timecodes look wrong | `fpsSource:"fallback"` in the meta line means the frame rate was unreadable and 25 fps is assumed for display only — the inserted media is unaffected. |
+| Inserts land at the wrong place | *Original Main (Cut) timecode* keeps source positions; switch to *Contiguous* for back-to-back packs. |
+| Exported file missing | Export uses the CEP file dialogs (`window.cep.fs`); if the host does not provide them the JSON is printed into the activity log instead. |
+
+## 8. Uninstall
+
+```bash
+rm "/Library/Application Support/Adobe/CEP/extensions/com.scenepack.builder"   # or the user copy
+```
+and set `PlayerDebugMode` back to `0` if you no longer load unsigned panels.

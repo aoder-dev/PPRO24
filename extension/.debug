@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Remote debugging: with the panel open, browse to http://localhost:8092
+  in Chrome/Edge to inspect the panel's DOM, console and network.
+  Port must be unique per extension on this machine.
+-->
+<ExtensionList>
+  <Extension Id="com.scenepack.builder.panel">
+    <HostList>
+      <Host Name="PPRO" Port="8092"/>
+    </HostList>
+  </Extension>
+</ExtensionList>

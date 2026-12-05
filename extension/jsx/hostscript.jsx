@@ -1,0 +1,1247 @@
+/*
+ * ============================================================================
+ *  hostscript.jsx — Character Scenepack Builder (Premiere Pro 2024, ExtendScript)
+ * ============================================================================
+ *
+ *  Loaded by the CEP panel (manifest <ScriptPath>, or $.evalFile from bridge.js).
+ *  Exposes exactly one entry point:
+ *
+ *      $._scenepack.invoke(commandName, jsonArgsString) -> jsonResultString
+ *
+ *  Commands
+ *      ping              -> host/version probe
+ *      getSequences      -> every sequence in the project + the active one
+ *      scanSequence      -> cut list from V(n) clips, or from scene markers
+ *      validateJob       -> dry-run of the build plan (no project changes)
+ *      buildCharacter    -> one character: bin + sequence + contiguous inserts
+ *
+ *  Everything is deliberately stateless apart from two caches (media items and
+ *  media durations); the panel may abort the job at any character boundary.
+ *
+ *  ExtendScript is ES3: no JSON, no Array#map/filter/indexOf, no const/let,
+ *  no String#trim. Helpers below cover those gaps explicitly.
+ * ============================================================================
+ */
+
+var SPB_VERSION = '1.0.0';
+var SPB_TPS = 254016000000;   // Premiere's ticks per second
+var SPB_MEDIA = {};           // nodeId -> ProjectItem (live references)
+var SPB_DURATIONS = {};       // nodeId -> media duration in ticks
+
+/* ---------------------------------------------------------------------------
+ * JSON (ExtendScript ships no JSON object)
+ * ------------------------------------------------------------------------- */
+var SPB_JSON = (function () {
+    var ESC = { '"': '\\"', '\\': '\\\\', '\b': '\\b', '\f': '\\f', '\n': '\\n', '\r': '\\r', '\t': '\\t' };
+
+    function quote(s) {
+        var out = '"', i, c, code, hex;
+        for (i = 0; i < s.length; i++) {
+            c = s.charAt(i);
+            if (ESC[c]) {
+                out += ESC[c];
+            } else {
+                code = s.charCodeAt(i);
+                if (code < 32) {
+                    hex = code.toString(16);
+                    while (hex.length < 4) { hex = '0' + hex; }
+                    out += '\\u' + hex;
+                } else {
+                    out += c;
+                }
+            }
+        }
+        return out + '"';
+    }
+
+    function stringify(value) {
+        var t = typeof value, i, parts, keys, k;
+        if (value === null || value === undefined) { return 'null'; }
+        if (t === 'number') { return isFinite(value) ? String(value) : 'null'; }
+        if (t === 'boolean') { return value ? 'true' : 'false'; }
+        if (t === 'string') { return quote(value); }
+        if (value instanceof Array) {
+            parts = [];
+            for (i = 0; i < value.length; i++) { parts.push(stringify(value[i])); }
+            return '[' + parts.join(',') + ']';
+        }
+        if (t === 'object') {
+            keys = [];
+            for (k in value) { if (value.hasOwnProperty(k)) { keys.push(k); } }
+            parts = [];
+            for (i = 0; i < keys.length; i++) {
+                parts.push(quote(keys[i]) + ':' + stringify(value[keys[i]]));
+            }
+            return '{' + parts.join(',') + '}';
+        }
+        return 'null';
+    }
+
+    function parse(text) {
+        var at = 0;
+
+        function fail(msg) { throw new Error('JSON: ' + msg + ' at ' + at); }
+        function ws() { while (at < text.length && ' \t\n\r'.indexOf(text.charAt(at)) >= 0) { at++; } }
+
+        function value() {
+            ws();
+            var c = text.charAt(at);
+            if (c === '{') { return object(); }
+            if (c === '[') { return array(); }
+            if (c === '"') { return str(); }
+            if (c === '-' || (c >= '0' && c <= '9')) { return number(); }
+            if (text.substr(at, 4) === 'true') { at += 4; return true; }
+            if (text.substr(at, 5) === 'false') { at += 5; return false; }
+            if (text.substr(at, 4) === 'null') { at += 4; return null; }
+            fail('unexpected ' + c);
+        }
+
+        function object() {
+            var out = {}, key, val;
+            at++; ws();
+            if (text.charAt(at) === '}') { at++; return out; }
+            while (at < text.length) {
+                ws();
+                if (text.charAt(at) !== '"') { fail('expected a key'); }
+                key = str();
+                ws();
+                if (text.charAt(at) !== ':') { fail('expected :'); }
+                at++;
+                val = value();
+                out[key] = val;
+                ws();
+                if (text.charAt(at) === ',') { at++; continue; }
+                if (text.charAt(at) === '}') { at++; return out; }
+                fail('expected , or }');
+            }
+            fail('unterminated object');
+        }
+
+        function array() {
+            var out = [], val;
+            at++; ws();
+            if (text.charAt(at) === ']') { at++; return out; }
+            while (at < text.length) {
+                val = value();
+                out.push(val);
+                ws();
+                if (text.charAt(at) === ',') { at++; continue; }
+                if (text.charAt(at) === ']') { at++; return out; }
+                fail('expected , or ]');
+            }
+            fail('unterminated array');
+        }
+
+        function str() {
+            var out = '', c, code;
+            at++;
+            while (at < text.length) {
+                c = text.charAt(at++);
+                if (c === '"') { return out; }
+                if (c === '\\') {
+                    c = text.charAt(at++);
+                    if (c === 'u') {
+                        code = parseInt(text.substr(at, 4), 16);
+                        at += 4;
+                        out += String.fromCharCode(code);
+                    } else if (c === 'n') { out += '\n'; }
+                    else if (c === 't') { out += '\t'; }
+                    else if (c === 'r') { out += '\r'; }
+                    else if (c === 'b') { out += '\b'; }
+                    else if (c === 'f') { out += '\f'; }
+                    else { out += c; }
+                } else {
+                    out += c;
+                }
+            }
+            fail('unterminated string');
+        }
+
+        function number() {
+            var start = at, c, n;
+            while (at < text.length) {
+                c = text.charAt(at);
+                if ((c >= '0' && c <= '9') || c === '-' || c === '+' || c === '.' || c === 'e' || c === 'E') { at++; }
+                else { break; }
+            }
+            n = Number(text.substring(start, at));
+            if (!isFinite(n)) { fail('bad number'); }
+            return n;
+        }
+
+        return value();
+    }
+
+    return { stringify: stringify, parse: parse, quote: quote };
+})();
+
+/* ---------------------------------------------------------------------------
+ * Small utilities
+ * ------------------------------------------------------------------------- */
+function spbMsg(e) {
+    try { return (e && e.message) ? String(e.message) : String(e); } catch (x) { return 'unknown error'; }
+}
+
+function spbNum(v) {
+    var n = Number(v);
+    return isFinite(n) ? n : 0;
+}
+
+function spbTrim(s) {
+    var out = String(s == null ? '' : s);
+    while (out.length && ' \t\r\n'.indexOf(out.charAt(0)) >= 0) { out = out.substring(1); }
+    while (out.length && ' \t\r\n'.indexOf(out.charAt(out.length - 1)) >= 0) { out = out.substring(0, out.length - 1); }
+    return out;
+}
+
+function spbSanitizeName(name) {
+    var out = spbTrim(String(name == null ? '' : name));
+    out = out.replace(/[\\\/:*?"<>\|]/g, '-');
+    out = out.replace(/\s+/g, ' ');
+    return spbTrim(out);
+}
+
+/** Time object | number -> ticks. */
+function spbTicks(timeish) {
+    if (timeish === null || timeish === undefined) { return 0; }
+    if (typeof timeish === 'number') { return Math.round(timeish); }
+    var v = 0;
+    try { v = timeish.ticks; } catch (e) { v = 0; }
+    if (!v) {
+        try { v = timeish.seconds * SPB_TPS; } catch (e2) { v = 0; }
+    }
+    return Math.round(spbNum(v));
+}
+
+function spbFrameTicks(fps) {
+    if (!fps || fps <= 0) { return Math.round(SPB_TPS / 25); }
+    return Math.round(SPB_TPS / fps);
+}
+
+function spbSnapFloor(ticks, frame) {
+    if (!frame) { return ticks; }
+    return Math.floor(ticks / frame) * frame;
+}
+
+function spbSnapCeil(ticks, frame) {
+    if (!frame) { return ticks; }
+    return Math.ceil(ticks / frame) * frame;
+}
+
+function spbPad2(n) { return (n < 10 ? '0' : '') + n; }
+
+function spbGuid() {
+    var stamp = new Date().getTime().toString(16);
+    var rand = Math.floor(Math.random() * 4294967295).toString(16);
+    return 'spb-' + stamp + '-' + rand;
+}
+
+function spbEnsureProject() {
+    if (!app.project) {
+        throw new Error('Open a Premiere Pro project first.');
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * Sequence helpers
+ * ------------------------------------------------------------------------- */
+function spbAllSequences() {
+    spbEnsureProject();
+    var list = [], seqs, i;
+    try { seqs = app.project.sequences; } catch (e) { return list; }
+    for (i = 0; i < seqs.numSequences; i++) { list.push(seqs[i]); }
+    return list;
+}
+
+function spbResolveSequence(sequenceId) {
+    var id = sequenceId ? String(sequenceId) : '';
+    var seqs = spbAllSequences(), i;
+    if (id) {
+        for (i = 0; i < seqs.length; i++) {
+            if (String(seqs[i].sequenceID) === id) { return seqs[i]; }
+        }
+        return null;
+    }
+    try {
+        if (app.project.activeSequence) { return app.project.activeSequence; }
+    } catch (e) { /* no active sequence */ }
+    return null;
+}
+
+function spbActiveSequenceId() {
+    try {
+        if (app.project.activeSequence) { return String(app.project.activeSequence.sequenceID); }
+    } catch (e) { /* none */ }
+    return '';
+}
+
+function spbDescribeSequence(sequence) {
+    var info = {
+        sequenceId: '', name: '', fps: 0, width: 0, height: 0, par: 0,
+        audioChannels: 0, audioSampleRate: 0, durationTicks: 0,
+        videoTracks: 0, audioTracks: 0, fpsSource: 'sequence'
+    };
+    try { info.sequenceId = String(sequence.sequenceID); } catch (e0) { /* keep blank */ }
+    try { info.name = String(sequence.name); } catch (e1) { info.name = ''; }
+    try { info.durationTicks = spbTicks(sequence.end); } catch (e2) { /* unknown */ }
+    try { info.videoTracks = sequence.videoTracks.numTracks; } catch (e3) { /* unknown */ }
+    try { info.audioTracks = sequence.audioTracks.numTracks; } catch (e4) { /* unknown */ }
+
+    var s = null;
+    try { s = sequence.getSettings(); } catch (e5) { s = null; }
+    if (s) {
+        info.width = spbNum(s.videoFrameWidth);
+        info.height = spbNum(s.videoFrameHeight);
+        info.par = spbNum(s.videoPixelAspectRatio);
+        info.audioChannels = spbNum(s.audioChannelCount);
+        info.audioSampleRate = spbNum(s.audioSampleRate);
+        try { info.fps = spbNum(s.videoFrameRate.seconds); } catch (e6) { info.fps = 0; }
+        if (!info.fps) {
+            var tb = spbNum(s.videoTimebase);
+            if (tb > 0) { info.fps = SPB_TPS / tb; }
+        }
+        if (!info.fps) { info.fps = spbNum(s.videoFrameRate); }
+    }
+    if (!info.fps || info.fps < 1 || info.fps > 240) {
+        info.fps = 25;
+        info.fpsSource = 'fallback';
+    }
+    info.fps = Math.round(info.fps * 1000) / 1000;
+    return info;
+}
+
+/** Compares a freshly made sequence against the Main (Cut) sequence. */
+function spbCompareSettings(sourceSequence, targetSequence) {
+    var want = null, got = null, out = { mismatches: [] }, i, w, g;
+    try { want = sourceSequence.getSettings(); } catch (e) { want = null; }
+    try { got = targetSequence.getSettings(); } catch (e2) { got = null; }
+    if (!want || !got) {
+        out.mismatches.push('sequence settings are not readable on this host');
+        return out;
+    }
+    var numeric = [
+        ['width', 'videoFrameWidth'],
+        ['height', 'videoFrameHeight'],
+        ['par', 'videoPixelAspectRatio'],
+        ['audioChannels', 'audioChannelCount']
+    ];
+    for (i = 0; i < numeric.length; i++) {
+        w = spbNum(want[numeric[i][1]]);
+        g = spbNum(got[numeric[i][1]]);
+        out[numeric[i][0]] = { want: w, got: g };
+        if (Math.abs(w - g) > 0.001) {
+            out.mismatches.push(numeric[i][0] + ' is ' + g + ', Main (Cut) is ' + w);
+        }
+    }
+    var wantFps = 0, gotFps = 0;
+    try { wantFps = spbNum(want.videoFrameRate.seconds); } catch (e3) { wantFps = 0; }
+    try { gotFps = spbNum(got.videoFrameRate.seconds); } catch (e4) { gotFps = 0; }
+    out.fps = { want: wantFps, got: gotFps };
+    if (wantFps && gotFps && Math.abs(wantFps - gotFps) > 0.02) {
+        out.mismatches.push('fps is ' + gotFps + ', Main (Cut) is ' + wantFps);
+    }
+    return out;
+}
+
+/* ---------------------------------------------------------------------------
+ * Media (source clip) resolution
+ * ------------------------------------------------------------------------- */
+function spbItemNodeId(item) {
+    try { return String(item.nodeId); } catch (e) { return ''; }
+}
+
+function spbMediaPath(item) {
+    try { return String(item.getMediaPath()); } catch (e) { return ''; }
+}
+
+function spbItemName(item) {
+    try { return String(item.name); } catch (e) { return ''; }
+}
+
+/** Registers every timeline source item so later calls can find them by id. */
+function spbWarmMediaRegistry(sequence) {
+    if (!sequence) { return; }
+    var t, i, clips, item;
+    try {
+        for (t = 0; t < sequence.videoTracks.numTracks; t++) {
+            clips = sequence.videoTracks[t].clips;
+            for (i = 0; i < clips.numItems; i++) {
+                try {
+                    item = clips[i].projectItem;
+                    if (item) { SPB_MEDIA[spbItemNodeId(item)] = item; }
+                } catch (e) { /* skip unreadable items */ }
+            }
+        }
+    } catch (e2) { /* track collection unavailable */ }
+    try {
+        for (t = 0; t < sequence.audioTracks.numTracks; t++) {
+            clips = sequence.audioTracks[t].clips;
+            for (i = 0; i < clips.numItems; i++) {
+                try {
+                    item = clips[i].projectItem;
+                    if (item) { SPB_MEDIA[spbItemNodeId(item)] = item; }
+                } catch (e3) { /* skip */ }
+            }
+        }
+    } catch (e4) { /* no audio tracks */ }
+}
+
+function spbSearchTree(item, predicate, depth) {
+    if (!item || depth > 24) { return null; }
+    var hit = false;
+    try { hit = predicate(item); } catch (e) { hit = false; }
+    if (hit) { return item; }
+    var children = null;
+    try { children = item.children; } catch (e2) { return null; }
+    if (!children) { return null; }
+    var i, found;
+    for (i = 0; i < children.numItems; i++) {
+        found = spbSearchTree(children[i], predicate, (depth || 0) + 1);
+        if (found) { return found; }
+    }
+    return null;
+}
+
+/** Finds the master ProjectItem behind a scanned cut. */
+function spbFindMedia(cut) {
+    spbEnsureProject();
+    var id = cut.mediaId ? String(cut.mediaId) : '';
+    if (id && SPB_MEDIA[id]) {
+        try {
+            if (spbItemNodeId(SPB_MEDIA[id]) === id) { return SPB_MEDIA[id]; }
+        } catch (e) { /* stale reference, fall through */ }
+        delete SPB_MEDIA[id];
+    }
+
+    var path = cut.mediaPath ? String(cut.mediaPath).toLowerCase() : '';
+    var hit = null;
+    if (path) {
+        hit = spbSearchTree(app.project.rootItem, function (item) {
+            var p = spbMediaPath(item);
+            return p ? p.toLowerCase() === path : false;
+        }, 0);
+    }
+    if (!hit && cut.mediaName) {
+        var name = String(cut.mediaName);
+        hit = spbSearchTree(app.project.rootItem, function (item) {
+            return spbItemName(item) === name && spbMediaPath(item) !== '';
+        }, 0);
+    }
+    if (hit) {
+        var hitId = spbItemNodeId(hit);
+        if (hitId) { SPB_MEDIA[hitId] = hit; }
+    }
+    return hit;
+}
+
+/**
+ * Full media length in ticks.
+ *   1. XMP Column.Intrinsic.MediaDuration when the host exposes it.
+ *   2. The item's out point (equals media end for unmarked footage).
+ * Returns 0 when unknown — callers then refuse to extend the tail.
+ */
+function spbMediaDuration(item, nodeId) {
+    var key = nodeId ? String(nodeId) : '';
+    if (key && SPB_DURATIONS[key] !== undefined) { return SPB_DURATIONS[key]; }
+
+    var dur = 0;
+    try {
+        var xmp = item.getProjectMetadata();
+        if (xmp) {
+            var m = String(xmp).match(/Column\.Intrinsic\.MediaDuration>(\d+)</);
+            if (m) { dur = spbNum(m[1]); }
+        }
+    } catch (e) { /* no XMP */ }
+    if (!dur) {
+        try { dur = spbTicks(item.getOutPoint(4)); } catch (e2) { dur = 0; }
+    }
+    if (!dur) {
+        try { dur = spbTicks(item.getOutPoint()); } catch (e3) { dur = 0; }
+    }
+    if (dur < 0) { dur = 0; }
+    if (key) { SPB_DURATIONS[key] = dur; }
+    return dur;
+}
+
+/* ---------------------------------------------------------------------------
+ * Scan: cut clips on a video track
+ * ------------------------------------------------------------------------- */
+function spbClipName(clip, item) {
+    var name = '';
+    try { name = spbTrim(clip.name); } catch (e) { name = ''; }
+    if (!name) { name = spbItemName(item); }
+    if (!name) { name = '(unnamed)'; }
+    return name;
+}
+
+/** True when an audio clip starts/ends within a frame of the given range. */
+function spbHasLinkedAudio(sequence, start, end, fps) {
+    var tol = Math.max(1, spbFrameTicks(fps));
+    var t, i, clips, cs, ce;
+    try {
+        for (t = 0; t < sequence.audioTracks.numTracks; t++) {
+            clips = sequence.audioTracks[t].clips;
+            for (i = 0; i < clips.numItems; i++) {
+                cs = spbTicks(clips[i].start);
+                ce = spbTicks(clips[i].end);
+                if (Math.abs(cs - start) <= tol && Math.abs(ce - end) <= tol) { return true; }
+            }
+        }
+    } catch (e) { /* no audio tracks */ }
+    return false;
+}
+
+function spbReadClipCuts(sequence, track, info, trackIndex) {
+    var out = [], i, clip, start, end, inPoint, outPoint, item, mediaId;
+    var clips = null;
+    try { clips = track.clips; } catch (e) { return out; }
+    if (!clips) { return out; }
+
+    for (i = 0; i < clips.numItems; i++) {
+        clip = clips[i];
+        start = 0; end = 0; inPoint = 0; outPoint = 0; item = null;
+        try { start = spbTicks(clip.start); } catch (e1) { continue; }
+        try { end = spbTicks(clip.end); } catch (e2) { continue; }
+        if (!(end > start)) { continue; }
+        try { item = clip.projectItem; } catch (e3) { item = null; }
+        if (!item) { continue; }        // gap / adjustment layer without media
+        try { inPoint = spbTicks(clip.inPoint); } catch (e4) { inPoint = 0; }
+        try { outPoint = spbTicks(clip.outPoint); } catch (e5) { outPoint = 0; }
+        if (outPoint <= inPoint) { outPoint = inPoint + (end - start); }
+
+        mediaId = spbItemNodeId(item);
+        if (mediaId) { SPB_MEDIA[mediaId] = item; }
+
+        out.push({
+            index: 0,
+            start: start,
+            end: end,
+            inPoint: inPoint,
+            outPoint: outPoint,
+            duration: end - start,
+            clipName: spbClipName(clip, item),
+            mediaId: mediaId,
+            mediaName: spbItemName(item),
+            mediaPath: spbMediaPath(item),
+            mediaDuration: spbMediaDuration(item, mediaId),
+            truncated: false,
+            hasAudio: false,
+            track: 'V' + (trackIndex + 1)
+        });
+    }
+
+    out.sort(function (a, b) { return a.start - b.start; });
+    for (i = 0; i < out.length; i++) {
+        out[i].index = i + 1;
+        out[i].hasAudio = spbHasLinkedAudio(sequence, out[i].start, out[i].end, info.fps);
+    }
+    return out;
+}
+
+/* ---------------------------------------------------------------------------
+ * Scan: scene markers (sequence markers + clip markers on the source track)
+ * ------------------------------------------------------------------------- */
+function spbCollectMarkerTimes(sequence, track, fps) {
+    var times = [], i, j, sm, clips, clip, cm, cStart, cIn, pos;
+
+    try {
+        sm = sequence.markers;
+        for (i = 0; i < sm.numMarkers; i++) { times.push(spbTicks(sm[i].start)); }
+    } catch (e) { /* no sequence markers */ }
+
+    if (track) {
+        try {
+            clips = track.clips;
+            for (i = 0; i < clips.numItems; i++) {
+                clip = clips[i];
+                cm = null;
+                try { cm = clip.markers; } catch (e2) { cm = null; }
+                if (!cm) { continue; }
+                cStart = spbTicks(clip.start);
+                cIn = spbTicks(clip.inPoint);
+                for (j = 0; j < cm.numMarkers; j++) {
+                    // Clip markers live in source time; convert to sequence time.
+                    pos = cStart + (spbTicks(cm[j].start) - cIn);
+                    if (pos >= 0) { times.push(pos); }
+                }
+            }
+        } catch (e3) { /* no clip markers */ }
+    }
+
+    times.sort(function (a, b) { return a - b; });
+    var tol = Math.max(1, Math.round(spbFrameTicks(fps) / 2));
+    var out = [];
+    for (i = 0; i < times.length; i++) {
+        if (times[i] < 0) { continue; }
+        if (out.length && times[i] - out[out.length - 1] < tol) { continue; }
+        out.push(times[i]);
+    }
+    return out;
+}
+
+function spbFindClipAt(track, ticks, frame) {
+    var clips = null, i, start, end;
+    try { clips = track.clips; } catch (e) { return null; }
+    if (!clips) { return null; }
+    for (i = 0; i < clips.numItems; i++) {
+        start = spbTicks(clips[i].start);
+        end = spbTicks(clips[i].end);
+        if (ticks >= start && ticks < end) { return clips[i]; }
+        if (ticks < start && ticks >= start - frame) { return clips[i]; }
+    }
+    return null;
+}
+
+function spbReadMarkerCuts(sequence, track, info, trackIndex) {
+    var times = spbCollectMarkerTimes(sequence, track, info.fps);
+    if (times.length < 2) { return []; }
+    var frame = spbFrameTicks(info.fps);
+    var seqEnd = spbTicks(sequence.end);
+    var out = [], i, start, end, clip, clipStart, clipOut, inT, outT, truncated;
+
+    for (i = 0; i < times.length; i++) {
+        start = times[i];
+        end = (i + 1 < times.length) ? times[i + 1] : seqEnd;
+        if (end - start < frame) { continue; }
+        clip = spbFindClipAt(track, start, frame);
+        if (!clip) { continue; }
+        clipStart = spbTicks(clip.start);
+        clipOut = spbTicks(clip.outPoint);
+        inT = spbTicks(clip.inPoint) + (start - clipStart);
+        outT = inT + (end - start);
+        truncated = false;
+        if (outT > clipOut) { outT = clipOut; truncated = true; }
+        if (outT - inT < frame) { continue; }
+
+        var item = null;
+        try { item = clip.projectItem; } catch (e) { item = null; }
+        if (!item) { continue; }
+        var mediaId = spbItemNodeId(item);
+        if (mediaId) { SPB_MEDIA[mediaId] = item; }
+
+        out.push({
+            index: out.length + 1,
+            start: start,
+            end: end,
+            inPoint: inT,
+            outPoint: outT,
+            duration: end - start,
+            clipName: spbClipName(clip, item),
+            mediaId: mediaId,
+            mediaName: spbItemName(item),
+            mediaPath: spbMediaPath(item),
+            mediaDuration: spbMediaDuration(item, mediaId),
+            truncated: truncated,
+            hasAudio: spbHasLinkedAudio(sequence, start, end, info.fps),
+            track: 'V' + (trackIndex + 1)
+        });
+    }
+    return out;
+}
+
+/* ---------------------------------------------------------------------------
+ * Options, naming, bins
+ * ------------------------------------------------------------------------- */
+function spbNormalizeOptions(raw) {
+    var o = raw || {};
+    var handles = o.handles || {};
+    return {
+        rootBinName: spbSanitizeName(o.rootBinName) || 'Character Scenepacks',
+        perCharBin: o.perCharBin !== false,
+        namePattern: spbTrim(o.namePattern) || '{character}',
+        existingPolicy: o.existingPolicy === 'version' ? 'version' : 'reuse',
+        placement: o.placement === 'timecode' ? 'timecode' : 'contiguous',
+        audioMode: o.audioMode === 'linked' ? 'linked' : 'none',
+        handles: {
+            enabled: handles.enabled === true,
+            frames: Math.max(0, Math.min(120, Math.round(spbNum(handles.frames))))
+        }
+    };
+}
+
+function spbFormatName(pattern, character, sourceName, index) {
+    var now = new Date();
+    var out = String(pattern || '{character}');
+    out = out.replace(/\{character\}/g, character || 'Character');
+    out = out.replace(/\{source\}/g, sourceName || 'MainCut');
+    out = out.replace(/\{date\}/g, now.getFullYear() + '-' + spbPad2(now.getMonth() + 1) + '-' + spbPad2(now.getDate()));
+    out = out.replace(/\{time\}/g, spbPad2(now.getHours()) + spbPad2(now.getMinutes()));
+    out = out.replace(/\{index\}/g, index == null ? '' : String(index));
+    out = spbSanitizeName(out);
+    return out || spbSanitizeName(character) || 'Character';
+}
+
+function spbIsBin(item) {
+    try {
+        var children = item.children;
+        return !!(children && typeof children.numItems === 'number');
+    } catch (e) { return false; }
+}
+
+function spbEnsureBin(parent, name) {
+    var label = spbSanitizeName(name) || 'Character Scenepacks';
+    var children = null, i;
+    try { children = parent.children; } catch (e) { children = null; }
+    if (children) {
+        for (i = 0; i < children.numItems; i++) {
+            if (spbIsBin(children[i]) && spbItemName(children[i]) === label) { return children[i]; }
+        }
+    }
+    try {
+        return parent.createBin(label);
+    } catch (e2) {
+        throw new Error('Could not create the bin "' + label + '": ' + spbMsg(e2));
+    }
+}
+
+function spbEnsureBinTree(rootName, charName) {
+    var rootLabel = spbSanitizeName(rootName) || 'Character Scenepacks';
+    var root = spbEnsureBin(app.project.rootItem, rootLabel);
+    var path = rootLabel;
+    if (!charName) { return { bin: root, path: path }; }
+    var childLabel = spbSanitizeName(charName) || 'Character';
+    var child = spbEnsureBin(root, childLabel);
+    return { bin: child, path: path + ' / ' + childLabel };
+}
+
+function spbSequenceForItem(item) {
+    if (!item) { return null; }
+    var nodeId = spbItemNodeId(item);
+    var seqs, i, pi;
+    try { seqs = app.project.sequences; } catch (e) { return null; }
+    for (i = 0; i < seqs.numSequences; i++) {
+        pi = null;
+        try { pi = seqs[i].projectItem; } catch (e2) { pi = null; }
+        if (!pi) { continue; }
+        if (nodeId && spbItemNodeId(pi) === nodeId) { return seqs[i]; }
+        if (!nodeId && spbItemName(pi) === spbItemName(item)) { return seqs[i]; }
+    }
+    return null;
+}
+
+function spbFindChildSequence(bin, name) {
+    if (!bin) { return null; }
+    var children = null, i, seq;
+    try { children = bin.children; } catch (e) { return null; }
+    if (!children) { return null; }
+    for (i = 0; i < children.numItems; i++) {
+        if (spbItemName(children[i]) !== name) { continue; }
+        seq = spbSequenceForItem(children[i]);
+        if (seq) { return seq; }
+    }
+    return null;
+}
+
+function spbNextAvailableName(bin, base) {
+    var n, candidate;
+    for (n = 2; n < 500; n++) {
+        candidate = base + ' (' + n + ')';
+        if (!spbFindChildSequence(bin, candidate)) { return candidate; }
+    }
+    return base + ' (' + new Date().getTime() + ')';
+}
+
+/** Empties every track. Returns the number removed, or -1 if the host refused. */
+function spbClearTrack(track) {
+    var removed = 0, guard = 0, clips, clip, ok;
+    while (guard++ < 4000) {
+        clips = null;
+        try { clips = track.clips; } catch (e) { return -1; }
+        if (!clips || clips.numItems === 0) { return removed; }
+        clip = clips[0];
+        ok = false;
+        try { ok = clip.remove(false, false); } catch (e2) { ok = false; }
+        if (ok === false) { return -1; }
+        removed++;
+    }
+    return -1;
+}
+
+function spbClearSequence(sequence) {
+    var total = 0, t, result;
+    try {
+        for (t = 0; t < sequence.videoTracks.numTracks; t++) {
+            result = spbClearTrack(sequence.videoTracks[t]);
+            if (result < 0) { return -1; }
+            total += result;
+        }
+        for (t = 0; t < sequence.audioTracks.numTracks; t++) {
+            result = spbClearTrack(sequence.audioTracks[t]);
+            if (result < 0) { return -1; }
+            total += result;
+        }
+    } catch (e) { return -1; }
+    return total;
+}
+
+/**
+ * Finds or creates the destination sequence.
+ * New sequences are created from the first source clip so the media engine picks
+ * the matching frame size / rate / audio layout, then forced onto the Main (Cut)
+ * settings with Sequence.setSettings() and verified.
+ */
+function spbObtainSequence(bin, seqName, sourceSequence, referenceItem, opts, warnings) {
+    var name = seqName;
+    var existing = spbFindChildSequence(bin, name);
+    var reused = false, cleared;
+
+    if (existing) {
+        if (opts.existingPolicy === 'version') {
+            name = spbNextAvailableName(bin, name);
+            existing = null;
+        } else {
+            cleared = spbClearSequence(existing);
+            if (cleared < 0) {
+                warnings.push('Could not clear the existing sequence "' + name + '"; created a versioned copy instead.');
+                name = spbNextAvailableName(bin, name);
+                existing = null;
+            } else {
+                warnings.push('Reused "' + name + '" and cleared ' + cleared + ' existing clip(s).');
+                reused = true;
+            }
+        }
+    }
+
+    var sequence = null;
+    if (reused) {
+        sequence = existing;
+    } else {
+        if (referenceItem) {
+            try {
+                sequence = app.project.createNewSequenceFromClips(name, [referenceItem], bin);
+            } catch (e) {
+                warnings.push('createNewSequenceFromClips failed (' + spbMsg(e) + '); using default sequence settings.');
+            }
+        }
+        if (!sequence || sequence === 0) {
+            try {
+                sequence = app.project.createNewSequence(name, spbGuid());
+            } catch (e2) {
+                throw new Error('Premiere could not create the sequence "' + name + '": ' + spbMsg(e2));
+            }
+            try {
+                if (sequence && sequence.projectItem && bin) { sequence.projectItem.moveBin(bin); }
+            } catch (e3) { /* already in place */ }
+        }
+        if (!sequence || sequence === 0) {
+            throw new Error('Premiere returned no sequence for "' + name + '".');
+        }
+        // createNewSequenceFromClips pre-fills V1/A1 with the reference clip.
+        if (spbClearSequence(sequence) < 0) {
+            warnings.push('New sequence "' + name + '" could not be emptied; stray clips may remain on V1/A1.');
+        }
+        try {
+            sequence.setSettings(sourceSequence.getSettings());
+        } catch (e4) {
+            warnings.push('Sequence settings could not be forced to match Main (Cut) (' + spbMsg(e4) + '); media-derived settings kept.');
+        }
+    }
+
+    var settings = spbCompareSettings(sourceSequence, sequence);
+    if (settings.mismatches.length) {
+        warnings.push('Sequence settings differ from Main (Cut): ' + settings.mismatches.join('; ') + '.');
+    }
+    return { sequence: sequence, name: name, created: !reused, settings: settings };
+}
+
+/* ---------------------------------------------------------------------------
+ * Planning: handles, clamping, insert positions
+ * ------------------------------------------------------------------------- */
+function spbPlan(args, info) {
+    var opts = spbNormalizeOptions(args.options);
+    var cuts = args.cuts || [];
+    var frame = spbFrameTicks(info.fps);
+    var handleTicks = opts.handles.enabled
+        ? Math.round((spbNum(opts.handles.frames) / info.fps) * SPB_TPS)
+        : 0;
+
+    var steps = [];
+    var failures = [];
+    var warnings = [];
+    var cursor = 0;
+    var headClamps = 0;
+    var tailClamps = 0;
+    var unknownTail = 0;
+    var i, cut, item, rawIn, rawOut, inT, outT, dur, mediaDur, mediaEnd, insertAt;
+
+    for (i = 0; i < cuts.length; i++) {
+        cut = cuts[i];
+        item = spbFindMedia(cut);
+        if (!item) {
+            failures.push({
+                index: cut.index,
+                reason: 'Source media is not in the project (offline, renamed or relinked since scanning).'
+            });
+            continue;
+        }
+        rawIn = spbTicks(cut.inPoint);
+        rawOut = spbTicks(cut.outPoint);
+        if (!(rawOut > rawIn)) {
+            failures.push({ index: cut.index, reason: 'Cut has an empty media range (out <= in).' });
+            continue;
+        }
+
+        inT = rawIn - handleTicks;
+        if (inT < 0) {
+            inT = 0;
+            if (handleTicks > 0) { headClamps++; }
+        }
+
+        outT = rawOut + handleTicks;
+        mediaDur = spbMediaDuration(item, cut.mediaId);
+        // Never trust a media length shorter than the cut itself.
+        mediaEnd = mediaDur > 0 ? Math.max(mediaDur, rawOut) : 0;
+        if (handleTicks > 0) {
+            if (mediaEnd > 0) {
+                if (outT > mediaEnd) { outT = mediaEnd; tailClamps++; }
+            } else {
+                // Unknown media length: extend the head only, never guess the tail.
+                outT = rawOut;
+                unknownTail++;
+            }
+        }
+
+        inT = spbSnapFloor(inT, frame);
+        outT = spbSnapCeil(outT, frame);
+        if (mediaEnd > 0 && outT > mediaEnd) { outT = spbSnapFloor(mediaEnd, frame); }
+
+        dur = outT - inT;
+        if (dur <= 0) {
+            failures.push({ index: cut.index, reason: 'Cut is shorter than one frame after handle clamping.' });
+            continue;
+        }
+
+        insertAt = opts.placement === 'timecode'
+            ? spbSnapFloor(spbTicks(cut.start), frame)
+            : cursor;
+
+        steps.push({
+            index: cut.index,
+            item: item,
+            mediaId: cut.mediaId || '',
+            inPoint: inT,
+            outPoint: outT,
+            duration: dur,
+            insertAt: insertAt,
+            clipName: cut.clipName || spbItemName(item)
+        });
+        cursor = insertAt + dur;
+    }
+
+    if (headClamps) { warnings.push(headClamps + ' cut(s) had handles clamped at the start of their media.'); }
+    if (tailClamps) { warnings.push(tailClamps + ' cut(s) had handles clamped at the end of their media.'); }
+    if (unknownTail) { warnings.push(unknownTail + ' cut(s) had no readable media length; tail handles were skipped.'); }
+
+    return {
+        steps: steps,
+        failures: failures,
+        warnings: warnings,
+        headClamps: headClamps,
+        tailClamps: tailClamps,
+        unknownTail: unknownTail,
+        options: opts,
+        totalTicks: cursor
+    };
+}
+
+/* ---------------------------------------------------------------------------
+ * Source marks: capture / restore (inserts honour the item's in/out)
+ * ------------------------------------------------------------------------- */
+function spbCaptureMarks(item) {
+    var rec = { inTicks: 0, outTicks: 0, hasIn: false, hasOut: false };
+    try {
+        var inPoint = item.getInPoint(4);
+        if (inPoint !== null && inPoint !== undefined) {
+            rec.inTicks = spbTicks(inPoint);
+            rec.hasIn = rec.inTicks > 0;
+        }
+    } catch (e) { /* no in point */ }
+    try {
+        var outPoint = item.getOutPoint(4);
+        if (outPoint !== null && outPoint !== undefined) {
+            rec.outTicks = spbTicks(outPoint);
+            rec.hasOut = rec.outTicks > 0;
+        }
+    } catch (e2) { /* no out point */ }
+    return rec;
+}
+
+function spbRestoreMarks(item, rec) {
+    try {
+        if (rec.hasIn) { item.setInPoint(rec.inTicks, 4); }
+        else { try { item.clearInPoint(4); } catch (e1) { item.clearInPoint(); } }
+    } catch (e2) { /* best effort */ }
+    try {
+        if (rec.hasOut) { item.setOutPoint(rec.outTicks, 4); }
+        else { try { item.clearOutPoint(4); } catch (e3) { item.clearOutPoint(); } }
+    } catch (e4) { /* best effort */ }
+}
+
+/* ---------------------------------------------------------------------------
+ * API commands
+ * ------------------------------------------------------------------------- */
+function spbApiPing() {
+    return {
+        version: SPB_VERSION,
+        app: (typeof app !== 'undefined' && app.version) ? String(app.version) : '',
+        project: (app.project && app.project.name) ? String(app.project.name) : '',
+        projectOpen: !!app.project
+    };
+}
+
+function spbApiGetSequences() {
+    spbEnsureProject();
+    var list = [], seqs = spbAllSequences(), i, s, row;
+    for (i = 0; i < seqs.length; i++) {
+        s = seqs[i];
+        row = {
+            sequenceId: '',
+            name: '',
+            videoTracks: 0,
+            audioTracks: 0,
+            durationTicks: 0,
+            isActive: false
+        };
+        try { row.sequenceId = String(s.sequenceID); } catch (e) { continue; }
+        try { row.name = String(s.name); } catch (e2) { row.name = '(unnamed sequence)'; }
+        try { row.videoTracks = s.videoTracks.numTracks; } catch (e3) { /* unknown */ }
+        try { row.audioTracks = s.audioTracks.numTracks; } catch (e4) { /* unknown */ }
+        try { row.durationTicks = spbTicks(s.end); } catch (e5) { /* unknown */ }
+        list.push(row);
+    }
+    var activeId = spbActiveSequenceId();
+    for (i = 0; i < list.length; i++) { list[i].isActive = (list[i].sequenceId === activeId); }
+    return {
+        sequences: list,
+        activeSequenceId: activeId,
+        projectName: (app.project && app.project.name) ? String(app.project.name) : ''
+    };
+}
+
+function spbApiScanSequence(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No Main (Cut) sequence: nothing is active and the saved sequence is gone. Pick one and refresh.');
+    }
+    var info = spbDescribeSequence(sequence);
+    var trackIndex = Math.max(0, Math.round(spbNum(args.videoTrackIndex)));
+    var mode = args.mode === 'clips' || args.mode === 'markers' ? args.mode : 'auto';
+    var warnings = [];
+    var cuts = [];
+    var used = 'clips';
+    var track = null;
+
+    try { track = sequence.videoTracks[trackIndex]; } catch (e) { track = null; }
+    if (!track) {
+        throw new Error('The sequence "' + info.name + '" has no video track V' + (trackIndex + 1) + '.');
+    }
+    if (mode !== 'markers') {
+        try {
+            cuts = spbReadClipCuts(sequence, track, info, trackIndex);
+        } catch (e2) {
+            warnings.push('Clip scan failed: ' + spbMsg(e2));
+        }
+    }
+
+    if (mode === 'markers' || (mode === 'auto' && cuts.length < 2)) {
+        var markerCuts = [];
+        try {
+            markerCuts = spbReadMarkerCuts(sequence, track, info, trackIndex);
+        } catch (e3) {
+            warnings.push('Marker scan failed: ' + spbMsg(e3));
+        }
+        if (mode === 'markers' || markerCuts.length > cuts.length) {
+            if (mode === 'auto') {
+                warnings.push('Scene markers looked better than the clip list (' + markerCuts.length + ' vs ' + cuts.length + '), so they were used.');
+            }
+            cuts = markerCuts;
+            used = 'markers';
+        }
+    }
+
+    if (!cuts.length) {
+        throw new Error('No cuts found on V' + (trackIndex + 1) + ' of "' + info.name + '". Run Scene Edit Detection first, or switch the detection mode.');
+    }
+
+    var truncated = 0;
+    for (var i = 0; i < cuts.length; i++) { if (cuts[i].truncated) { truncated++; } }
+    if (truncated) {
+        warnings.push(truncated + ' marker segment(s) ran past the end of their clip and were shortened to the media bounds.');
+    }
+
+    return {
+        sequence: info,
+        mode: used,
+        videoTrackIndex: trackIndex,
+        cuts: cuts,
+        warnings: warnings
+    };
+}
+
+function spbApiValidateJob(args) {
+    spbEnsureProject();
+    var source = spbResolveSequence(args.sourceSequenceId);
+    if (!source) { throw new Error('The Main (Cut) sequence is no longer available. Re-scan and try again.'); }
+    var info = spbDescribeSequence(source);
+    var opts = spbNormalizeOptions(args.options);
+    spbWarmMediaRegistry(source);
+
+    var chars = args.characters || [];
+    var out = [], total = 0, i, plan, dur, j;
+
+    for (i = 0; i < chars.length; i++) {
+        plan = spbPlan({ cuts: chars[i].cuts || [], options: args.options }, info);
+        dur = 0;
+        for (j = 0; j < plan.steps.length; j++) { dur += plan.steps[j].duration; }
+        total += dur;
+        out.push({
+            character: spbSanitizeName(chars[i].character) || 'Character',
+            requested: (chars[i].cuts || []).length,
+            valid: plan.steps.length,
+            failed: plan.failures.length,
+            failures: plan.failures.slice(0, 10),
+            warnings: plan.warnings,
+            durationTicks: dur,
+            headClamps: plan.headClamps,
+            tailClamps: plan.tailClamps,
+            unknownTail: plan.unknownTail,
+            sequenceName: spbFormatName(opts.namePattern, chars[i].character, info.name, 1)
+        });
+    }
+
+    return {
+        sequence: info,
+        characters: out,
+        totalDurationTicks: total,
+        options: opts
+    };
+}
+
+function spbApiBuildCharacter(args) {
+    spbEnsureProject();
+    var source = spbResolveSequence(args.sourceSequenceId);
+    if (!source) { throw new Error('The Main (Cut) sequence is no longer available. Re-scan and try again.'); }
+
+    var info = spbDescribeSequence(source);
+    var opts = spbNormalizeOptions(args.options);
+    var character = spbSanitizeName(args.character) || 'Character';
+    spbWarmMediaRegistry(source);
+
+    var plan = spbPlan(args, info);
+    if (!plan.steps.length) {
+        throw new Error('Nothing to insert for "' + character + '": ' +
+            (plan.failures.length ? plan.failures[0].reason : 'no cuts were supplied.'));
+    }
+
+    var binInfo = spbEnsureBinTree(opts.rootBinName, opts.perCharBin ? character : '');
+    var seqName = spbFormatName(opts.namePattern, character, info.name, 1);
+    var obtained = spbObtainSequence(binInfo.bin, seqName, source, plan.steps[0].item, opts, plan.warnings);
+    var sequence = obtained.sequence;
+
+    try { app.project.openSequence(String(sequence.sequenceID)); } catch (e) { /* not fatal */ }
+
+    var vTrack = null;
+    try { vTrack = sequence.videoTracks[0]; } catch (e2) { vTrack = null; }
+    if (!vTrack) { throw new Error('The sequence "' + obtained.name + '" has no video track to insert into.'); }
+
+    var aTrack = null;
+    if (opts.audioMode === 'linked') {
+        try {
+            if (sequence.audioTracks.numTracks > 0) { aTrack = sequence.audioTracks[0]; }
+        } catch (e3) { aTrack = null; }
+        if (!aTrack) { plan.warnings.push('Audio was requested but the sequence has no audio track; only video was inserted.'); }
+    }
+
+    var backups = [];
+    var backedUp = {};
+    var failures = plan.failures;
+    var inserted = 0;
+    var i, step, item, key, okVideo;
+
+    for (i = 0; i < plan.steps.length; i++) {
+        step = plan.steps[i];
+        item = step.item;
+        key = step.mediaId || ('k' + i);
+        if (!backedUp[key]) {
+            backedUp[key] = true;
+            backups.push({ item: item, rec: spbCaptureMarks(item) });
+        }
+        try {
+            item.setInPoint(step.inPoint, 4);
+            item.setOutPoint(step.outPoint, 4);
+            okVideo = vTrack.overwriteClip(item, step.insertAt);
+            if (okVideo === false) { throw new Error('Premiere refused the overwrite on V1.'); }
+            if (aTrack) { aTrack.overwriteClip(item, step.insertAt); }
+            inserted++;
+        } catch (err) {
+            failures.push({ index: step.index, reason: 'Insert failed: ' + spbMsg(err) });
+        }
+    }
+
+    // Put the master clips' source marks back the way we found them.
+    for (i = 0; i < backups.length; i++) { spbRestoreMarks(backups[i].item, backups[i].rec); }
+
+    var sequenceEnd = 0;
+    try { sequenceEnd = spbTicks(sequence.end); } catch (e4) { /* unknown */ }
+
+    return {
+        character: character,
+        sequenceName: obtained.name,
+        sequenceId: String(sequence.sequenceID),
+        binPath: binInfo.path,
+        created: obtained.created,
+        reused: !obtained.created,
+        settings: obtained.settings,
+        placement: opts.placement,
+        audioMode: opts.audioMode,
+        handleFrames: opts.handles.enabled ? opts.handles.frames : 0,
+        requestedCuts: (args.cuts || []).length,
+        inserted: inserted,
+        skipped: failures.length,
+        failures: failures,
+        warnings: plan.warnings,
+        headClamps: plan.headClamps,
+        tailClamps: plan.tailClamps,
+        unknownTail: plan.unknownTail,
+        durationTicks: sequenceEnd
+    };
+}
+
+/* ---------------------------------------------------------------------------
+ * Entry point
+ * ------------------------------------------------------------------------- */
+function spbInvoke(command, argsJson) {
+    var args = {};
+    if (argsJson) {
+        try {
+            args = SPB_JSON.parse(argsJson);
+        } catch (e) {
+            return SPB_JSON.stringify({ ok: false, error: 'Could not read the arguments: ' + spbMsg(e) });
+        }
+    }
+    try {
+        var data;
+        if (command === 'ping') { data = spbApiPing(); }
+        else if (command === 'getSequences') { data = spbApiGetSequences(); }
+        else if (command === 'scanSequence') { data = spbApiScanSequence(args); }
+        else if (command === 'validateJob') { data = spbApiValidateJob(args); }
+        else if (command === 'buildCharacter') { data = spbApiBuildCharacter(args); }
+        else { throw new Error('Unknown command "' + command + '".'); }
+        return SPB_JSON.stringify({ ok: true, data: data });
+    } catch (err) {
+        return SPB_JSON.stringify({ ok: false, error: spbMsg(err) });
+    }
+}
+
+$._scenepack = {
+    version: SPB_VERSION,
+    invoke: spbInvoke,
+    // Handy from the ExtendScript Toolkit console while developing:
+    scan: function (sequenceId, mode) {
+        return spbApiScanSequence({ sequenceId: sequenceId, mode: mode || 'auto', videoTrackIndex: 0 });
+    }
+};
+
+// CEP's ScriptPath loader prints the last expression; keep it quiet.
+void 0;

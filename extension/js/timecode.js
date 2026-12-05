@@ -1,0 +1,97 @@
+/*
+ * timecode.js — tick <-> frame <-> timecode conversion.
+ *
+ * Premiere works in ticks: 254016000000 ticks per second (exactly 254016000000,
+ * chosen because it divides every broadcast frame rate).
+ */
+(function (global) {
+  'use strict';
+
+  var TICKS_PER_SECOND = 254016000000;
+
+  function pad(n, width) {
+    var s = String(Math.abs(Math.round(n)));
+    while (s.length < (width || 2)) s = '0' + s;
+    return s;
+  }
+
+  function isDropFrame(fps) {
+    return Math.abs(fps - 29.97) < 0.02 || Math.abs(fps - 59.94) < 0.02 || Math.abs(fps - 47.952) < 0.02;
+  }
+
+  function framesToTicks(frames, fps) {
+    if (!fps) return 0;
+    return Math.round((frames / fps) * TICKS_PER_SECOND);
+  }
+
+  function ticksToFrames(ticks, fps) {
+    if (!fps) return 0;
+    return Math.round((ticks / TICKS_PER_SECOND) * fps);
+  }
+
+  function frameTicks(fps) {
+    if (!fps) return 0;
+    return Math.round(TICKS_PER_SECOND / fps);
+  }
+
+  /** 1234 frames @ 23.976 -> "00:00:51:10" */
+  function framesToTimecode(frames, fps) {
+    var nominal = Math.max(1, Math.round(fps || 25));
+    var drop = isDropFrame(fps);
+    var f = Math.round(frames);
+    var sep = drop ? ';' : ':';
+
+    if (drop) {
+      // Standard drop-frame compensation (2 frames/min at 29.97, 4 at 59.94).
+      var dropFrames = Math.round((fps || 30) * 0.066666);
+      var framesPerMinute = nominal * 60 - dropFrames;
+      var framesPer10Minutes = nominal * 60 * 10 - dropFrames * 9;
+      var tenMinuteBlocks = Math.floor(f / framesPer10Minutes);
+      var remainder = f % framesPer10Minutes;
+      f += dropFrames * 9 * tenMinuteBlocks;
+      if (remainder > dropFrames) f += dropFrames * Math.floor((remainder - dropFrames) / framesPerMinute);
+    }
+
+    var ff = f % nominal;
+    var ss = Math.floor(f / nominal) % 60;
+    var mm = Math.floor(f / (nominal * 60)) % 60;
+    var hh = Math.floor(f / (nominal * 3600));
+    return pad(hh) + ':' + pad(mm) + ':' + pad(ss) + sep + pad(ff);
+  }
+
+  function ticksToTimecode(ticks, fps) {
+    return framesToTimecode(ticksToFrames(ticks, fps), fps);
+  }
+
+  /** "00:00:51:10" | "00:00:51;10" -> ticks. Returns -1 when unparseable. */
+  function timecodeToTicks(tc, fps) {
+    if (!tc) return -1;
+    var m = String(tc).trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[:;.](\d{1,3})$/);
+    if (!m) return -1;
+    var nominal = Math.max(1, Math.round(fps || 25));
+    var frames = ((+m[1]) * 3600 + (+m[2]) * 60 + (+m[3])) * nominal + (+m[4]);
+    return framesToTicks(frames, fps);
+  }
+
+  /** Compact duration for meta lines: "3.2s", "1:04", "12:03" */
+  function humanDuration(ticks) {
+    var secs = ticks / TICKS_PER_SECOND;
+    if (secs < 60) return secs.toFixed(1) + 's';
+    var m = Math.floor(secs / 60);
+    var s = Math.round(secs % 60);
+    return m + ':' + pad(s);
+  }
+
+  global.TC = {
+    TICKS_PER_SECOND: TICKS_PER_SECOND,
+    isDropFrame: isDropFrame,
+    frameTicks: frameTicks,
+    framesToTicks: framesToTicks,
+    ticksToFrames: ticksToFrames,
+    framesToTimecode: framesToTimecode,
+    ticksToTimecode: ticksToTimecode,
+    timecodeToTicks: timecodeToTicks,
+    humanDuration: humanDuration,
+    pad: pad
+  };
+})(window);

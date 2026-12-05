@@ -1,0 +1,137 @@
+/*
+ * state.js — persisted settings + pure helpers shared by the controllers.
+ * No DOM access here so the module stays testable in a plain browser.
+ */
+(function (global) {
+  'use strict';
+
+  var STORAGE_KEY = 'scenepack.builder.settings.v1';
+  var ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\u0000-\u001f]/g;
+
+  function defaults() {
+    return {
+      // Character bin / sequence naming
+      rootBinName: 'Character Scenepacks',
+      perCharBin: true,
+      namePattern: '{character}',
+      existingPolicy: 'reuse',
+      // Assembly
+      placement: 'contiguous',
+      audioMode: 'none',
+      handlesEnabled: false,
+      handleFrames: 6,
+      // Scanning
+      detectMode: 'auto',
+      videoTrackIndex: 0,
+      // Roster (characters with no assigned cuts yet)
+      characters: []
+    };
+  }
+
+  function load() {
+    var out = defaults();
+    try {
+      var raw = global.localStorage && global.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return out;
+      var saved = JSON.parse(raw);
+      Object.keys(out).forEach(function (k) {
+        if (saved[k] !== undefined && saved[k] !== null) out[k] = saved[k];
+      });
+      if (!Object.prototype.toString.call(out.characters) === '[object Array]') out.characters = [];
+    } catch (e) { /* corrupt storage — fall back to defaults */ }
+    return out;
+  }
+
+  function save(settings) {
+    try {
+      if (global.localStorage) global.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    } catch (e) { /* quota / disabled storage: settings are simply not persisted */ }
+  }
+
+  function sanitizeName(name) {
+    return String(name == null ? '' : name).replace(ILLEGAL_NAME_CHARS, '-').replace(/\s+/g, ' ').trim();
+  }
+
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+  /**
+   * Expand a sequence-name pattern.
+   * Tokens: {character} {source} {date} {time} {index}
+   */
+  function formatSequenceName(pattern, tokens) {
+    var t = tokens || {};
+    var date = t.date || new Date();
+    var out = String(pattern || '{character}');
+    out = out.replace(/\{character\}/g, t.character || 'Character');
+    out = out.replace(/\{source\}/g, t.source || 'MainCut');
+    out = out.replace(/\{date\}/g, date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()));
+    out = out.replace(/\{time\}/g, pad2(date.getHours()) + pad2(date.getMinutes()));
+    out = out.replace(/\{index\}/g, t.index == null ? '' : String(t.index));
+    out = sanitizeName(out);
+    return out || sanitizeName(t.character) || 'Character';
+  }
+
+  /** Sorted, de-duplicated union of roster + every assigned character. */
+  function effectiveCharacters(roster, assignments) {
+    var seen = {};
+    var out = [];
+    (roster || []).forEach(function (name) {
+      var clean = sanitizeName(name);
+      if (!clean || seen[clean.toLowerCase()]) return;
+      seen[clean.toLowerCase()] = true;
+      out.push(clean);
+    });
+    Object.keys(assignments || {}).forEach(function (idx) {
+      (assignments[idx] || []).forEach(function (name) {
+        var clean = sanitizeName(name);
+        if (!clean || seen[clean.toLowerCase()]) return;
+        seen[clean.toLowerCase()] = true;
+        out.push(clean);
+      });
+    });
+    return out.sort(function (a, b) { return a.localeCompare(b); });
+  }
+
+  function makeAssignments(cuts, legacy) {
+    var out = {};
+    (cuts || []).forEach(function (cut) {
+      var list = legacy && legacy[cut.index];
+      if (list && list.length) out[cut.index] = list.slice();
+    });
+    return out;
+  }
+
+  function assignedCount(assignments) {
+    var n = 0;
+    Object.keys(assignments || {}).forEach(function (k) { if (assignments[k] && assignments[k].length) n++; });
+    return n;
+  }
+
+  /** Character -> ordered cut list (chronological by start). */
+  function buildPlan(cuts, assignments) {
+    var byChar = {};
+    (cuts || []).forEach(function (cut) {
+      var names = assignments[cut.index] || [];
+      names.forEach(function (name) {
+        if (!byChar[name]) byChar[name] = [];
+        byChar[name].push(cut);
+      });
+    });
+    return Object.keys(byChar).sort(function (a, b) { return a.localeCompare(b); }).map(function (name) {
+      return { character: name, cuts: byChar[name] };
+    });
+  }
+
+  global.SPBState = {
+    STORAGE_KEY: STORAGE_KEY,
+    defaults: defaults,
+    load: load,
+    save: save,
+    sanitizeName: sanitizeName,
+    formatSequenceName: formatSequenceName,
+    effectiveCharacters: effectiveCharacters,
+    makeAssignments: makeAssignments,
+    assignedCount: assignedCount,
+    buildPlan: buildPlan
+  };
+})(window);

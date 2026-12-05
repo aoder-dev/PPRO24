@@ -1,0 +1,939 @@
+/*
+ * panel.js — panel controller.
+ *
+ * Responsibilities
+ *   · read sequences / scan cuts through the bridge
+ *   · keep cut <-> character assignments (chips, bulk, filters, JSON/CSV import-export)
+ *   · drive the build one character per host call so the progress bar can move
+ *
+ * Long host calls block the ExtendScript engine, so the UI is only repainted
+ * between characters — that is why the build loop yields with nextFrame().
+ */
+(function () {
+  'use strict';
+
+  var S = window.SPBState;
+  var TC = window.TC;
+  var host = window.SPBHost;
+
+  var settings = S.load();
+  var ROW_PAGE = 250;
+
+  var state = {
+    sequences: [],
+    activeSequenceId: '',
+    source: null,          // scan summary for the current Main (Cut) sequence
+    cuts: [],
+    scanMode: '',
+    assignments: {},       // cutIndex -> [character, ...]
+    selected: {},          // cutIndex -> true
+    rowLimit: ROW_PAGE,
+    busy: false
+  };
+
+  /* ── tiny helpers ────────────────────────────────────────────────────── */
+  function $(id) { return document.getElementById(id); }
+
+  function mk(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  function on(el, type, handler) { if (el) { el.addEventListener(type, handler); } }
+
+  function fps() { return (state.source && state.source.fps) ? state.source.fps : 25; }
+
+  function nextFrame() { return new Promise(function (resolve) { setTimeout(resolve, 20); }); }
+
+  function log(message, level) {
+    var body = $('logBody');
+    if (!body) { return; }
+    var line = mk('div', level ? 'l-' + level : '', '[' + new Date().toLocaleTimeString() + '] ' + message);
+    body.appendChild(line);
+    while (body.childNodes.length > 300) { body.removeChild(body.firstChild); }
+    body.scrollTop = body.scrollHeight;
+  }
+
+  function setStatus(text, level) {
+    var el = $('status');
+    el.textContent = text;
+    el.className = 'status' + (level ? ' ' + level : '');
+  }
+
+  function setProgress(ratio, label) {
+    $('progressBar').style.width = (Math.max(0, Math.min(1, ratio)) * 100) + '%';
+    $('progressText').textContent = label || '';
+  }
+
+  var BUSY_IDS = ['btnScan', 'btnBuild', 'btnValidate', 'btnRefreshSeqs', 'btnUseActive',
+    'btnImport', 'btnExportJson', 'btnExportCsv', 'btnSelectAll', 'btnSelectNone', 'btnInvert'];
+
+  function setBusy(busy) {
+    state.busy = busy;
+    BUSY_IDS.forEach(function (id) {
+      var el = $(id);
+      if (el) { el.disabled = busy; }
+    });
+  }
+
+  /* ── theme ───────────────────────────────────────────────────────────── */
+  function luminance(hex) {
+    var h = String(hex).replace('#', '');
+    if (h.length === 3) { h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2]; }
+    var r = parseInt(h.substring(0, 2), 16) || 0;
+    var g = parseInt(h.substring(2, 4), 16) || 0;
+    var b = parseInt(h.substring(4, 6), 16) || 0;
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  }
+
+  function applyTheme() {
+    var theme = 'dark';
+    try {
+      var env = host.cs.getHostEnvironment() || {};
+      var skin = env.appSkinColorValues || {};
+      var keys = ['--panel-bg', '--uxp-host-background-color', '--background-color'];
+      for (var i = 0; i < keys.length; i++) {
+        if (skin[keys[i]]) {
+          theme = luminance(skin[keys[i]]) < 0.5 ? 'dark' : 'light';
+          break;
+        }
+      }
+    } catch (e) { /* host did not report a theme: Premiere's default is dark */ }
+    document.body.setAttribute('data-theme', theme);
+  }
+
+  /* ── settings <-> inputs ─────────────────────────────────────────────── */
+  function syncInputs() {
+    $('rootBinName').value = settings.rootBinName || 'Character Scenepacks';
+    $('perCharBin').checked = settings.perCharBin !== false;
+    $('namePattern').value = settings.namePattern || '{character}';
+    $('existingPolicy').value = settings.existingPolicy === 'version' ? 'version' : 'reuse';
+    $('audioMode').value = settings.audioMode === 'linked' ? 'linked' : 'none';
+    $('handlesEnabled').checked = settings.handlesEnabled === true;
+    $('handleFrames').value = String(settings.handleFrames == null ? 6 : settings.handleFrames);
+    $('handleFrames').disabled = settings.handlesEnabled !== true;
+    $('detectMode').value = settings.detectMode || 'auto';
+    (settings.placement === 'timecode' ? $('placementTimecode') : $('placementContiguous')).checked = true;
+    $('handleNote').textContent = settings.handlesEnabled
+      ? 'Handles are clamped to the source media bounds (head clamp at 0, tail clamp at the media end).'
+      : 'Handles are off: cuts are inserted exactly as detected on V1.';
+  }
+
+  function collectOptions() {
+    return {
+      rootBinName: $('rootBinName').value,
+      perCharBin: $('perCharBin').checked,
+      namePattern: $('namePattern').value,
+      existingPolicy: $('existingPolicy').value,
+      placement: $('placementTimecode').checked ? 'timecode' : 'contiguous',
+      audioMode: $('audioMode').value,
+      handles: { enabled: $('handlesEnabled').checked, frames: Number($('handleFrames').value) || 0 }
+    };
+  }
+
+  function persist() {
+    var opts = collectOptions();
+    settings.rootBinName = opts.rootBinName;
+    settings.perCharBin = opts.perCharBin;
+    settings.namePattern = opts.namePattern;
+    settings.existingPolicy = opts.existingPolicy;
+    settings.placement = opts.placement;
+    settings.audioMode = opts.audioMode;
+    settings.handlesEnabled = opts.handles.enabled;
+    settings.handleFrames = opts.handles.frames;
+    settings.detectMode = $('detectMode').value;
+    settings.videoTrackIndex = Number($('videoTrackSelect').value || 0);
+    S.save(settings);
+  }
+
+  /* ── sequences ───────────────────────────────────────────────────────── */
+  function refreshSequences() {
+    return host.call('getSequences', {}).then(function (res) {
+      state.sequences = res.sequences || [];
+      state.activeSequenceId = res.activeSequenceId || '';
+      renderSequenceSelect();
+      if (!state.sequences.length) { log('This project contains no sequences yet.', 'warn'); }
+      return res;
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Could not read sequences', 'err');
+    });
+  }
+
+  function renderSequenceSelect() {
+    var select = $('seqSelect');
+    var previous = select.value || settings.sourceSequenceId || '';
+    select.innerHTML = '';
+    if (!state.sequences.length) {
+      var empty = mk('option', '', 'No sequences in project');
+      empty.value = '';
+      select.appendChild(empty);
+      return;
+    }
+    state.sequences.forEach(function (seq) {
+      var opt = mk('option', '', seq.name + (seq.isActive ? '  ·  active' : ''));
+      opt.value = seq.sequenceId;
+      select.appendChild(opt);
+    });
+    var ids = state.sequences.map(function (s) { return s.sequenceId; });
+    if (previous && ids.indexOf(previous) >= 0) { select.value = previous; }
+    else if (state.activeSequenceId && ids.indexOf(state.activeSequenceId) >= 0) { select.value = state.activeSequenceId; }
+    renderTrackSelect();
+  }
+
+  function renderTrackSelect() {
+    var select = $('videoTrackSelect');
+    var id = $('seqSelect').value;
+    var row = null;
+    state.sequences.forEach(function (s) { if (s.sequenceId === id) { row = s; } });
+    var count = (row && row.videoTracks > 0) ? row.videoTracks : 1;
+    var previous = Number(select.value || 0);
+    select.innerHTML = '';
+    for (var i = 0; i < count; i++) {
+      var opt = mk('option', '', 'V' + (i + 1));
+      opt.value = String(i);
+      select.appendChild(opt);
+    }
+    select.value = String(Math.max(0, Math.min(previous, count - 1)));
+  }
+
+  /* ── scanning ────────────────────────────────────────────────────────── */
+  function remapAssignments(oldCuts, oldAssignments, newCuts, newFps) {
+    var out = {};
+    if (!oldCuts || !oldCuts.length) { return out; }
+    var frame = Math.max(1, TC.frameTicks(newFps || 25));
+    var byStart = {};
+    oldCuts.forEach(function (cut) { byStart[Math.round(cut.start / frame)] = cut.index; });
+    newCuts.forEach(function (cut) {
+      var key = Math.round(cut.start / frame);
+      var oldIndex = byStart[key];
+      var names = (oldIndex !== undefined) ? oldAssignments[oldIndex] : oldAssignments[cut.index];
+      if (names && names.length) { out[cut.index] = names.slice(); }
+    });
+    return out;
+  }
+
+  function scan() {
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    setBusy(true);
+    setStatus('Scanning cuts…');
+    setProgress(0.25, 'Scanning');
+    host.call('scanSequence', {
+      sequenceId: sequenceId,
+      videoTrackIndex: Number($('videoTrackSelect').value || 0),
+      mode: $('detectMode').value
+    }).then(function (res) {
+      var previousCuts = state.cuts;
+      var previousAssignments = state.assignments;
+      state.source = res.sequence;
+      state.cuts = res.cuts;
+      state.scanMode = res.mode;
+      state.assignments = remapAssignments(previousCuts, previousAssignments, res.cuts, res.sequence.fps);
+      state.selected = {};
+      state.rowLimit = ROW_PAGE;
+      settings.sourceSequenceId = sequenceId;
+      S.save(settings);
+      renderAll();
+      setProgress(1, '');
+      setStatus(res.cuts.length + ' cuts scanned', 'ok');
+      log('Scanned ' + res.cuts.length + ' cut(s) from "' + res.sequence.name + '" · V' +
+        (res.videoTrackIndex + 1) + ' · ' + res.mode + '.', 'ok');
+      (res.warnings || []).forEach(function (w) { log(w, 'warn'); });
+      if (res.sequence.fpsSource === 'fallback') {
+        log('Frame rate could not be read from the sequence; 25 fps is assumed for timecode display.', 'warn');
+      }
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Scan failed', 'err');
+      setProgress(0, '');
+    }).then(function () { setBusy(false); });
+  }
+
+  /* ── cut table ───────────────────────────────────────────────────────── */
+  function visibleCuts() {
+    var q = (state.filter || '').trim().toLowerCase();
+    return state.cuts.filter(function (cut) {
+      var names = state.assignments[cut.index] || [];
+      if (state.assignFilter === 'assigned' && !names.length) { return false; }
+      if (state.assignFilter === 'unassigned' && names.length) { return false; }
+      if (!q) { return true; }
+      if (String(cut.index) === q || ('#' + cut.index) === q) { return true; }
+      return (cut.clipName || '').toLowerCase().indexOf(q) >= 0 ||
+        (cut.mediaName || '').toLowerCase().indexOf(q) >= 0;
+    });
+  }
+
+  function renderTable() {
+    var table = $('cutTable');
+    table.innerHTML = '';
+    var rows = visibleCuts();
+    var frag = document.createDocumentFragment();
+
+    rows.slice(0, state.rowLimit).forEach(function (cut) {
+      var row = mk('div', 'cut-row' + (state.selected[cut.index] ? ' sel' : ''));
+      row.setAttribute('data-index', String(cut.index));
+
+      var sel = mk('label', 'cut-sel');
+      var box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = !!state.selected[cut.index];
+      box.setAttribute('data-act', 'select');
+      sel.appendChild(box);
+      row.appendChild(sel);
+
+      row.appendChild(mk('div', 'cut-idx', cut.index));
+
+      var times = mk('div', 'cut-times');
+      times.appendChild(mk('span', '', TC.ticksToTimecode(cut.start, fps())));
+      times.appendChild(mk('span', 'arrow', '\u2192'));
+      times.appendChild(mk('span', '', TC.ticksToTimecode(cut.end, fps())));
+      row.appendChild(times);
+
+      var name = mk('div', 'cut-name', cut.clipName);
+      name.title = cut.clipName + '\nSource: ' + (cut.mediaName || '—') + '\n' + cut.track;
+      if (cut.truncated) {
+        name.appendChild(mk('span', 'trunc', ' *'));
+        name.title += '\nMarker segment extended past the clip and was shortened.';
+      }
+      row.appendChild(name);
+
+      var chips = mk('div', 'cut-chips');
+      var names = state.assignments[cut.index] || [];
+      if (!names.length) {
+        chips.appendChild(mk('span', 'chip muted', '\u2014'));
+      }
+      names.forEach(function (character) {
+        var chip = mk('span', 'chip');
+        chip.appendChild(document.createTextNode(character));
+        var x = mk('button', '', '\u00d7');
+        x.type = 'button';
+        x.title = 'Remove ' + character + ' from this cut';
+        x.setAttribute('data-act', 'unassign');
+        x.setAttribute('data-character', character);
+        chip.appendChild(x);
+        chips.appendChild(chip);
+      });
+      row.appendChild(chips);
+
+      frag.appendChild(row);
+    });
+
+    table.appendChild(frag);
+    var more = $('btnMore');
+    var hidden = Math.max(0, rows.length - state.rowLimit);
+    more.hidden = hidden === 0;
+    more.textContent = 'Show more (' + hidden + ' hidden)';
+  }
+
+  function setAssignments(index, names) {
+    if (names && names.length) { state.assignments[index] = names; }
+    else { delete state.assignments[index]; }
+    renderTable();
+    renderRoster();
+    renderPatternPreview();
+    updateCounts();
+  }
+
+  function setSelected(index, value) {
+    if (value) { state.selected[index] = true; }
+    else { delete state.selected[index]; }
+    renderTable();
+  }
+
+  function selectedIndexes() {
+    return Object.keys(state.selected).filter(function (k) { return state.selected[k]; }).map(Number);
+  }
+
+  function bulkAssign(add) {
+    var names = $('bulkChar').value.split(',')
+      .map(function (n) { return S.sanitizeName(n); })
+      .filter(function (n) { return !!n; });
+    if (!names.length) { log('Type a character name (or several, comma separated) first.', 'err'); return; }
+
+    var targets = selectedIndexes();
+    if (!targets.length) { targets = visibleCuts().map(function (c) { return c.index; }); }
+    if (!targets.length) { log('No cuts match the current filter.', 'warn'); return; }
+
+    targets.forEach(function (index) {
+      var next = add ? (state.assignments[index] || []).slice() : [];
+      if (add) {
+        names.forEach(function (name) { if (next.indexOf(name) < 0) { next.push(name); } });
+      }
+      if (next.length) { state.assignments[index] = next; }
+      else { delete state.assignments[index]; }
+    });
+
+    if (add) {
+      names.forEach(function (name) {
+        if (settings.characters.indexOf(name) < 0) { settings.characters.push(name); }
+      });
+    }
+    S.save(settings);
+    renderAll();
+    log((add ? 'Assigned ' + names.join(', ') : 'Unassigned') + ' on ' + targets.length + ' cut(s).', 'ok');
+  }
+
+  /* ── roster ──────────────────────────────────────────────────────────── */
+  function roster() { return S.effectiveCharacters(settings.characters, state.assignments); }
+
+  function countFor(character) {
+    var n = 0;
+    Object.keys(state.assignments).forEach(function (index) {
+      if ((state.assignments[index] || []).indexOf(character) >= 0) { n++; }
+    });
+    return n;
+  }
+
+  function renderRoster() {
+    var wrap = $('charRoster');
+    wrap.innerHTML = '';
+    var names = roster();
+    if (!names.length) {
+      wrap.appendChild(mk('span', 'chip muted', 'No characters yet'));
+    }
+    names.forEach(function (name) {
+      var chip = mk('span', 'chip');
+      chip.appendChild(document.createTextNode(name));
+      chip.appendChild(mk('span', 'count-badge', ' ' + countFor(name)));
+      var x = mk('button', '', '\u00d7');
+      x.type = 'button';
+      x.title = 'Remove ' + name + ' and its assignments';
+      x.addEventListener('click', function () { removeCharacter(name); });
+      chip.appendChild(x);
+      wrap.appendChild(chip);
+    });
+
+    var list = $('charOptions');
+    list.innerHTML = '';
+    names.forEach(function (name) {
+      var opt = document.createElement('option');
+      opt.value = name;
+      list.appendChild(opt);
+    });
+  }
+
+  function addCharacter(name) {
+    var clean = S.sanitizeName(name);
+    if (!clean) { return; }
+    if (settings.characters.map(function (n) { return n.toLowerCase(); }).indexOf(clean.toLowerCase()) < 0) {
+      settings.characters.push(clean);
+    }
+    S.save(settings);
+    renderRoster();
+    renderPatternPreview();
+    updateCounts();
+  }
+
+  function removeCharacter(name) {
+    settings.characters = settings.characters.filter(function (n) { return n !== name; });
+    Object.keys(state.assignments).forEach(function (index) {
+      var next = (state.assignments[index] || []).filter(function (n) { return n !== name; });
+      if (next.length) { state.assignments[index] = next; }
+      else { delete state.assignments[index]; }
+    });
+    S.save(settings);
+    renderAll();
+    log('Removed character "' + name + '" and its assignments.', 'warn');
+  }
+
+  /* ── summary / preview ───────────────────────────────────────────────── */
+  function renderMeta() {
+    var el = $('sourceMeta');
+    if (!state.source) { el.textContent = 'No sequence scanned yet.'; return; }
+    var s = state.source;
+    var bits = [s.name];
+    if (s.width && s.height) { bits.push(s.width + '\u00d7' + s.height); }
+    bits.push(s.fps + ' fps' + (s.fpsSource === 'fallback' ? ' (assumed)' : ''));
+    if (s.par) { bits.push('PAR ' + Number(s.par).toFixed(2)); }
+    if (s.audioChannels) { bits.push(s.audioChannels + ' ch'); }
+    bits.push(state.cuts.length + ' cuts');
+    bits.push('detected from ' + (state.scanMode === 'markers' ? 'markers' : 'clips'));
+    el.textContent = bits.join(' \u00b7 ');
+  }
+
+  function renderPatternPreview() {
+    var names = roster();
+    var sample = names.length ? names[0] : 'Lilith';
+    var seqName = S.formatSequenceName($('namePattern').value, {
+      character: sample,
+      source: state.source ? state.source.name : 'MainCut'
+    });
+    var bin = S.sanitizeName($('rootBinName').value) || 'Character Scenepacks';
+    var path = bin + ($('perCharBin').checked ? ' / ' + sample : '') + ' / ' + seqName;
+    $('patternPreview').textContent = 'Creates: ' + path;
+  }
+
+  function updateCounts() {
+    var assigned = S.assignedCount(state.assignments);
+    $('cutCount').textContent = state.cuts.length + ' cuts \u00b7 ' + assigned + ' assigned \u00b7 ' +
+      roster().length + ' character(s)';
+  }
+
+  function renderAll() {
+    renderMeta();
+    renderTable();
+    renderRoster();
+    renderPatternPreview();
+    updateCounts();
+  }
+
+  /* ── validate / build ────────────────────────────────────────────────── */
+  function planPayload() {
+    return S.buildPlan(state.cuts, state.assignments).map(function (entry) {
+      return { character: entry.character, cuts: entry.cuts };
+    });
+  }
+
+  function logValidation(res) {
+    log('Plan \u00b7 ' + res.sequence.name + ' \u00b7 ' + res.sequence.fps + ' fps \u00b7 ' +
+      res.characters.length + ' character(s)', 'ok');
+    res.characters.forEach(function (c) {
+      log('  ' + c.character + ': ' + c.valid + '/' + c.requested + ' clips \u2192 ' + c.sequenceName +
+        ' (' + TC.humanDuration(c.durationTicks) + ')', c.failed ? 'warn' : '');
+      (c.warnings || []).forEach(function (w) { log('    ' + w, 'warn'); });
+      (c.failures || []).forEach(function (f) { log('    cut #' + f.index + ': ' + f.reason, 'err'); });
+      if (c.failed > (c.failures || []).length) {
+        log('    \u2026and ' + (c.failed - c.failures.length) + ' more skipped cut(s).', 'warn');
+      }
+    });
+    log('  total timeline to build: ' + TC.humanDuration(res.totalDurationTicks), '');
+  }
+
+  function validate() {
+    var payload = planPayload();
+    if (!payload.length) {
+      log('Nothing to validate: no cut has a character yet.', 'err');
+      return Promise.resolve(null);
+    }
+    if (!$('seqSelect').value) {
+      log('Choose a Main (Cut) sequence first.', 'err');
+      return Promise.resolve(null);
+    }
+    setBusy(true);
+    setStatus('Validating plan\u2026');
+    setProgress(0.3, 'Validating');
+    return host.call('validateJob', {
+      sourceSequenceId: $('seqSelect').value,
+      characters: payload,
+      options: collectOptions()
+    }).then(function (res) {
+      logValidation(res);
+      setStatus('Plan validated', 'ok');
+      setProgress(1, '');
+      setBusy(false);
+      return res;
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Validation failed', 'err');
+      setProgress(0, '');
+      setBusy(false);
+      return null;
+    });
+  }
+
+  function build() {
+    var payload = planPayload();
+    if (!payload.length) {
+      log('Assign at least one cut to a character before building.', 'err');
+      setStatus('Nothing assigned', 'err');
+      return;
+    }
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+
+    var opts = collectOptions();
+    var total = payload.length;
+    var inserted = 0;
+    var skipped = 0;
+    var built = 0;
+
+    setBusy(true);
+    setStatus('Validating plan\u2026');
+    setProgress(0.02, 'Validating');
+
+    host.call('validateJob', {
+      sourceSequenceId: sequenceId,
+      characters: payload,
+      options: opts
+    }).then(function (validation) {
+      logValidation(validation);
+      var viable = validation.characters.filter(function (c) { return c.valid > 0; });
+      if (!viable.length) {
+        throw new Error('No cut in the plan can be inserted (every source clip failed validation).');
+      }
+      var chain = Promise.resolve();
+      payload.forEach(function (entry, i) {
+        chain = chain.then(function () {
+          setProgress(i / total, 'Building ' + entry.character + ' (' + (i + 1) + '/' + total + ')');
+          setStatus('Building ' + entry.character + '\u2026');
+          return host.call('buildCharacter', {
+            sourceSequenceId: sequenceId,
+            character: entry.character,
+            cuts: entry.cuts,
+            options: opts
+          }).then(function (res) {
+            inserted += res.inserted;
+            skipped += res.skipped;
+            built++;
+            log(res.character + ': ' + res.inserted + '/' + res.requestedCuts + ' clip(s) \u2192 ' +
+              res.binPath + ' / ' + res.sequenceName + ' (' + TC.humanDuration(res.durationTicks) + ')' +
+              (res.reused ? ' [reused]' : ''), res.skipped ? 'warn' : 'ok');
+            (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
+            (res.failures || []).forEach(function (f) { log('  cut #' + f.index + ': ' + f.reason, 'err'); });
+          }, function (err) {
+            skipped += entry.cuts.length;
+            log(entry.character + ' failed: ' + err.message, 'err');
+          }).then(nextFrame);
+        });
+      });
+      return chain;
+    }).then(function () {
+      setProgress(1, 'Done');
+      if (built) {
+        setStatus('Built ' + built + ' sequence(s), inserted ' + inserted + ' clip(s).', 'ok');
+        log('Finished: ' + inserted + ' clip(s) inserted, ' + skipped + ' skipped.', 'ok');
+      } else {
+        setStatus('Nothing was built', 'warn');
+      }
+      setBusy(false);
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Build failed', 'err');
+      setProgress(0, '');
+      setBusy(false);
+    });
+  }
+
+  /* ── import / export ─────────────────────────────────────────────────── */
+  function cepFs() { return window.cep && window.cep.fs ? window.cep.fs : null; }
+
+  function saveText(defaultName, text, ext) {
+    var fs = cepFs();
+    if (!fs) {
+      log('File dialogs are not available in this host build. The payload is printed below instead.', 'warn');
+      log(text, '');
+      return;
+    }
+    var res = fs.showSaveDialog('Export ' + defaultName, defaultName, [ext]);
+    if (!res || res.err !== 0 || !res.data) {
+      if (res && res.err) { log('Export cancelled or failed (code ' + res.err + ').', 'warn'); }
+      return;
+    }
+    var write = fs.writeFile(res.data, text, 'UTF-8');
+    if (write && write.err === 0) { log('Exported ' + res.data, 'ok'); }
+    else { log('Could not write ' + res.data, 'err'); }
+  }
+
+  function exportJson() {
+    var payload = {
+      schema: 'character-scenepacks/assignments',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      source: state.source ? {
+        sequenceId: state.source.sequenceId,
+        sequenceName: state.source.name,
+        fps: state.source.fps,
+        mode: state.scanMode
+      } : null,
+      options: collectOptions(),
+      characters: roster(),
+      cuts: state.cuts.map(function (cut) {
+        return {
+          index: cut.index,
+          startTicks: cut.start,
+          endTicks: cut.end,
+          start_tc: TC.ticksToTimecode(cut.start, fps()),
+          end_tc: TC.ticksToTimecode(cut.end, fps()),
+          clipName: cut.clipName,
+          characters: (state.assignments[cut.index] || []).slice()
+        };
+      })
+    };
+    saveText('scenepack-assignments.json', JSON.stringify(payload, null, 2), 'json');
+  }
+
+  function csvCell(value) {
+    var s = String(value == null ? '' : value);
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  function buildCsv() {
+    var lines = ['index,start_tc,end_tc,start_ticks,clip_name,characters'];
+    state.cuts.forEach(function (cut) {
+      lines.push([
+        cut.index,
+        TC.ticksToTimecode(cut.start, fps()),
+        TC.ticksToTimecode(cut.end, fps()),
+        cut.start,
+        csvCell(cut.clipName),
+        csvCell((state.assignments[cut.index] || []).join('|'))
+      ].join(','));
+    });
+    return lines.join('\n');
+  }
+
+  function exportCsv() {
+    if (!state.cuts.length) { log('Scan a sequence before exporting.', 'err'); return; }
+    saveText('scenepack-assignments.csv', buildCsv(), 'csv');
+  }
+
+  function parseCsv(text) {
+    var rows = [], row = [], field = '', inQuotes = false, i, ch;
+    for (i = 0; i < text.length; i++) {
+      ch = text.charAt(i);
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text.charAt(i + 1) === '"') { field += '"'; i++; }
+          else { inQuotes = false; }
+        } else { field += ch; }
+      } else if (ch === '"') { inQuotes = true; }
+      else if (ch === ',') { row.push(field); field = ''; }
+      else if (ch === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+      else if (ch !== '\r') { field += ch; }
+    }
+    if (field.length || row.length) { row.push(field); rows.push(row); }
+    if (rows.length < 2) { return []; }
+
+    var header = rows[0].map(function (h) { return h.trim().toLowerCase(); });
+    var out = [];
+    for (i = 1; i < rows.length; i++) {
+      if (!rows[i].length || (rows[i].length === 1 && !rows[i][0])) { continue; }
+      var obj = {};
+      header.forEach(function (key, j) { obj[key] = rows[i][j] == null ? '' : rows[i][j]; });
+      out.push(obj);
+    }
+    return out;
+  }
+
+  function splitCharacters(value) {
+    if (Array.isArray(value)) { return value; }
+    return String(value == null ? '' : value).split(/[|,;]/);
+  }
+
+  function applyImport(text, sourcePath) {
+    var trimmed = String(text).replace(/^\uFEFF/, '').trim();
+    var rows = [];
+    if (trimmed.charAt(0) === '{') {
+      var payload;
+      try { payload = JSON.parse(trimmed); }
+      catch (e) { log('JSON could not be parsed: ' + e.message, 'err'); return; }
+      rows = payload.cuts || payload.rows || [];
+      if (!rows.length && payload.assignments) {
+        rows = Object.keys(payload.assignments).map(function (index) {
+          return { index: Number(index), characters: payload.assignments[index] };
+        });
+      }
+      if (payload.characters && payload.characters.length) {
+        payload.characters.forEach(addCharacter);
+      }
+    } else {
+      rows = parseCsv(trimmed);
+    }
+    if (!rows.length) { log('No cut rows found in ' + sourcePath, 'err'); return; }
+    if (!state.cuts.length) {
+      log('Scan the Main (Cut) sequence first so imported rows can be matched to cuts.', 'err');
+      return;
+    }
+
+    var frame = Math.max(1, TC.frameTicks(fps()));
+    var byStart = {};
+    var byIndex = {};
+    state.cuts.forEach(function (cut) {
+      byStart[Math.round(cut.start / frame)] = cut;
+      byIndex[cut.index] = cut;
+    });
+
+    var imported = {};
+    var applied = 0;
+    var unmatched = 0;
+
+    rows.forEach(function (row) {
+      var names = splitCharacters(row.characters !== undefined ? row.characters
+        : (row.character !== undefined ? row.character : row.characters_list))
+        .map(function (n) { return S.sanitizeName(n); })
+        .filter(function (n) { return !!n; });
+
+      var ticks = Number(row.startTicks || row.start_ticks || 0) || 0;
+      if (!ticks && row.start_tc) { ticks = TC.timecodeToTicks(row.start_tc, fps()); }
+      var target = ticks > 0 ? (byStart[Math.round(ticks / frame)] || null) : null;
+      if (!target) { target = byIndex[Number(row.index || row.cut_index || 0)] || null; }
+      if (!target) { unmatched++; return; }
+      if (!names.length) { return; }
+      imported[target.index] = names;
+      applied++;
+    });
+
+    state.assignments = imported;
+    S.save(settings);
+    renderAll();
+    log('Imported assignments for ' + applied + ' cut(s) from ' + sourcePath +
+      (unmatched ? ' \u00b7 ' + unmatched + ' row(s) matched no scanned cut' : ''), applied ? 'ok' : 'warn');
+  }
+
+  function importFile() {
+    var fs = cepFs();
+    if (!fs) { log('File dialogs are not available in this host build.', 'err'); return; }
+    var res = fs.showOpenDialog(false, false, 'Import assignments (JSON or CSV)', '', ['json', 'csv']);
+    if (!res || res.err !== 0 || !res.data || !res.data.length) { return; }
+    var path = res.data[0];
+    var read = fs.readFile(path, 'UTF-8');
+    if (!read || read.err !== 0) { log('Could not read ' + path, 'err'); return; }
+    applyImport(read.data, path);
+  }
+
+  /* ── wiring ──────────────────────────────────────────────────────────── */
+  function wireEvents() {
+    on($('btnReloadHost'), 'click', function () {
+      setStatus('Reloading host script\u2026');
+      host.boot(true).then(function () {
+        log('hostscript.jsx reloaded.', 'ok');
+        setStatus('Host reloaded', 'ok');
+        return refreshSequences();
+      }).catch(function (err) {
+        log(err.message, 'err');
+        setStatus('Reload failed', 'err');
+      });
+    });
+
+    on($('btnRefreshSeqs'), 'click', function () { refreshSequences(); });
+
+    on($('btnUseActive'), 'click', function () {
+      if (!state.activeSequenceId) { log('No sequence is open in the Timeline.', 'warn'); return; }
+      $('seqSelect').value = state.activeSequenceId;
+      renderTrackSelect();
+      log('Using the active sequence.', '');
+    });
+
+    on($('seqSelect'), 'change', function () { renderTrackSelect(); });
+    on($('btnScan'), 'click', scan);
+
+    on($('cutFilter'), 'input', function (ev) {
+      state.filter = ev.target.value;
+      state.rowLimit = ROW_PAGE;
+      renderTable();
+    });
+
+    on($('assignFilter'), 'change', function (ev) {
+      state.assignFilter = ev.target.value;
+      state.rowLimit = ROW_PAGE;
+      renderTable();
+    });
+
+    on($('btnSelectAll'), 'click', function () {
+      visibleCuts().forEach(function (cut) { state.selected[cut.index] = true; });
+      renderTable();
+    });
+
+    on($('btnSelectNone'), 'click', function () {
+      state.selected = {};
+      renderTable();
+    });
+
+    on($('btnInvert'), 'click', function () {
+      var next = {};
+      visibleCuts().forEach(function (cut) {
+        if (!state.selected[cut.index]) { next[cut.index] = true; }
+      });
+      state.selected = next;
+      renderTable();
+    });
+
+    on($('btnMore'), 'click', function () {
+      state.rowLimit += ROW_PAGE;
+      renderTable();
+    });
+
+    on($('btnBulkAssign'), 'click', function () { bulkAssign(true); });
+    on($('btnBulkClear'), 'click', function () { bulkAssign(false); });
+    on($('bulkChar'), 'keydown', function (ev) {
+      if (ev.key === 'Enter') { bulkAssign(true); }
+    });
+
+    on($('cutTable'), 'click', function (ev) {
+      var row = ev.target.closest ? ev.target.closest('.cut-row') : null;
+      if (!row) { return; }
+      var index = Number(row.getAttribute('data-index'));
+      var action = ev.target.getAttribute ? ev.target.getAttribute('data-act') : null;
+      if (action === 'unassign') {
+        ev.stopPropagation();
+        var character = ev.target.getAttribute('data-character');
+        setAssignments(index, (state.assignments[index] || []).filter(function (n) { return n !== character; }));
+        return;
+      }
+      if (ev.target.tagName === 'INPUT') { return; }
+      setSelected(index, !state.selected[index]);
+    });
+
+    on($('cutTable'), 'change', function (ev) {
+      var action = ev.target.getAttribute ? ev.target.getAttribute('data-act') : null;
+      if (action !== 'select') { return; }
+      var row = ev.target.closest('.cut-row');
+      if (!row) { return; }
+      setSelected(Number(row.getAttribute('data-index')), ev.target.checked);
+    });
+
+    on($('btnAddChar'), 'click', function () {
+      addCharacter($('charInput').value);
+      $('charInput').value = '';
+    });
+
+    on($('charInput'), 'keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        addCharacter($('charInput').value);
+        $('charInput').value = '';
+      }
+    });
+
+    ['rootBinName', 'namePattern', 'perCharBin', 'existingPolicy', 'audioMode',
+      'handlesEnabled', 'handleFrames', 'detectMode'].forEach(function (id) {
+      on($(id), (id === 'handlesEnabled' || id === 'perCharBin' || id === 'namePattern' ||
+        id === 'rootBinName' || id === 'handleFrames') ? 'input' : 'change', function () {
+        if (id === 'handlesEnabled') { $('handleFrames').disabled = !$('handlesEnabled').checked; }
+        persist();
+        renderPatternPreview();
+      });
+    });
+
+    on($('placementContiguous'), 'change', persist);
+    on($('placementTimecode'), 'change', persist);
+
+    on($('btnValidate'), 'click', function () { validate(); });
+    on($('btnBuild'), 'click', build);
+    on($('btnExportJson'), 'click', exportJson);
+    on($('btnExportCsv'), 'click', exportCsv);
+    on($('btnImport'), 'click', importFile);
+  }
+
+  /* ── boot ────────────────────────────────────────────────────────────── */
+  function init() {
+    applyTheme();
+    try {
+      host.cs.addEventListener(window.CSInterface.THEME_COLOR_CHANGED_EVENT, applyTheme);
+    } catch (e) { /* no theme events in this host */ }
+
+    syncInputs();
+    wireEvents();
+    renderAll();
+    setStatus('Ready');
+    setProgress(0, '');
+
+    host.boot().then(function (version) {
+      $('hostBadge').textContent = 'Premiere Pro \u00b7 hostscript v' + version;
+      log('Connected to hostscript v' + version + '.', 'ok');
+      return refreshSequences();
+    }).catch(function (err) {
+      $('hostBadge').textContent = 'Host not connected';
+      log(err.message, 'err');
+      setStatus('Host not connected', 'err');
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

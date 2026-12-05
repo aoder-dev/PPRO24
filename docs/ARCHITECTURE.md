@@ -1,0 +1,262 @@
+# Architecture
+
+## 1. Layering
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ Panel UI (CEP 11 · Chromium)                                        │
+│   index.html · css/panel.css · js/panel.js                          │
+│   pure helpers: js/timecode.js · js/state.js                        │
+└───────────────▲──────────────────────────────────────────────────────┘
+                │ Promise API:  host.call(command, args) -> data
+┌───────────────┴──────────────────────────────────────────────────────┐
+│ Bridge (js/bridge.js)                                                │
+│   $.evalFile(hostscript.jsx) once, then                                 │
+│   $._scenepack.invoke("<command>", "<json>")  ->  {"ok":…,"data":…}  │
+└───────────────▲──────────────────────────────────────────────────────┘
+                │ ExtendScript (ES3, same engine Premiere uses for the DOM)
+┌───────────────┴──────────────────────────────────────────────────────┐
+│ Host (jsx/hostscript.jsx)                                            │
+│   scan  → read clip/scene-marker ranges from the Main (Cut) sequence  │
+│   plan  → handles, clamping, insertion positions, duration           │
+│   build → bins, sequence (matched settings), overwrite inserts        │
+└───────────────▲──────────────────────────────────────────────────────┘
+                │ app.project · Sequence · Track · TrackItem · ProjectItem
+┌───────────────┴──────────────────────────────────────────────────────┐
+│ Premiere Pro 2024                                                    │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+Why two files instead of one: ExtendScript has no access to the panel DOM, and
+the panel has no access to `app.project`. Everything crossing the boundary is a
+single JSON string in each direction, which keeps the protocol debuggable from
+the CEP DevTools console (`SPBHost.evalScript('$._scenepack.invoke("ping","{}")')`).
+
+## 2. Commands and data contracts
+
+### `ping`
+```json
+{"version":"1.0.0","app":"24.6.0","project":"STEPS.prproj","projectOpen":true}
+```
+
+### `getSequences`
+```json
+{
+  "sequences":[{"sequenceId":"…","name":"STEPS_SDR","videoTracks":1,"audioTracks":2,
+                "durationTicks":37000000000,"isActive":true}],
+  "activeSequenceId":"…","projectName":"STEPS.prproj"
+}
+```
+
+### `scanSequence` → args `{sequenceId, videoTrackIndex, mode:"auto"|"clips"|"markers"}`
+```json
+{
+  "sequence":{"sequenceId":"…","name":"STEPS_SDR","fps":23.976,"width":1920,"height":1080,
+              "par":1,"audioChannels":2,"audioSampleRate":48000,"durationTicks":…,
+              "videoTracks":1,"audioTracks":2,"fpsSource":"sequence"},
+  "mode":"clips",
+  "videoTrackIndex":0,
+  "cuts":[{"index":1,"start":0,"end":5040000000,"inPoint":0,"outPoint":5040000000,
+           "duration":5040000000,"clipName":"STEPS","mediaId":"node-1",
+           "mediaName":"STEPS.mov","mediaPath":"/Volumes/X/STEPS.mov",
+           "mediaDuration":840000000000,"truncated":false,"hasAudio":true,"track":"V1"}],
+  "warnings":[]
+}
+```
+All time values are **ticks** (254016000000 per second). `fpsSource` is
+`"fallback"` when the frame rate could not be read (25 is assumed for display).
+
+### `validateJob` → args `{sourceSequenceId, characters:[{character, cuts:[…]}], options}`
+Per-character dry run: `valid`, `failed`, `failures[]`, `warnings[]`,
+`durationTicks`, clamp counters, and the sequence name that would be created.
+Nothing in the project is modified.
+
+### `buildCharacter` → args `{sourceSequenceId, character, cuts:[…], options}`
+```json
+{"character":"Lilith","sequenceName":"Lilith","sequenceId":"…",
+ "binPath":"Character Scenepacks / Lilith","created":true,"reused":false,
+ "settings":{"width":{"want":1920,"got":1920},"fps":{"want":23.976,"got":23.976},
+             "mismatches":[]},
+ "placement":"contiguous","audioMode":"none","handleFrames":6,
+ "requestedCuts":18,"inserted":18,"skipped":0,"failures":[],"warnings":[],
+ "headClamps":1,"tailClamps":0,"unknownTail":0,"durationTicks":63000000000}
+```
+
+### `options`
+```json
+{
+  "rootBinName":"Character Scenepacks",
+  "perCharBin":true,
+  "namePattern":"{character}",
+  "existingPolicy":"reuse" | "version",
+  "placement":"contiguous" | "timecode",
+  "audioMode":"none" | "linked",
+  "handles":{"enabled":true,"frames":6}
+}
+```
+
+### Errors
+Every command returns `{"ok":false,"error":"human readable"}`. The panel surfaces
+the message verbatim in the activity log and the status line; nothing throws
+past the bridge.
+
+## 3. Algorithms
+
+### 3.1 Cut detection
+
+```
+clips = track.clips                          (TrackItemCollection, chronological)
+for each clip:
+    skip when projectItem is null (gap / adjustment layer)
+    start/end   = clip.start / clip.end       (sequence time)
+    in/out      = clip.inPoint / clip.outPoint (source media time)
+    media       = clip.projectItem            (master clip for re-insertion)
+sort by start, renumber index 1..n
+```
+
+**Auto mode** runs the clip scan and, when it yields fewer than 2 cuts, also runs
+the marker scan and keeps whichever produced more segments (with a warning
+explaining the switch).
+
+**Marker mode** unions sequence markers and clip markers of the chosen track.
+Clip markers live in *source* time, so each is converted:
+
+```
+sequenceTicks = clip.start + (marker.startTicks − clip.inPoint)
+```
+
+Consecutive marker starts bound a segment (`lastMarker → sequence.end` for the
+final one). Each segment is mapped onto the timeline clip underneath it to
+recover `inPoint/outPoint`; if a segment runs past that clip's `outPoint` it is
+shortened and flagged `truncated: true` (reported in the panel as a `*` on the
+clip name).
+
+### 3.2 Handle planning (`spbPlan`)
+
+```
+frame        = round(TICKS_PER_SECOND / fps)
+handleTicks  = handles.enabled ? round(handles.frames / fps * TICKS_PER_SECOND) : 0
+for each cut:
+    in  = inPoint  − handleTicks ; if in < 0 → 0            (head clamp)
+    out = outPoint + handleTicks
+    mediaEnd = max(readMediaDuration, outPoint)              ← never shorter than the cut
+    if out > mediaEnd → out = mediaEnd                       (tail clamp)
+    if media length unreadable → tail handles skipped        (unknownTail)
+    snap in down / out up to the frame grid, re-clamp, drop the cut if < 1 frame
+    insertAt = placement == "contiguous" ? cursor : cut.start
+    cursor   = insertAt + (out − in)
+```
+
+`insertAt` in contiguous mode **is** the running cursor, so zero gaps and
+chronological Main (Cut) order are structural, not a post-pass.
+
+### 3.3 Media length
+
+`spbMediaDuration` tries, in order:
+
+1. XMP `Column.Intrinsic.MediaDuration` (exact when present).
+2. `projectItem.getOutPoint(4)` — equal to the media end for unmarked footage.
+3. `0` → "unknown"; tail handles are refused rather than guessed.
+
+Results are cached per `nodeId` for the session.
+
+### 3.4 Sequence creation with matched settings
+
+```
+if bin/name already exists:
+    policy "reuse"   → clear every track, reuse it (reported as reused:true)
+    policy "version" → find the next free "Name (n)"
+create:
+    createNewSequenceFromClips(name, [firstSourceItem], bin)   ← media-derived settings
+        ↳ falls back to createNewSequence(name, guid()) + moveBin(bin)
+    clear every track (createNewSequenceFromClips pre-fills V1/A1)
+    Sequence.setSettings(mainCut.getSettings())                ← exact match, may be ignored
+verify: compareSettings(want, got) → mismatches surfaced as warnings
+```
+
+`Sequence.setSettings` is not honoured by every build/media pair, so the result
+is always verified and the panel reports e.g.
+`width is 3840, Main (Cut) is 1920` instead of silently producing a mismatched pack.
+
+### 3.5 Insertion
+
+```
+for each step:
+    back up the master clip's source marks (once per media item)
+    item.setInPoint(step.inPoint, 4); item.setOutPoint(step.outPoint, 4)   // 4 = all media
+    videoTracks[0].overwriteClip(item, step.insertAt)
+    audioTracks[0].overwriteClip(item, step.insertAt)    // only when audioMode == "linked"
+restore every backed-up mark (clear when there was none)
+```
+
+`overwriteClip` rather than `insertClip`: positions are computed explicitly, so
+there is nothing to ripple and re-using a non-empty sequence stays deterministic.
+
+Consequences worth stating in the UI/docs: master-clip source marks are
+temporarily changed and restored; a failure mid-character leaves the clips
+already inserted (the panel lists it as a failure and the sequence can be
+rebuilt with `reuse`).
+
+## 4. Why one host call per character
+
+ExtendScript evaluation is synchronous and blocks the panel's main thread; the
+CEP progress bar would freeze for the whole job. The panel therefore:
+
+1. calls `validateJob` once (cheap, read-only),
+2. then calls `buildCharacter` once per character, in order,
+3. repaints between calls (`nextFrame()`), and
+4. can abort at any character boundary without leaving a half-inserted clip
+   inside the *current* step.
+
+Cost: one sequence open per character (Premiere shows the timeline switching,
+which is also useful feedback).
+
+## 5. Error model
+
+| Condition | Behaviour |
+|---|---|
+| No project / no sequence / dead sequence id | `ok:false`, message tells the user to pick and refresh |
+| Track index out of range | `ok:false` naming the missing track |
+| No cuts found | `ok:false` suggesting Scene Edit Detection or a different mode |
+| Source media missing (offline/renamed) | cut skipped, `failures[]` entry, other cuts still built |
+| Sequence cannot be emptied | versioned copy + warning |
+| `setSettings` refused | settings kept, mismatch reported |
+| Handles out of media range | clamped, counters reported (`headClamps`, `tailClamps`) |
+| Audio requested but no audio track | video-only insert + warning |
+| Locked source track | clips still read; if `overwriteClip` is refused the cut is reported as a failure (Premiere does not expose a reliable track-lock flag through ExtendScript) |
+| Unassigned cuts | never inserted; the panel shows `assigned / total` and validates only what is assigned |
+
+## 6. Performance
+
+- Scan is O(clips) plus O(audio clips) per cut for the `hasAudio` badge —
+  fine to a few thousand cuts.
+- Rendering is capped at 250 rows with "Show more" pages; the model keeps all
+  cuts so bulk operations cover the full list.
+- Build is O(cuts) host calls inside one `buildCharacter` per character, so the
+  number of CEP round-trips stays at `1 + characters`.
+
+## 7. Extension points
+
+- `spbNormalizeOptions` is the single place to add new assembly switches
+  (e.g. `markers: "sceneName"` to derive characters from marker names).
+- `spbFormatName` implements the naming tokens; add tokens there and to
+  `js/state.js#formatSequenceName` so the preview matches the host.
+- To write assignments back onto the timeline (markers per character), add a
+  command that uses `sequence.markers.createMarker(ticks)`.
+- A "Preview plan as CSV" command is pure JSX: reuse `spbPlan` and serialise.
+
+## The UXP question
+
+| | Premiere 24.x | Premiere 25.2+ |
+|---|---|---|
+| CEP panel | ✅ supported (CEP 11) | ✅ still supported |
+| UXP panel | ❌ not available | ✅ public beta → GA in 25.6 |
+| ExtendScript DOM | ✅ `app.project` | ✅ (CEP only) |
+| UXP DOM | — | `require('premierepro')` |
+
+A UXP panel **cannot call ExtendScript**, so this feature has to be rewritten
+against `premierepro` (`app.getActiveProject()`, `project.createSequence`,
+transactions with `track.insertProjectItem`) rather than bridged. Because the
+target here is 24.x, the shipped implementation is CEP; `extension/uxp/` holds
+the manifest and an adapter skeleton that keeps the same command surface so
+`js/panel.js` can be reused unchanged once the mutable commands are ported.
