@@ -1,5 +1,11 @@
 # UI layout
 
+> 2.0.0 additions: a dismissible one-line **update banner** under the header, an
+> **Undo last build** button in the footer action row, and a **Batch: build a
+> whole bin** row (`binSelect`, `btnRefreshBins`, `btnBatchBuild`) under the
+> source card. The cut table renders a window of rows above 300 visible cuts;
+> the `.cut-spacer` blocks are that window's only visual difference.
+
 The panel is a single scrolling column of four numbered cards inside a fixed
 header/footer shell, designed for a 400–480 px dock. Everything is native CEP
 DOM (no framework) so it starts instantly and inherits the host theme.

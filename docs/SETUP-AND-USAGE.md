@@ -14,16 +14,48 @@ sudo ln -sfn "$(pwd)/extension" "/Library/Application Support/Adobe/CEP/extensio
 ln -sfn "$(pwd)/extension" "$HOME/Library/Application Support/Adobe/CEP/extensions/com.scenepack.builder"
 ```
 
-**Windows (PowerShell)**
+**Windows**
 ```powershell
-# system-wide
-New-Item -ItemType SymbolicLink -Path "C:\Program Files (x86)\Common Files\Adobe\CEP\extensions\com.scenepack.builder" -Target "$PWD\extension"
-# …or per user
-New-Item -ItemType SymbolicLink -Path "$env:APPDATA\Adobe\CEP\extensions\com.scenepack.builder" -Target "$PWD\extension"
+# per user, junction (no admin)
+powershell -ExecutionPolicy Bypass -File tools\install-cep.ps1
+# copy instead of a junction (survives moving/deleting the checkout)
+powershell -ExecutionPolicy Bypass -File tools\install-cep.ps1 -Copy
+# all users (elevated PowerShell; writes HKLM)
+powershell -ExecutionPolicy Bypass -File tools\install-cep.ps1 -System
+# uninstall
+powershell -ExecutionPolicy Bypass -File tools\install-cep.ps1 -Remove
 ```
 
 Or just run `tools/install-cep.sh` (macOS/Git Bash), which does the link and
 prints the debug-mode command for your OS.
+
+### Windows installer (PowerShell)
+
+`tools/install-cep.ps1` is the Windows equivalent of `install-cep.sh`. It
+validates `extension\CSXS\manifest.xml`, creates
+`%APPDATA%\Adobe\CEP\extensions\com.scenepack.builder` (or the all-users folder
+under `%CommonProgramFiles(x86)%` with `-System`), replaces an existing install
+without leaving duplicates behind, and sets the debug key described in §2.
+
+| Option | Effect |
+|---|---|
+| *(none)* | Junction from the CEP folder to your checkout — edits are live, no admin |
+| `-Copy` | Copy the files instead; the panel keeps working if the checkout moves |
+| `-System` | All users; needs an elevated shell and writes `HKLM\SOFTWARE\Adobe\CSXS.<n>` |
+| `-Remove` | Delete **only** the `com.scenepack.builder` folder, never the extensions root |
+| `-Remove -AlsoResetDebugMode` | Also remove the `PlayerDebugMode` values it set |
+| `-CepVersions 11,12` | Which CSXS versions to enable (default `10,11,12`) |
+| `-DryRun` | Print every planned file and registry change, change nothing |
+
+**What `PlayerDebugMode` does:** CEP only loads a panel whose bundle is signed by
+Adobe unless that registry value is `1`. It is a per-CEP-version flag, so the
+installer writes it for each version in `-CepVersions` and reports any key a group
+policy refuses to let it write. Nothing else in the registry is changed, and
+uninstalling leaves the flag alone unless you pass `-AlsoResetDebugMode`.
+
+If a junction cannot be created (a network share, a policy), the installer falls
+back to copying and says so; `-Copy` skips the attempt entirely. Paths with spaces
+and UNC paths are quoted throughout.
 
 **Without the repo**: download `com.scenepack.builder-<version>.zip` from the
 latest GitHub release, unzip it so the folder `com.scenepack.builder` (with
@@ -35,6 +67,46 @@ you want that file.
 Keep the panel and the host script from the same release: the panel compares its
 version with the one `hostscript.jsx` reports and shows a banner when a copied
 install mixed two versions.
+
+### Installing from a .zxp
+
+A `.zxp` is Adobe's signed extension package (a ZIP plus a signature). Build one
+with:
+
+```bash
+bash tools/package-zxp.sh        # dist/com.scenepack.builder-<version>.zxp
+```
+
+The script stages exactly the files the release ZIP has — never `.debug`, never
+`uxp/` (see [.zxpignore](../.zxpignore)) — and signs them with Adobe's
+[ZXPSignCmd](https://github.com/Adobe-CEP/CEP-Resources/tree/master/ZXPSignCMD).
+It is not bundled here: put the executable on `PATH`, or point `ZXP_SIGN_CMD` at
+it. Without it the script prints where to get it and exits with
+`SKIPPED (no ZXPSignCmd)` — a checkout without the Adobe tool is not broken, it
+just cannot sign.
+
+| Build | Command | What it is |
+|---|---|---|
+| Development | `bash tools/package-zxp.sh` | Self-signed with a throwaway certificate generated under `dist/zxp-dev/` (reused on later runs). Installs only where `PlayerDebugMode` is `1`. Do not redistribute. |
+| Production | `ZXP_CERT=~/certs/adobe.p12 ZXP_CERT_PASSWORD=… SPB_RELEASE=1 bash tools/package-zxp.sh` | Signed with your own certificate, timestamped. `SPB_RELEASE=1` refuses to fall back to the dev certificate. |
+
+**Why a self-signed ZXP still needs `PlayerDebugMode`:** CEP trusts an Adobe-issued
+signature, not merely the presence of one. A self-signed bundle is rejected by a
+stock Premiere Pro just like an unsigned folder, so §2 still applies. The
+certificate and its password come from the environment only — never commit a
+`.p12`, and never echo the password into a log.
+
+Install and remove it with Adobe's extension tooling (ExManCmd ships with the
+Extension Manager command-line tools; double-clicking the `.zxp` works where that
+tooling is installed):
+
+```
+ExManCmd.exe /install "dist\com.scenepack.builder-<version>.zxp"
+ExManCmd.exe /remove com.scenepack.builder
+```
+
+A ZXP install lands in the same CEP `extensions` folder, so §8 and
+`tools/install-cep.ps1 -Remove` uninstall it just as well.
 
 ## 2. Allow unsigned panels (PlayerDebugMode)
 
@@ -53,6 +125,9 @@ killall cfprefsd          # make the change visible to running apps
 HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.11
 HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
 ```
+
+`tools/install-cep.ps1` sets these for you (§1); pass `-CepVersions` to choose
+which ones, and `-Remove -AlsoResetDebugMode` to undo them later.
 
 ## 3. Load it in Premiere Pro 2024
 
@@ -190,7 +265,16 @@ created empty).
 ```bash
 rm "/Library/Application Support/Adobe/CEP/extensions/com.scenepack.builder"   # or the user copy
 ```
-and set `PlayerDebugMode` back to `0` if you no longer load unsigned panels.
+
+On Windows either delete `%APPDATA%\Adobe\CEP\extensions\com.scenepack.builder`
+or run:
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install-cep.ps1 -Remove -AlsoResetDebugMode
+```
+
+A panel installed from a `.zxp` is removed with `ExManCmd.exe /remove
+com.scenepack.builder` (§1). In every case, set `PlayerDebugMode` back to `0` (or
+remove the value) if you no longer load unsigned panels.
 
 ## 9. Making a release (maintainers)
 

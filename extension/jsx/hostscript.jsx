@@ -33,7 +33,7 @@
  * ============================================================================
  */
 
-var SPB_VERSION = '1.5.0';
+var SPB_VERSION = '2.0.0';
 var SPB_TPS = 254016000000;   // Premiere's ticks per second
 var SPB_MEDIA = {};           // nodeId -> ProjectItem (live references)
 var SPB_DURATIONS = {};       // nodeId -> media duration in ticks
@@ -1281,7 +1281,8 @@ function spbStartsWith(text, prefix) {
  */
 function spbIsRecordMarker(name) {
     var s = String(name == null ? '' : name);
-    return s === SPB_MANIFEST_MARKER || s === SPB_MARKER_MEMORY || s === SPB_SETTINGS_MARKER;
+    return s === SPB_MANIFEST_MARKER || s === SPB_MARKER_MEMORY ||
+        s === SPB_SETTINGS_MARKER || s === SPB_BUILD_JOURNAL;
 }
 
 /** Our assignment marker nearest to the given tick, within tol (half a frame). */
@@ -1446,6 +1447,22 @@ function spbApiWriteMarkers(args) {
     var colorIndex = (args.colorIndex === undefined || args.colorIndex === null)
         ? -1 : Math.round(spbNum(args.colorIndex));
     var cuts = args.cuts || [];
+    // Chunked writes: a 2,000-cut timeline needs thousands of host marker
+    // calls, and every one of them blocks the panel. The panel therefore sends
+    // the cuts in slices; each slice writes its markers and returns, so the UI
+    // can repaint, report progress and offer Cancel in between.
+    var chunk = args.chunk || null;
+    var chunkStart = chunk ? Math.max(0, Math.round(spbNum(chunk.start))) : 0;
+    var chunkCount = (chunk && spbNum(chunk.count) > 0) ? Math.round(spbNum(chunk.count)) : 0;
+    // The panel sends only this chunk's cuts, so the overall length has to come
+    // with the chunk (args.chunk.total). Without it every chunk looks like the
+    // last one and the panel stops after the first slice.
+    var chunkTotal = (chunk && spbNum(chunk.total) > 0) ? Math.round(spbNum(chunk.total)) : 0;
+    // args.cuts is already the slice for this call, so it must not be sliced
+    // again here (chunk.start is an offset into the whole timeline, not into
+    // this payload).
+    var slice = cuts;
+    if (chunk && !chunkTotal) { chunkTotal = chunkStart + cuts.length; }
     // The last names this panel wrote live on the sequence itself, so a panel
     // reload (or the project opened on another machine) can still tell a hand
     // edit from the panel's own write. args.previous is only an override.
@@ -1463,7 +1480,10 @@ function spbApiWriteMarkers(args) {
     var n = spbMarkerCount(markers), m, own, was, currentName, manual;
 
     // What the markers looked like before this write, for one-step undo.
+    // Only the first chunk sees the pre-write state; later chunks must not
+    // overwrite the snapshot with the markers this write already added.
     for (m = 0; m < n; m++) {
+        if (chunk && chunkStart > 0) { continue; }
         own = spbMarkerAt(markers, m);
         if (!own || !spbStartsWith(spbMarkerName(own), prefix)) { continue; }
         if (spbIsRecordMarker(spbMarkerName(own))) { continue; }
@@ -1474,8 +1494,8 @@ function spbApiWriteMarkers(args) {
         });
     }
 
-    for (i = 0; i < cuts.length; i++) {
-        cut = cuts[i];
+    for (i = 0; i < slice.length; i++) {
+        cut = slice[i];
         startTicks = spbTicks(cut.start);
         raw = cut.characters || [];
         chars = [];
@@ -1603,10 +1623,15 @@ function spbApiWriteMarkers(args) {
     // Assignment markers only: the `SPB markers` record must not inflate the
     // "N marker(s) on the sequence" the panel reports.
     var totalMarkers = spbMarkerCount(markers);
+    // A later chunk keeps the snapshot the first chunk captured: recomputing it
+    // here would record this write's own markers as the state to go back to.
+    var priorMemory = (chunk && chunkStart > 0) ? spbReadMarkerMemory(sequence, prefix) : null;
+    var snapshotForStore = (priorMemory && priorMemory.snapshot && priorMemory.snapshot.length)
+        ? priorMemory.snapshot : snapshot;
     var memory = spbWriteMarkerMemory(sequence, prefix, {
         prefix: prefix,
         previous: lastWritten,
-        snapshot: snapshot,
+        snapshot: snapshotForStore,
         savedAt: new Date().toISOString()
     });
     var memorySaved = memory.saved;
@@ -1637,8 +1662,15 @@ function spbApiWriteMarkers(args) {
         conflicts: conflicts,
         requested: cuts.length,
         totalMarkers: totalMarkers,
-        snapshot: snapshot,
+        snapshot: snapshotForStore,
         previous: lastWritten,
+        chunk: {
+            start: chunkStart,
+            count: slice.length,
+            total: chunk ? chunkTotal : cuts.length,
+            next: chunkStart + slice.length,
+            done: !chunk || (chunkStart + slice.length >= chunkTotal)
+        },
         memorySaved: memorySaved,
         durationMs: new Date().getTime() - startedMs,
         memoryTruncated: memoryTruncated,
@@ -2106,13 +2138,16 @@ function spbRecordSummary(sequence) {
     var manifest = spbFindNamedMarker(sequence, SPB_MANIFEST_MARKER);
     var memory = spbFindNamedMarker(sequence, SPB_MARKER_MEMORY);
     var settings = spbFindNamedMarker(sequence, SPB_SETTINGS_MARKER);
+    var build = spbFindNamedMarker(sequence, SPB_BUILD_JOURNAL);
     return {
         hasManifest: !!manifest,
         hasMarkerMemory: !!memory,
         hasSettings: !!settings,
+        hasBuildJournal: !!build,
         manifestChars: manifest ? spbMarkerComments(manifest).length : 0,
         markerMemoryChars: memory ? spbMarkerComments(memory).length : 0,
-        settingsChars: settings ? spbMarkerComments(settings).length : 0
+        settingsChars: settings ? spbMarkerComments(settings).length : 0,
+        buildChars: build ? spbMarkerComments(build).length : 0
     };
 }
 
@@ -2124,7 +2159,7 @@ function spbApiProjectRecords(args) {
         s = seqs[i];
         row = {
             sequenceId: '', name: '', hasManifest: false, hasMarkerMemory: false,
-            hasSettings: false, recordsBytes: 0, error: ''
+            hasSettings: false, hasBuildJournal: false, recordsBytes: 0, error: ''
         };
         try { row.sequenceId = String(s.sequenceID); } catch (e0) { continue; }
         try { row.name = spbItemName(s.projectItem); } catch (e1) { row.name = '(unnamed sequence)'; }
@@ -2133,11 +2168,15 @@ function spbApiProjectRecords(args) {
             row.hasManifest = summary.hasManifest;
             row.hasMarkerMemory = summary.hasMarkerMemory;
             row.hasSettings = summary.hasSettings;
-            row.recordsBytes = summary.manifestChars + summary.markerMemoryChars + summary.settingsChars;
+            row.hasBuildJournal = summary.hasBuildJournal;
+            row.recordsBytes = summary.manifestChars + summary.markerMemoryChars +
+                summary.settingsChars + summary.buildChars;
         } catch (e2) {
             row.error = spbMsg(e2);
         }
-        if (row.hasManifest || row.hasMarkerMemory || row.hasSettings) { withRecords++; }
+        if (row.hasManifest || row.hasMarkerMemory || row.hasSettings || row.hasBuildJournal) {
+            withRecords++;
+        }
         total += row.recordsBytes;
         out.push(row);
     }
@@ -2166,6 +2205,7 @@ function spbApiClearRecords(args) {
     if (scope === 'all' || scope === 'markers' || scope === 'panel') { names.push(SPB_MARKER_MEMORY); }
     if (scope === 'all' || scope === 'settings' || scope === 'panel') { names.push(SPB_SETTINGS_MARKER); }
     if (scope === 'all' || scope === 'manifest') { names.push(SPB_MANIFEST_MARKER); }
+    if (scope === 'all' || scope === 'markers' || scope === 'panel') { names.push(SPB_BUILD_JOURNAL); }
 
     var removed = [], i, marker;
     for (i = 0; i < names.length; i++) {
@@ -2180,7 +2220,8 @@ function spbApiClearRecords(args) {
         remaining: {
             hasManifest: left.hasManifest,
             hasMarkerMemory: left.hasMarkerMemory,
-            hasSettings: left.hasSettings
+            hasSettings: left.hasSettings,
+            hasBuildJournal: left.hasBuildJournal
         }
     };
 }
@@ -3162,6 +3203,39 @@ function spbApiSelfTest(args) {
             return 'V1 now holds ' + after + ' clip(s)';
         });
 
+        // The checks above prove the individual calls. This one proves the path
+        // they are put together into: two ranges inserted back-to-back with the
+        // running cursor the build uses, then read back off the track.
+        check('two cuts can be built back-to-back (end-to-end)', function () {
+            var track = null;
+            try { track = sequence.videoTracks[0]; } catch (e) { track = null; }
+            if (!track) { throw new Error('The test sequence has no video track.'); }
+            if (spbClearSequence(sequence) < 0) { throw new Error('The test sequence could not be emptied.'); }
+            var frame = spbFrameTicks(info.fps);
+            var media = spbMediaDuration(refItem, spbItemNodeId(refItem));
+            var len = Math.max(frame, Math.round(frame * 10));
+            if (media > 0) { len = Math.min(len, Math.floor(media / 2) || frame); }
+            var rec = spbCaptureMarks(refItem);
+            var cursor = 0, made = 0, k;
+            try {
+                for (k = 0; k < 2; k++) {
+                    refItem.setInPoint(cursor, 4);
+                    refItem.setOutPoint(cursor + len, 4);
+                    if (track.overwriteClip(refItem, cursor) === false) {
+                        throw new Error('insert ' + (k + 1) + ' of 2 was refused.');
+                    }
+                    cursor += len;
+                }
+                made = track.clips ? track.clips.numItems : 0;
+            } finally {
+                spbRestoreMarks(refItem, rec);
+            }
+            if (made !== 2) {
+                throw new Error('V1 holds ' + made + ' clip(s) after two inserts; expected 2.');
+            }
+            return 'two ' + (len / frame) + '-frame clips sit back-to-back on V1';
+        });
+
         // The `SPB settings` and `SPB markers` records put JSON in one marker
         // comment; their size caps are only sensible if the host really keeps
         // comments that long. This measures it on the throwaway sequence, so a
@@ -3249,8 +3323,23 @@ function spbApiSelfTest(args) {
         if (report.checks[i].ok) { report.passed++; } else { report.failed++; }
     }
     report.allPassed = report.failed === 0;
+    report.schema = 'character-scenepacks/selftest';
+    report.version = 1;
+    report.at = new Date().toISOString();
     report.app = (typeof app !== 'undefined' && app.version) ? String(app.version) : '';
     report.project = (app.project && app.project.name) ? String(app.project.name) : '';
+    report.projectPath = '';
+    try { report.projectPath = (app.project && app.project.path) ? String(app.project.path) : ''; } catch (e9) { report.projectPath = ''; }
+    // Everything a bug report needs to be reproducible, in one object.
+    report.environment = {
+        app: report.app,
+        project: report.project,
+        projectPath: report.projectPath,
+        hostscript: SPB_VERSION,
+        source: info ? info.name : '',
+        fps: info ? info.fps : 0,
+        videoTrack: 'V' + (trackIndex + 1)
+    };
     if (report.support.clearSequence === false) {
         report.warnings.push('TrackItem.remove() is not available: "Reuse & rebuild" would fall back to a versioned copy.');
     }
@@ -3258,6 +3347,421 @@ function spbApiSelfTest(args) {
         report.warnings.push('Marker deletion is not available: Clear would rename markers instead of removing them.');
     }
     return report;
+}
+
+/* ---------------------------------------------------------------------------
+ * Diagnostics file: a concrete report a bug report can point at
+ * -------------------------------------------------------------------------
+ * The clipboard copy is easy to lose and impossible to attach. This writes the
+ * same text next to the project (falling back to the desktop, then the temp
+ * folder) so a report can be attached instead of retyped.
+ */
+function spbApiWriteDiagnostics(args) {
+    var text = String(args && args.text != null ? args.text : '');
+    if (!text) { throw new Error('There is no diagnostics text to write.'); }
+    var name = String((args && args.fileName) || 'SPB-diagnostics.txt').replace(/[\\\/:*?"<>|]/g, '-');
+    if (!/\.txt$/i.test(name)) { name += '.txt'; }
+
+    var projectPath = '';
+    try { projectPath = (app.project && app.project.path) ? String(app.project.path) : ''; } catch (e0) { projectPath = ''; }
+
+    var folder = null, where = '';
+    if (projectPath) {
+        try {
+            folder = new Folder(projectPath);
+            if (!folder || !folder.exists) { folder = null; }
+        } catch (e1) { folder = null; }
+        if (folder) { where = 'project'; }
+    }
+    if (!folder) {
+        try { if (Folder.desktop && Folder.desktop.exists) { folder = Folder.desktop; where = 'desktop'; } } catch (e2) { folder = null; }
+    }
+    if (!folder) {
+        try { folder = Folder.temp; where = 'temp'; } catch (e3) { folder = null; }
+    }
+    if (!folder) {
+        throw new Error('No folder is available for the diagnostics file (the project is unsaved and there is no desktop or temp folder). Use the clipboard copy instead.');
+    }
+
+    var file = new File(folder.fsName + '/' + name);
+    file.encoding = 'UTF-8';
+    if (!file.open('w')) {
+        throw new Error('Could not write ' + file.fsName + ' \u2014 the folder may be read-only. Use the clipboard copy instead.');
+    }
+    file.write(text);
+    file.close();
+    return {
+        path: file.fsName,
+        folder: folder.fsName,
+        where: where,
+        bytes: text.length,
+        fileName: name
+    };
+}
+
+/* ---------------------------------------------------------------------------
+ * Build journal: enough state to undo the last build in one step
+ * -------------------------------------------------------------------------
+ * Before a rebuild starts, every sequence it is about to touch is read (every
+ * clip on every track: position, media range and source) and stored in an
+ * `SPB build` marker on the Main (Cut). Undo then deletes the sequences the
+ * build created, or clears and refills the ones it emptied, so a wrong roster
+ * costs one click instead of a trip through _Previous builds.
+ */
+var SPB_BUILD_JOURNAL = 'SPB build';
+var SPB_BUILD_JOURNAL_SCHEMA = 'character-scenepacks/build';
+var SPB_BUILD_JOURNAL_MAX_CHARS = 14000;
+var SPB_BUILD_JOURNAL_MAX_CLIPS = 800;
+
+function spbWriteNamedMarker(sequence, name, text) {
+    var markers = null;
+    try { markers = sequence.markers; } catch (e) { return false; }
+    if (!markers) { return false; }
+    var existing = spbFindNamedMarker(sequence, name);
+    try {
+        if (existing) { existing.comments = text; return true; }
+        var marker = markers.createMarker(0);
+        if (!marker) { return false; }
+        marker.name = name;
+        marker.comments = text;
+        return true;
+    } catch (e2) {
+        return false;
+    }
+}
+
+function spbDeleteNamedMarker(sequence, name) {
+    var markers = null, marker;
+    try { markers = sequence.markers; } catch (e) { return false; }
+    if (!markers) { return false; }
+    marker = spbFindNamedMarker(sequence, name);
+    if (!marker) { return true; }
+    return spbDeleteMarker(markers, marker);
+}
+
+function spbTrackList(sequence) {
+    var out = [], kind, list, t, count;
+    for (kind = 0; kind < 2; kind++) {
+        list = null;
+        try { list = kind === 0 ? sequence.videoTracks : sequence.audioTracks; } catch (e) { list = null; }
+        if (!list) { continue; }
+        count = 0;
+        try { count = list.numTracks; } catch (e2) { count = 0; }
+        for (t = 0; t < count; t++) {
+            out.push({ kind: kind === 0 ? 'video' : 'audio', index: t, track: list[t] });
+        }
+    }
+    return out;
+}
+
+/** Every clip on every track of a sequence, as plain values (no host refs). */
+function spbSequenceSnapshot(sequence) {
+    var tracks = [], list = spbTrackList(sequence), i, j, n, clips, rows, clip, item;
+    var total = 0;
+    for (i = 0; i < list.length; i++) {
+        rows = [];
+        clips = null;
+        try { clips = list[i].track.clips; } catch (e) { clips = null; }
+        n = clips ? clips.numItems : 0;
+        for (j = 0; j < n; j++) {
+            clip = clips[j];
+            item = null;
+            try { item = clip.projectItem; } catch (e2) { item = null; }
+            if (!item) { continue; }   // gap / adjustment layer: not restorable
+            rows.push({
+                start: spbTicks(clip.start),
+                inPoint: spbTicks(clip.inPoint),
+                outPoint: spbTicks(clip.outPoint),
+                mediaId: spbItemNodeId(item),
+                mediaPath: spbMediaPath(item),
+                mediaName: spbItemName(item)
+            });
+            total++;
+        }
+        if (rows.length) {
+            tracks.push({ kind: list[i].kind, index: list[i].index, clips: rows });
+        }
+    }
+    return { tracks: tracks, clipCount: total };
+}
+
+function spbReadBuildJournal(sequence) {
+    var marker = spbFindNamedMarker(sequence, SPB_BUILD_JOURNAL);
+    if (!marker) { return null; }
+    var text = spbMarkerComments(marker);
+    if (!text) { return null; }
+    var parsed = null;
+    try { parsed = SPB_JSON.parse(text); } catch (e) { return null; }
+    if (!parsed || typeof parsed !== 'object' || !parsed.entries) { return null; }
+    return parsed;
+}
+
+/** Records what the build is about to overwrite, before it starts. */
+function spbApiBeginBuild(args) {
+    spbEnsureProject();
+    var source = spbResolveSequence(args.sourceSequenceId);
+    if (!source) {
+        throw new Error('The Main (Cut) sequence is no longer available, so this build cannot be made undoable.');
+    }
+    var info = spbDescribeSequence(source);
+    var opts = spbNormalizeOptions(args.options);
+    var rootLabel = spbSanitizeName(opts.rootBinName) || 'Character Scenepacks';
+    var characters = args.characters || [];
+    var journal = {
+        schema: SPB_BUILD_JOURNAL_SCHEMA,
+        version: 1,
+        at: new Date().toISOString(),
+        sourceSequenceId: String(source.sequenceID),
+        sourceName: info.name,
+        rootBinName: rootLabel,
+        policy: opts.existingPolicy,
+        available: true,
+        reason: '',
+        entries: []
+    };
+
+    if (opts.existingPolicy !== 'reuse') {
+        journal.available = false;
+        journal.reason = 'Versioned copies leave the previous sequences alone, so there is nothing to undo. ' +
+            'Use "Reuse & rebuild" to make the build undoable.';
+    }
+
+    var i, character, rootBin, charBin, seqName, seq, snapshot, clips = 0;
+    for (i = 0; i < characters.length && journal.available; i++) {
+        character = spbSanitizeName(characters[i]) || 'Character';
+        seqName = spbFormatName(opts.namePattern, character, info.name, 1);
+        rootBin = spbFindBin(app.project.rootItem, rootLabel);
+        charBin = rootBin;
+        if (rootBin && opts.perCharBin) { charBin = spbFindBin(rootBin, character); }
+        seq = charBin ? spbFindChildSequence(charBin, seqName) : null;
+        snapshot = seq ? spbSequenceSnapshot(seq) : { tracks: [], clipCount: 0 };
+        clips += snapshot.clipCount;
+        journal.entries.push({
+            character: character,
+            sequenceName: seqName,
+            binPath: rootLabel + (opts.perCharBin ? ' / ' + character : ''),
+            existed: !!seq,
+            sequenceId: seq ? String(seq.sequenceID) : '',
+            clipCount: snapshot.clipCount,
+            tracks: snapshot.tracks
+        });
+        if (clips > SPB_BUILD_JOURNAL_MAX_CLIPS) {
+            journal.available = false;
+            journal.reason = 'This build would touch more than ' + SPB_BUILD_JOURNAL_MAX_CLIPS +
+                ' clip(s), which is more than a marker can record for one-step undo. ' +
+                'Use "Keep a copy of the previous build" for this one.';
+        }
+    }
+    if (journal.available && !journal.entries.length) {
+        journal.available = false;
+        journal.reason = 'No character was part of this build.';
+    }
+
+    var payload = SPB_JSON.stringify(journal);
+    if (journal.available && payload.length > SPB_BUILD_JOURNAL_MAX_CHARS) {
+        journal.entries = [];
+        journal.available = false;
+        journal.reason = 'The previous content of these sequences is too large to record for one-step undo. ' +
+            'Use "Keep a copy of the previous build" for this one.';
+        payload = SPB_JSON.stringify(journal);
+    }
+
+    var saved = spbWriteNamedMarker(source, SPB_BUILD_JOURNAL, payload);
+    return {
+        sequenceId: String(source.sequenceID),
+        sequenceName: info.name,
+        saved: saved,
+        available: journal.available && saved,
+        reason: saved ? journal.reason : 'The undo record could not be stored on the sequence.',
+        entries: journal.entries.length,
+        clipCount: clips,
+        chars: payload.length
+    };
+}
+
+function spbApiReadBuildJournal(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) { return { available: false, reason: 'No sequence is selected.', entries: [] }; }
+    var journal = spbReadBuildJournal(sequence);
+    if (!journal) { return { available: false, reason: 'No build has been recorded on this sequence.', entries: [] }; }
+    var rows = [], i, e;
+    for (i = 0; i < journal.entries.length; i++) {
+        e = journal.entries[i];
+        rows.push({
+            character: e.character,
+            sequenceName: e.sequenceName,
+            existed: !!e.existed,
+            clipCount: e.clipCount
+        });
+    }
+    return {
+        available: !!journal.available,
+        reason: journal.reason || '',
+        at: journal.at || '',
+        entries: rows
+    };
+}
+
+/** Clears a sequence and puts the recorded clips back at their positions. */
+function spbRestoreSnapshot(sequence, entry) {
+    var cleared = spbClearSequence(sequence);
+    if (cleared < 0) {
+        throw new Error('Premiere refused to clear "' + entry.sequenceName + '".');
+    }
+    var list = spbTrackList(sequence), byKey = {}, i, j, clips, clip, track;
+    var marks = {}, order = [], item, failures = [], restored = 0;
+    for (i = 0; i < list.length; i++) { byKey[list[i].kind + ':' + list[i].index] = list[i].track; }
+
+    for (i = 0; i < entry.tracks.length; i++) {
+        track = byKey[entry.tracks[i].kind + ':' + entry.tracks[i].index];
+        if (!track) {
+            failures.push('track ' + entry.tracks[i].kind + ' ' + (entry.tracks[i].index + 1) + ' no longer exists');
+            continue;
+        }
+        clips = entry.tracks[i].clips || [];
+        for (j = 0; j < clips.length; j++) {
+            clip = clips[j];
+            item = spbFindMedia(clip);
+            if (!item) {
+                failures.push('media "' + (clip.mediaName || clip.mediaId || '?') + '" is offline');
+                continue;
+            }
+            var key = String(clip.mediaId || clip.mediaName || ('m' + i + '_' + j));
+            if (!marks[key]) { marks[key] = spbCaptureMarks(item); order.push(key); marks[key].item = item; }
+            try {
+                item.setInPoint(clip.inPoint, 4);
+                item.setOutPoint(clip.outPoint, 4);
+                if (track.overwriteClip(item, clip.start) === false) {
+                    throw new Error('overwriteClip returned false');
+                }
+                restored++;
+            } catch (e) {
+                failures.push('clip at ' + spbTc(clip.start, 25) + ': ' + spbMsg(e));
+            }
+        }
+    }
+    for (i = 0; i < order.length; i++) { spbRestoreMarks(marks[order[i]].item, marks[order[i]]); }
+    return { restored: restored, cleared: cleared, failures: failures };
+}
+
+/** Puts the project back to how it was before the last recorded build. */
+function spbApiUndoBuild(args) {
+    spbEnsureProject();
+    var source = spbResolveSequence(args.sourceSequenceId);
+    if (!source) { throw new Error('The Main (Cut) sequence is gone, so its build record cannot be read.'); }
+    var journal = spbReadBuildJournal(source);
+    if (!journal) { throw new Error('There is no recorded build to undo on this sequence.'); }
+    if (!journal.available) { throw new Error(journal.reason || 'This build was not recorded undoably.'); }
+
+    var results = [], problems = [], i, p, entry, parts, bin, node, seq, outcome;
+    for (i = 0; i < journal.entries.length; i++) {
+        entry = journal.entries[i];
+        parts = String(entry.binPath || journal.rootBinName || '').split(' / ');
+        node = app.project.rootItem;
+        for (p = 0; p < parts.length && node; p++) { node = spbFindBin(node, parts[p]); }
+        seq = node ? spbFindChildSequence(node, entry.sequenceName) : null;
+
+        if (!entry.existed) {
+            if (!seq) {
+                results.push({ character: entry.character, action: 'missing', ok: true, clips: 0 });
+                continue;
+            }
+            try {
+                if (typeof app.project.deleteSequence !== 'function') { throw new Error('no Project.deleteSequence()'); }
+                if (app.project.deleteSequence(seq) === false) { throw new Error('Premiere refused deleteSequence()'); }
+                results.push({ character: entry.character, action: 'deleted', ok: true, clips: 0 });
+            } catch (e) {
+                problems.push(entry.character + ': ' + spbMsg(e));
+                results.push({ character: entry.character, action: 'delete failed', ok: false, clips: 0 });
+            }
+            continue;
+        }
+
+        if (!seq) {
+            problems.push(entry.character + ': the sequence "' + entry.sequenceName + '" is gone');
+            results.push({ character: entry.character, action: 'missing', ok: false, clips: 0 });
+            continue;
+        }
+        try {
+            outcome = spbRestoreSnapshot(seq, entry);
+            results.push({
+                character: entry.character,
+                action: 'restored',
+                ok: outcome.failures.length === 0,
+                clips: outcome.restored
+            });
+            if (outcome.failures.length) {
+                problems.push(entry.character + ': ' + outcome.failures[0]);
+            }
+        } catch (e2) {
+            problems.push(entry.character + ': ' + spbMsg(e2));
+            results.push({ character: entry.character, action: 'restore failed', ok: false, clips: 0 });
+        }
+    }
+
+    // Put the Timeline back on the Main (Cut): every restore above opened (or
+    // emptied) another sequence, which is disorienting on its own.
+    try { app.project.openSequence(String(source.sequenceID)); } catch (e5) { /* cosmetic */ }
+
+    if (!problems.length) { spbDeleteNamedMarker(source, SPB_BUILD_JOURNAL); }
+    return {
+        ok: problems.length === 0,
+        results: results,
+        problems: problems,
+        entries: journal.entries.length
+    };
+}
+
+/* ---------------------------------------------------------------------------
+ * Bins: what a batch build can target without leaving the panel
+ * ------------------------------------------------------------------------- */
+function spbSequencesInBin(bin) {
+    var out = [], children = null, i, seq;
+    if (!bin) { return out; }
+    try { children = bin.children; } catch (e) { return out; }
+    if (!children) { return out; }
+    for (i = 0; i < children.numItems; i++) {
+        if (spbIsBin(children[i])) { continue; }
+        seq = spbSequenceForItem(children[i]);
+        if (!seq) { continue; }
+        out.push({
+            name: spbItemName(children[i]),
+            sequenceId: String(seq.sequenceID),
+            clipCount: spbCountClips(seq)
+        });
+    }
+    return out;
+}
+
+function spbCollectBins(item, prefix, out, depth) {
+    var children = null, i, child, name, path;
+    if (!item || depth > 6) { return; }
+    try { children = item.children; } catch (e) { return; }
+    if (!children) { return; }
+    for (i = 0; i < children.numItems; i++) {
+        child = children[i];
+        if (!spbIsBin(child)) { continue; }
+        name = spbItemName(child);
+        path = prefix ? (prefix + ' / ' + name) : name;
+        out.push({ path: path, name: name, sequenceCount: spbSequencesInBin(child).length });
+        spbCollectBins(child, path, out, depth + 1);
+    }
+}
+
+/** Without binPath: the bins and how many sequences each holds directly. */
+function spbApiBinSequences(args) {
+    spbEnsureProject();
+    var path = (args && args.binPath) ? String(args.binPath) : '';
+    if (!path) {
+        var bins = [];
+        spbCollectBins(app.project.rootItem, '', bins, 0);
+        return { bins: bins, binPath: '', sequences: [] };
+    }
+    var parts = path.split(' / '), i, node = app.project.rootItem;
+    for (i = 0; i < parts.length && node; i++) { node = spbFindBin(node, parts[i]); }
+    if (!node) { throw new Error('The bin "' + path + '" is no longer in the project. Refresh and try again.'); }
+    return { bins: [], binPath: path, sequences: spbSequencesInBin(node) };
 }
 
 /* ---------------------------------------------------------------------------
@@ -3295,6 +3799,11 @@ function spbInvoke(command, argsJson) {
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }
         else if (command === 'restoreMarkers') { data = spbApiRestoreMarkers(args); }
         else if (command === 'selfTest') { data = spbApiSelfTest(args); }
+        else if (command === 'writeDiagnostics') { data = spbApiWriteDiagnostics(args); }
+        else if (command === 'beginBuild') { data = spbApiBeginBuild(args); }
+        else if (command === 'readBuildJournal') { data = spbApiReadBuildJournal(args); }
+        else if (command === 'undoBuild') { data = spbApiUndoBuild(args); }
+        else if (command === 'binSequences') { data = spbApiBinSequences(args); }
         else { throw new Error('Unknown command "' + command + '".'); }
         return SPB_JSON.stringify({ ok: true, data: data });
     } catch (err) {

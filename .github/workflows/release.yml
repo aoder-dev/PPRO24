@@ -1,8 +1,18 @@
 name: Release
 
-# Pushing a tag such as v1.4.0 runs the checks, verifies that the tag matches
-# package.json, builds dist/com.scenepack.builder-<version>.zip and attaches it
-# to the GitHub release, so installing no longer means cloning the source.
+# Tag conventions
+#   v2.0.0        stable  -> published with --latest, moves the `latest` pointer
+#   v2.0.0-rc.1   preview -> published with --prerelease --latest=false, so an
+#                            unverified build never becomes the default download
+# Both must agree with package.json's version ("2.0.0"): the -rc.<n> suffix is
+# stripped before the comparison, so an RC can never ship code labelled as a
+# different version. Any other suffix is refused.
+#
+# Re-running the same tag is safe and expected: the release is created only when
+# it is missing, assets are re-uploaded with --clobber, and only the delimited
+# checksum block of the body is rewritten. Notes written by hand (or generated on
+# the first run) are preserved byte for byte; see tools/release-note-checksums.py.
+
 on:
   push:
     tags: ['v*']
@@ -10,11 +20,20 @@ on:
 permissions:
   contents: write
 
+# One release per tag, never cancelled half-way: the body edit reads the body
+# back from GitHub, so two overlapping runs could drop a note.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -28,23 +47,127 @@ jobs:
         run: bash tools/check.sh
 
       # A tag that disagrees with the version inside the panel would publish a
-      # ZIP whose header says something else than the release title.
+      # ZIP whose header says something else than the release title. An RC tag
+      # must name the same base version as package.json.
       - name: Tag matches package.json version
+        id: meta
         run: |
           set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
           version="$(node -e "process.stdout.write(String(require('./package.json').version))")"
-          expected="v${version}"
-          if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json (${version}); expected ${expected}. Bump every version first, or re-tag."
+
+          case "$tag" in
+            v*) ;;
+            *)
+              echo "::error::tag '${tag}' must start with 'v' (stable: v${version}, preview: v${version}-rc.1)"
+              exit 1
+              ;;
+          esac
+
+          rest="${tag#v}"
+          base="$rest"
+          prerelease="false"
+          case "$rest" in
+            *-rc.*)
+              base="${rest%%-rc.*}"
+              counter="${rest##*-rc.}"
+              if ! printf '%s' "$counter" | grep -Eq '^[1-9][0-9]*$'; then
+                echo "::error::tag '${tag}' looks like a preview but its counter is not a positive number; use v${base}-rc.1"
+                exit 1
+              fi
+              prerelease="true"
+              ;;
+            *-*)
+              echo "::error::tag '${tag}' has an unsupported suffix. Stable tags are v${version}; previews are v${version}-rc.<n>."
+              exit 1
+              ;;
+          esac
+
+          if [ "$base" != "$version" ]; then
+            echo "::error::tag ${tag} names version ${base} but package.json is ${version}. Bump every version first (tools/bump-version.sh), commit, then re-tag."
             exit 1
           fi
-          echo "tag ${GITHUB_REF_NAME} matches package.json ${version}"
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "prerelease=${prerelease}"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag ${tag} matches package.json ${version} (prerelease=${prerelease})"
 
       - name: Package
         run: bash tools/package.sh
 
-      - name: Publish release asset
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.zip
-          generate_release_notes: true
+      # A signed ZXP is optional: the release ships exactly what packaging
+      # produced, and the checksum block lists that same set.
+      - name: Collect assets
+        run: |
+          set -euo pipefail
+          test -s dist/SHA256SUMS.txt
+          shopt -s nullglob
+          zxps=(dist/*.zxp)
+          if [ "${#zxps[@]}" -gt 0 ]; then
+            # Run inside dist/ so the sums file carries the bare file name, the
+            # same shape package.sh writes for the ZIP (`sha256sum -c` in the
+            # download folder must work).
+            sums="$PWD/dist/SHA256SUMS.txt"
+            (
+              cd dist
+              for archive in *.zxp; do
+                if command -v sha256sum >/dev/null 2>&1; then
+                  sha256sum "$archive"
+                else
+                  shasum -a 256 "$archive"
+                fi
+              done
+            ) >> "$sums"
+            LC_ALL=C sort -k2,2 -o "$sums" "$sums"
+          fi
+          cat dist/SHA256SUMS.txt
+
+      # `gh` with contents: write is enough for create/upload/edit; the previous
+      # softprops step needed a broader token for update-a-release on re-runs.
+      - name: Publish or update the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          version="${{ steps.meta.outputs.version }}"
+          prerelease="${{ steps.meta.outputs.prerelease }}"
+
+          if [ "$prerelease" = "true" ]; then
+            title="Character Scenepack Builder ${version} (pre-release)"
+          else
+            title="Character Scenepack Builder ${version}"
+          fi
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release ${tag} already exists; updating it in place"
+          else
+            # Generated notes are used only for the first publication. After
+            # that the body belongs to whoever edits it.
+            gh release create "$tag" --verify-tag --title "$title" --generate-notes
+          fi
+
+          if [ "$prerelease" = "true" ]; then
+            gh release edit "$tag" --prerelease --latest=false
+          else
+            gh release edit "$tag" --latest
+          fi
+
+          shopt -s nullglob
+          assets=(dist/*.zip dist/*.zxp dist/SHA256SUMS.txt)
+          gh release upload "$tag" "${assets[@]}" --clobber
+
+          body_file="$RUNNER_TEMP/release-body.md"
+          next_file="$RUNNER_TEMP/release-body.next.md"
+          gh release view "$tag" --json body --jq '.body' > "$body_file"
+          python3 tools/release-note-checksums.py \
+            --sums-file dist/SHA256SUMS.txt < "$body_file" > "$next_file"
+          if cmp -s "$body_file" "$next_file"; then
+            echo "checksum block already current"
+          else
+            gh release edit "$tag" --notes-file "$next_file"
+            echo "checksum block updated (everything outside the markers untouched)"
+          fi

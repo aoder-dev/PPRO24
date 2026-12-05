@@ -32,6 +32,28 @@ the panel has no access to `app.project`. Everything crossing the boundary is a
 single JSON string in each direction, which keeps the protocol debuggable from
 the CEP DevTools console (`SPBHost.evalScript('$._scenepack.invoke("ping","{}")')`).
 
+### Supported hosts and verification status
+
+The manifest (`extension/CSXS/manifest.xml`) advertises the host range the
+project is prepared to stand behind, not every version that might load it. The
+two were out of step before 2.0.0 — the manifest said `[22.0,99.9]` while every
+document promised 24.x — so the range was narrowed to match what is actually
+known:
+
+| Host | Status | What that means in practice |
+|---|---|---|
+| **Premiere Pro 2024 (24.x)** | **Target — the supported host** | The panel is built for its CEP 11 runtime and ExtendScript DOM. The 163 host assertions, the jsdom panel suite and the plan fixtures all run against a **stubbed** DOM, so 24.x is *self-tested*, not field-verified: no run inside Premiere Pro has been recorded yet. |
+| **Premiere Pro 2025 (25.x)** | **Expected to load — unverified** | 25.x still ships CEP 11, so the manifest (`[24.0,25.99]`) lets the same build load, but no call has been exercised there and the UXP port is a skeleton. Treat any 25.x result as a bug report, not a supported configuration. |
+| **Premiere Pro 2022–2023** | **Not supported** | They fall outside the manifest range on purpose. They are not known to be broken, but nothing in this repo was ever run on them, and an advertised range nobody tested is a promise the project cannot keep. Running on those hosts is unsupported and unreported. |
+| **UXP runtime (Premiere 25.2+ beta)** | **Not supported** | `extension/uxp/` holds a manifest and an adapter skeleton for a future port only. It is excluded from the release ZIP and must not be presented as a working panel. |
+
+**How a host becomes "verified".** Run [SMOKE-TEST.md](SMOKE-TEST.md) on that
+machine, capture the per-call Self-test result plus the manual pass, and record
+the Premiere build, OS and outcome in the report. Only then does the row above
+change from *self-tested* to *verified*, and only those results justify widening
+`[24.0,25.99]` in the manifest. Until that happens, "works in Premiere Pro"
+means "works against a faithful stub of it".
+
 ## 2. Commands and data contracts
 
 ### `ping`

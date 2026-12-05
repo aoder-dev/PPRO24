@@ -2395,4 +2395,289 @@ console.log('\nProject records');
   });
 }
 
+/* ── 26. Scale: chunked marker writes ───────────────────────────────── */
+console.log('\nChunked marker writes');
+{
+  const project = makeProject();
+  const source = buildSourceSequence(project, {
+    clips: [
+      { start: 0, frames: 17, in: 0, out: 17, audio: false },
+      { start: f(20), frames: 15, in: 20, out: 35, audio: false },
+      { start: f(40), frames: 12, in: 40, out: 52, audio: false },
+      { start: f(60), frames: 11, in: 60, out: 71, audio: false },
+      { start: f(80), frames: 9, in: 80, out: 89, audio: false }
+    ]
+  });
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  assert.strictEqual(cuts.length, 5);
+  const payload = (name) => cuts.map((cut) => ({
+    index: cut.index, start: cut.start, end: cut.end, clipName: cut.clipName, characters: [name]
+  }));
+  const labelOf = () => ownMarkerNames(source).filter((n) => n.indexOf('SPB ') !== 0);
+
+  const full = invoke(ctx, 'writeMarkers', { sequenceId: 'src', prefix: 'Char: ', cuts: payload('Lilith') });
+  ok('a full write records every marker', () => {
+    assert.strictEqual(full.ok, true, full.error);
+    assert.strictEqual(labelOf().length, 5);
+  });
+
+  const first = invoke(ctx, 'writeMarkers', {
+    sequenceId: 'src', prefix: 'Char: ', cuts: payload('Cinderella').slice(0, 2),
+    chunk: { start: 0, count: 2, total: 5 }
+  });
+  ok('the first chunk reports where the next one starts', () => {
+    assert.strictEqual(first.ok, true, first.error);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(first.data.chunk)),
+      { start: 0, count: 2, total: 5, next: 2, done: false });
+  });
+  ok('the first chunk snapshots the pre-write state', () => {
+    assert.strictEqual(first.data.snapshot.length, 5);
+  });
+
+  const rest = invoke(ctx, 'writeMarkers', {
+    sequenceId: 'src', prefix: 'Char: ', cuts: payload('Cinderella').slice(2),
+    chunk: { start: 2, count: 3, total: 5 }
+  });
+  ok('later chunks finish the write', () => {
+    assert.strictEqual(rest.ok, true, rest.error);
+    assert.strictEqual(rest.data.chunk.done, true);
+    assert.strictEqual(labelOf().length, 5);
+  });
+  ok('later chunks must not replace the snapshot with their own result', () => {
+    assert.strictEqual(rest.data.snapshot.length, 5);
+    const memory = ctx.spbReadMarkerMemory(source, 'Char: ');
+    assert.strictEqual(memory.snapshot.length, 5);
+    assert.strictEqual(memory.snapshotComplete, true);
+  });
+  ok('the previous names are the ones just written', () => {
+    const memory = ctx.spbReadMarkerMemory(source, 'Char: ');
+    assert.strictEqual(memory.previous.length, 5);
+    assert.ok(Array.from(memory.previous, (p) => p.name).every((n) => n.indexOf('Cinderella') >= 0));
+  });
+}
+
+/* ── 26b. Scale: 1,000 cuts written in chunks ───────────────────────── */
+console.log('\nScale: 1,000 cuts');
+{
+  const project = makeProject();
+  buildSourceSequence(project, {
+    clips: Array.from({ length: 1000 }, (_, i) => ({
+      start: f(i * 20), frames: 18, in: i, out: i + 18, audio: false
+    }))
+  });
+  const ctx = loadHost(project);
+  const source = project.sequences.find((s) => s.sequenceID === 'src');
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  assert.strictEqual(cuts.length, 1000);
+  const payload = cuts.map((cut) => ({
+    index: cut.index, start: cut.start, end: cut.end, clipName: cut.clipName, characters: ['Lilith']
+  }));
+
+  const started = Date.now();
+  let total = 0, chunks = 0, done = false;
+  while (!done && chunks < 20) {
+    const res = invoke(ctx, 'writeMarkers', {
+      sequenceId: 'src', prefix: 'Char: ', cuts: payload.slice(total, total + 200),
+      chunk: { start: total, count: 200, total: payload.length }
+    });
+    assert.strictEqual(res.ok, true, res.error);
+    total = res.data.chunk.next;
+    done = res.data.chunk.done;
+    chunks++;
+  }
+  const elapsed = Date.now() - started;
+
+  ok('writes 1,000 markers in bounded chunks', () => {
+    assert.strictEqual(total, 1000);
+    assert.strictEqual(chunks, 5);
+    assert.strictEqual(ownMarkerNames(source).filter((n) => n.indexOf('SPB ') !== 0).length, 1000);
+  });
+  ok('keeps one complete undo snapshot for the whole write', () => {
+    const memory = ctx.spbReadMarkerMemory(source, 'Char: ');
+    assert.strictEqual(memory.snapshotComplete, true);
+    assert.strictEqual(memory.previous.length, 500, 'the previous-name list is capped, as documented');
+  });
+  ok('stays inside a sane time budget for 1,000 cuts', () => {
+    console.log('      1,000 cuts written in ' + elapsed + ' ms across ' + chunks + ' chunks');
+    assert.ok(elapsed < 20000, 'writing 1,000 markers took ' + elapsed + ' ms');
+  });
+}
+
+/* ── 27. Diagnostics file ───────────────────────────────────────────── */
+console.log('\nDiagnostics file');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  project.path = '/tmp/proj';
+
+  const writes = [];
+  function FakeFolder(p) {
+    this.fsName = String(p);
+    this.exists = true;
+  }
+  FakeFolder.desktop = { fsName: '/home/user/Desktop', exists: true };
+  FakeFolder.temp = { fsName: '/tmp', exists: true };
+  function FakeFile(p) {
+    this.fsName = String(p);
+    this.encoding = '';
+    this.length = 0;
+    this._open = false;
+  }
+  FakeFile.prototype.open = function (mode) { this._open = mode === 'w'; return this._open; };
+  FakeFile.prototype.write = function (text) {
+    writes.push({ path: this.fsName, text: String(text) });
+    this.length = String(text).length;
+    return true;
+  };
+  FakeFile.prototype.close = function () { this._open = false; return true; };
+
+  const ctx = loadHost(project, { Folder: FakeFolder, File: FakeFile });
+  const res = invoke(ctx, 'writeDiagnostics', { text: 'hello world', fileName: 'SPB-diagnostics.txt' });
+  ok('writes the report next to the project', () => {
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.data.where, 'project');
+    assert.strictEqual(res.data.path, '/tmp/proj/SPB-diagnostics.txt');
+    assert.strictEqual(res.data.bytes, 11);
+    assert.strictEqual(writes[0].text, 'hello world');
+    assert.strictEqual(writes[0].path, '/tmp/proj/SPB-diagnostics.txt');
+  });
+  ok('sanitises the file name and refuses empty text', () => {
+    const named = invoke(ctx, 'writeDiagnostics', { text: 'x', fileName: 'a/b*c.txt' });
+    assert.strictEqual(named.data.fileName, 'a-b-c.txt');
+    const empty = invoke(ctx, 'writeDiagnostics', { text: '' });
+    assert.strictEqual(empty.ok, false);
+    assert.match(empty.error, /no diagnostics text/i);
+  });
+  ok('falls back to the desktop when the project is unsaved', () => {
+    const unsaved = makeProject();
+    buildSourceSequence(unsaved);
+    unsaved.path = '';
+    const host2 = loadHost(unsaved, { Folder: FakeFolder, File: FakeFile });
+    const fallback = invoke(host2, 'writeDiagnostics', { text: 'x' });
+    assert.strictEqual(fallback.data.where, 'desktop');
+    assert.strictEqual(fallback.data.path, '/home/user/Desktop/SPB-diagnostics.txt');
+  });
+}
+
+/* ── 28. Undo last build ────────────────────────────────────────────── */
+console.log('\nUndo last build');
+{
+  const project = makeProject();
+  buildSourceSequence(project, {
+    clips: [
+      { start: 0, frames: 17, in: 0, out: 17, audio: false },
+      { start: f(20), frames: 15, in: 20, out: 35, audio: false },
+      { start: f(40), frames: 12, in: 40, out: 52, audio: false }
+    ]
+  });
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: false, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none'
+  };
+  const build = (character, list) => invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: character, cuts: list, options: options
+  });
+  const seqNamed = (name) => project.sequences.find((s) => s.name === name);
+
+  const first = build('Lilith', cuts);
+  assert.strictEqual(first.ok, true, first.error);
+  assert.strictEqual(seqNamed('Lilith').videoTracks[0].clips.numItems, 3);
+
+  const journal = invoke(ctx, 'beginBuild', {
+    sourceSequenceId: 'src', characters: ['Lilith'], options: options
+  });
+  ok('records what the build is about to overwrite', () => {
+    assert.strictEqual(journal.ok, true, journal.error);
+    assert.strictEqual(journal.data.available, true, journal.data.reason);
+    assert.strictEqual(journal.data.entries, 1);
+    assert.strictEqual(journal.data.clipCount, 3);
+  });
+  ok('the journal is a record marker, not an assignment marker', () => {
+    const labels = ownMarkerNames(seqNamed('Lilith')).filter((n) => n.indexOf('SPB ') !== 0);
+    assert.strictEqual(labels.length, 0);
+    assert.ok(ownMarkerNames(project.sequences.find((s) => s.sequenceID === 'src')).indexOf('SPB build') >= 0);
+  });
+
+  // Rebuild with a single cut: the sequence now holds 1 clip, the journal 3.
+  const reshaped = build('Lilith', cuts.slice(0, 1));
+  assert.strictEqual(reshaped.ok, true, reshaped.error);
+  assert.strictEqual(seqNamed('Lilith').videoTracks[0].clips.numItems, 1);
+
+  const undo = invoke(ctx, 'undoBuild', { sourceSequenceId: 'src' });
+  ok('restores the clips the build replaced', () => {
+    assert.strictEqual(undo.ok, true, undo.error + ' ' + JSON.stringify(undo.data.problems));
+    assert.strictEqual(seqNamed('Lilith').videoTracks[0].clips.numItems, 3);
+    assert.deepStrictEqual(
+      Array.from(seqNamed('Lilith').videoTracks[0]._clips, (c) => c._insertedIn),
+      [0, f(20), f(40)]
+    );
+  });
+  ok('undo consumes the record so it cannot be replayed', () => {
+    const after = invoke(ctx, 'readBuildJournal', { sequenceId: 'src' });
+    assert.strictEqual(after.data.available, false);
+    const again = invoke(ctx, 'undoBuild', { sourceSequenceId: 'src' });
+    assert.strictEqual(again.ok, false);
+  });
+
+  ok('deletes a sequence the build created', () => {
+    const before = invoke(ctx, 'beginBuild', {
+      sourceSequenceId: 'src', characters: ['Cinderella'], options: options
+    });
+    assert.strictEqual(before.data.available, true, before.data.reason);
+    assert.strictEqual(before.data.clipCount, 0);
+    const made = build('Cinderella', cuts);
+    assert.strictEqual(made.ok, true, made.error);
+    assert.ok(seqNamed('Cinderella'));
+    const removed = invoke(ctx, 'undoBuild', { sourceSequenceId: 'src' });
+    assert.strictEqual(removed.ok, true, JSON.stringify(removed.data.problems));
+    assert.strictEqual(seqNamed('Cinderella'), undefined);
+  });
+
+  ok('refuses to promise an undo for versioned builds', () => {
+    const versioned = invoke(ctx, 'beginBuild', {
+      sourceSequenceId: 'src', characters: ['Lilith'],
+      options: Object.assign({}, options, { existingPolicy: 'version' })
+    });
+    assert.strictEqual(versioned.data.available, false);
+    assert.match(versioned.data.reason, /Versioned copies/);
+  });
+}
+
+/* ── 29. Bins for a batch build ─────────────────────────────────────── */
+console.log('\nBins for a batch build');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: false, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none'
+  };
+  invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts: cuts, options: options });
+
+  const all = invoke(ctx, 'binSequences', {});
+  ok('lists the bins and how many sequences each holds', () => {
+    assert.strictEqual(all.ok, true, all.error);
+    const root = all.data.bins.find((b) => b.path === 'Character Scenepacks');
+    assert.ok(root, 'the build bin is missing: ' + JSON.stringify(all.data.bins));
+    assert.strictEqual(root.sequenceCount, 1);
+  });
+  ok('lists the sequences a batch would build', () => {
+    const inBin = invoke(ctx, 'binSequences', { binPath: 'Character Scenepacks' });
+    assert.strictEqual(inBin.ok, true, inBin.error);
+    assert.strictEqual(inBin.data.sequences.length, 1);
+    assert.strictEqual(inBin.data.sequences[0].name, 'Lilith');
+    assert.strictEqual(inBin.data.sequences[0].clipCount, 3);
+  });
+  ok('reports a bin that no longer exists instead of returning nothing', () => {
+    const missing = invoke(ctx, 'binSequences', { binPath: 'Character Scenepacks / Nope' });
+    assert.strictEqual(missing.ok, false);
+    assert.match(missing.error, /no longer in the project/);
+  });
+}
+
 console.log('\n' + checks + ' checks passed.');

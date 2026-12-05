@@ -130,6 +130,24 @@ async function boot(options) {
   };
   window.confirm = () => true;
   window.alert = () => {};
+  // The update check must never touch the network here: the fake answers with
+  // opts.release, or fails immediately like an offline machine.
+  window.XMLHttpRequest = function FakeXhr() {
+    const self = this;
+    self.open = function () {};
+    self.setRequestHeader = function () {};
+    self.send = function () {
+      window.setTimeout(function () {
+        if (!opts.release) {
+          if (self.onerror) { self.onerror(); }
+          return;
+        }
+        self.status = 200;
+        self.responseText = JSON.stringify(opts.release);
+        if (self.onload) { self.onload(); }
+      }, 0);
+    };
+  };
   if (opts.files) {
     window.cep = {
       fs: {
@@ -157,6 +175,13 @@ function sleep(window, ms) {
 function commandOf(script) {
   const match = /invoke\("([^"]+)"/.exec(script);
   return match ? match[1] : '';
+}
+
+/** The JSON arguments the panel sent with a host call. */
+function argsOf(script) {
+  const match = /invoke\("[^"]+", ("(?:[^"\\]|\\.)*")\)/.exec(script);
+  if (!match) { return {}; }
+  try { return JSON.parse(JSON.parse(match[1])); } catch (e) { return {}; }
 }
 
 function press(window, target, key, extra) {
@@ -1515,6 +1540,295 @@ async function main() {
       const text = d.getElementById('logBody').textContent;
       if (text.indexOf('The write took 2.5s') < 0) {
         throw new Error('the slow marker write was not reported: ' + text);
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nUpdate check');
+  {
+    const app = await boot({ release: { tag_name: 'v9.9.0', html_url: 'https://example.invalid/release' } });
+    await settle(app.window, 6);
+    const d = app.document;
+    await ok('offers a newer release in a one-line banner', () => {
+      if (d.getElementById('updateBanner').hidden) {
+        throw new Error('no banner for a newer release: ' + d.getElementById('logBody').textContent);
+      }
+      if (d.getElementById('updateText').textContent.indexOf('9.9.0') < 0) {
+        throw new Error('the banner does not name the version: ' + d.getElementById('updateText').textContent);
+      }
+    });
+    d.getElementById('btnUpdateDismiss').click();
+    await ok('dismiss hides it and remembers the version', () => {
+      if (!d.getElementById('updateBanner').hidden) { throw new Error('the banner stayed visible'); }
+      const cache = JSON.parse(app.window.localStorage.getItem('scenepack.builder.update.v1'));
+      if (!cache || cache.dismissedVersion !== '9.9.0') {
+        throw new Error('the dismissal was not stored: ' + JSON.stringify(cache));
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({ release: { tag_name: 'v9.9.0-rc.1', prerelease: true, html_url: 'https://example.invalid/rc' } });
+    await settle(app.window, 6);
+    await ok('never offers a prerelease as an update', () => {
+      if (!app.document.getElementById('updateBanner').hidden) {
+        throw new Error('an rc tag was offered to the user');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot();
+    await settle(app.window, 6);
+    await ok('survives a failed update check', () => {
+      if (!app.document.getElementById('updateBanner').hidden) { throw new Error('a failed check showed a banner'); }
+      if (app.document.getElementById('logBody').textContent.indexOf('Update check skipped') < 0) {
+        throw new Error('the failure was not logged: ' + app.document.getElementById('logBody').textContent);
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nLong cut lists (2,500 cuts)');
+  {
+    const many = [];
+    for (let i = 1; i <= 2500; i++) {
+      many.push({
+        index: i, start: f(i * 20), end: f(i * 20 + 18), inPoint: f(i), outPoint: f(i + 18),
+        duration: f(18), clipName: 'STEPS', mediaId: 'm1', mediaName: 'STEPS.mov',
+        mediaPath: '/media/STEPS.mov', mediaDuration: f(5000), track: 'V1',
+        truncated: false, hasAudio: false
+      });
+    }
+    const payload = scanPayload();
+    payload.cuts = many;
+    payload.sequence.durationTicks = f(50000);
+    const app = await boot({
+      onEval: (script) => (script.indexOf('scanSequence') >= 0
+        ? JSON.stringify({ ok: true, data: payload })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    const started = Date.now();
+    d.getElementById('btnScan').click();
+    await settle(app.window, 10);
+    const scanMs = Date.now() - started;
+    await ok('keeps the DOM bounded instead of rendering 2,500 rows', () => {
+      const rows = d.querySelectorAll('#cutTable .cut-row').length;
+      if (!rows) { throw new Error('no rows rendered at all'); }
+      if (rows > 320) { throw new Error(rows + ' rows rendered; the table is not windowed'); }
+      if (!d.querySelectorAll('#cutTable .cut-spacer').length) {
+        throw new Error('no spacers: the entire list is in the DOM');
+      }
+      // A loose budget: it exists to catch an O(n²) regression, not to measure
+      // jsdom's speed (jsdom has no layout, so this is the floor, not the cost).
+      if (scanMs > 5000) { throw new Error('scanning 2,500 cuts took ' + scanMs + ' ms'); }
+    });
+    const box = d.getElementById('cutTable').parentNode;
+    box.scrollTop = 30 * 1200;
+    box.dispatchEvent(new app.window.Event('scroll'));
+    await settle(app.window, 10);
+    await ok('scrolling moves the window instead of rendering everything', () => {
+      const first = d.querySelector('#cutTable .cut-row');
+      if (!first) { throw new Error('no rows after scrolling'); }
+      if (Number(first.getAttribute('data-index')) < 500) {
+        throw new Error('the window did not move: first row #' + first.getAttribute('data-index'));
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nChunked marker writes');
+  {
+    const many = [];
+    for (let i = 1; i <= 450; i++) {
+      many.push({
+        index: i, start: f(i * 20), end: f(i * 20 + 18), inPoint: f(i), outPoint: f(i + 18),
+        duration: f(18), clipName: 'STEPS', mediaId: 'm1', mediaName: 'STEPS.mov',
+        mediaPath: '/media/STEPS.mov', mediaDuration: f(5000), track: 'V1',
+        truncated: false, hasAudio: false
+      });
+    }
+    const payload = scanPayload();
+    payload.cuts = many;
+    const chunkStarts = [];
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => {
+        if (script.indexOf('scanSequence') >= 0) { return JSON.stringify({ ok: true, data: payload }); }
+        if (script.indexOf('writeMarkers') >= 0) {
+          const args = argsOf(script);
+          const start = args.chunk ? args.chunk.start : 0;
+          const count = (args.cuts || []).length;
+          const next = start + count;
+          chunkStarts.push(args.chunk ? start : -1);
+          return JSON.stringify({
+            ok: true,
+            data: {
+              sequenceName: 'STEPS_SDR', prefix: 'Char: ', written: count, updated: 0, unchanged: 0,
+              cleared: 0, unlabelled: 0, kept: 0, conflicts: [], failures: [], warnings: [],
+              totalMarkers: next, snapshot: [], previous: [], memorySaved: true,
+              memoryTruncated: { previous: 0, snapshot: 0 }, durationMs: 1,
+              chunk: { start: start, count: count, total: many.length, next: next, done: next >= many.length }
+            }
+          });
+        }
+        return defaultEval(script);
+      }
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 8);
+    d.getElementById('bulkChar').value = 'Lilith';
+    d.getElementById('btnSelectAll').click();
+    d.getElementById('btnBulkAssign').click();
+    await settle(app.window, 8);
+    d.getElementById('btnWriteMarkers').click();
+    await settle(app.window, 20);
+    await ok('writes a long timeline in chunks, not one blocking call', () => {
+      if (chunkStarts.length < 3) {
+        throw new Error('only ' + chunkStarts.length + ' write call(s): ' + chunkStarts.join(', '));
+      }
+      if (chunkStarts[0] !== 0 || chunkStarts[1] !== 200) {
+        throw new Error('unexpected chunk starts: ' + chunkStarts.join(', '));
+      }
+      if (chunkStarts[chunkStarts.length - 1] !== 400) {
+        throw new Error('the last chunk did not start at 400: ' + chunkStarts.join(', '));
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nUndo last build');
+  {
+    const app = await boot({
+      onEval: (script) => {
+        if (script.indexOf('readBuildJournal') >= 0) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              available: true, reason: '', at: '2026-12-05T00:00:00.000Z',
+              entries: [{ character: 'Lilith', sequenceName: 'Lilith', existed: true, clipCount: 3 }]
+            }
+          });
+        }
+        if (script.indexOf('undoBuild') >= 0) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              ok: true, entries: 1, problems: [],
+              results: [{ character: 'Lilith', action: 'restored', ok: true, clips: 3 }]
+            }
+          });
+        }
+        return defaultEval(script);
+      }
+    });
+    await settle(app.window, 8);
+    const d = app.document;
+    await ok('offers undo when a build was recorded', () => {
+      const button = d.getElementById('btnUndoBuild');
+      if (button.disabled) { throw new Error('the undo button stayed disabled: ' + button.title); }
+    });
+    d.getElementById('btnUndoBuild').click();
+    await settle(app.window, 10);
+    await ok('reports the undo and what it restored', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('Undo complete') < 0) { throw new Error('undo was not reported: ' + text); }
+      if (text.indexOf('restored') < 0) { throw new Error('the restored sequence was not listed: ' + text); }
+    });
+    app.window.close();
+  }
+
+  console.log('\nBatch build across a bin');
+  {
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => {
+        const args = argsOf(script);
+        if (script.indexOf('binSequences') >= 0) {
+          return JSON.stringify({
+            ok: true,
+            data: args.binPath
+              ? {
+                bins: [],
+                binPath: 'Cuts',
+                sequences: [
+                  { name: 'EP1', sequenceId: 'ep1', clipCount: 2 },
+                  { name: 'Empty', sequenceId: 'ep2', clipCount: 0 }
+                ]
+              }
+              : { bins: [{ path: 'Cuts', name: 'Cuts', sequenceCount: 2 }], binPath: '', sequences: [] }
+          });
+        }
+        if (script.indexOf('scanSequence') >= 0) {
+          const scan = scanPayload();
+          scan.sequence.sequenceId = 'ep1';
+          scan.sequence.name = 'EP1';
+          scan.cuts = defaultCuts().map((cut, i) => Object.assign({}, cut, {
+            markerCharacters: i === 0 ? ['Lilith'] : []
+          }));
+          return JSON.stringify({ ok: true, data: scan });
+        }
+        if (script.indexOf('beginBuild') >= 0) {
+          return JSON.stringify({ ok: true, data: { available: true, entries: 1, clipCount: 2, reason: '' } });
+        }
+        if (script.indexOf('buildCharacter') >= 0) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              character: 'Lilith', sequenceName: 'Lilith', inserted: 1, requestedCuts: 1,
+              skipped: 0, verified: true, warnings: [], failures: [], durationTicks: 0
+            }
+          });
+        }
+        return defaultEval(script);
+      }
+    });
+    await settle(app.window, 8);
+    const d = app.document;
+    await ok('lists the bins a batch can target', () => {
+      const options = Array.from(d.querySelectorAll('#binSelect option'), (o) => o.value);
+      if (options.indexOf('Cuts') < 0) { throw new Error('bin not listed: ' + options.join(', ')); }
+    });
+    d.getElementById('btnBatchBuild').click();
+    await settle(app.window, 18);
+    await ok('builds every labelled sequence in the bin', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('Batch finished: 1/1') < 0) {
+        throw new Error('the batch summary is missing: ' + text);
+      }
+      if (!app.calls.some((s) => s.indexOf('buildCharacter') >= 0)) {
+        throw new Error('no character was built');
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nDiagnostics file');
+  {
+    const app = await boot({
+      onEval: (script) => (script.indexOf('writeDiagnostics') >= 0
+        ? JSON.stringify({
+          ok: true,
+          data: {
+            path: '/tmp/SPB-diagnostics.txt', folder: '/tmp', where: 'project',
+            bytes: 12, fileName: 'SPB-diagnostics.txt'
+          }
+        })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    d.execCommand = () => true;
+    d.getElementById('btnDiagnostics').click();
+    await settle(app.window, 8);
+    await ok('also writes SPB-diagnostics.txt beside the project', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('/tmp/SPB-diagnostics.txt') < 0) {
+        throw new Error('the file path was not reported: ' + text);
       }
     });
     app.window.close();

@@ -11,15 +11,18 @@ STEPS_SDR (Main Cut)                   Character Scenepacks /
  ├─ V1 cut 3  ─┘                        └─ Priscilla / Priscilla
 ```
 
-**Download:** [v1.5.0](https://github.com/aoder-dev/PPRO24/releases/tag/v1.5.0) —
-`com.scenepack.builder-1.5.0.zip` (72 KB). Unzip it into the CEP extensions
-folder as `com.scenepack.builder`; there is nothing to build.
+**Download:** [v2.0.0](https://github.com/aoder-dev/PPRO24/releases/tag/v2.0.0) —
+`com.scenepack.builder-2.0.0.zip`, plus `SHA256SUMS.txt` and a signed `.zxp`
+when the release has one. Unzip the archive into the CEP extensions folder as
+`com.scenepack.builder`; there is nothing to build. Tags of the form
+`v2.0.1-rc.1` are published as **pre-releases**: they are installable, but they
+never move the "latest" pointer.
 
 ## Target host
 
 | | |
 |---|---|
-| Premiere Pro | 2024 (24.x) |
+| Premiere Pro | 2024 (24.x) — the target; 25.x loads through CEP 11, unverified |
 | Panel tech | **CEP 11** (HTML/CSS/JS) |
 | Timeline API | **ExtendScript** (`app.project`, `Sequence`, `TrackItem`, `Track`, `Bin`) |
 
@@ -99,6 +102,28 @@ and a clearly-marked adapter skeleton for the 25.x+ port; see
     (`SPB manifest`, `SPB markers`, `SPB settings`) on every sequence and can drop
     the panel's records from the scanned sequence in one confirmed action without
     touching the `Char:` markers or the timeline.
+12. **Undo the last build** — before a rebuild touches anything, every target
+    sequence's clips (all tracks, positions and media ranges) are recorded in an
+    `SPB build` marker on the Main (Cut). **Undo last build** then refills the
+    sequences the build emptied or deletes the ones it created, in one confirmed
+    action, and drops the record when it succeeded. A versioned build replaces
+    nothing, so it is not recorded; sequence *settings* are not part of the
+    journal.
+13. **Batch a whole bin** — pick a bin and **Build bin**: every sequence in it is
+    scanned for its own `Char:` markers and built from them, one character and
+    one sequence at a time, with per-sequence progress and a summary. A sequence
+    with no markers is skipped and reported, never guessed at.
+14. **Long timelines** — markers are written in slices of 200 cuts, so the panel
+    repaints between host calls, shows progress and logs the measured ms per cut.
+    Above 300 visible cuts the table switches to a window: only the rows around
+    the scroll position exist in the DOM, with spacers standing in for the rest,
+    so 2,500 cuts do not build 15,000 nodes inside CEP's Chromium.
+15. **Knows when it is out of date** — one cached request to the public releases
+    API offers a newer version as a one-line banner with a download button. A
+    pre-release is never offered, a failure is a single log line, and the panel is
+    never blocked. **Diagnostics** now also writes `SPB-diagnostics.txt` next to
+    the project (desktop, then temp folder, when the project is unsaved) as well
+    as copying it.
 
 ## Repository layout
 
@@ -125,12 +150,16 @@ docs/
   ASSIGNMENTS-FORMAT.md          JSON / CSV schemas for pre-labelling
 package.json                     npm scripts + jsdom (dev only; the panel has no runtime deps)
 tools/
-  install-cep.sh                 link/copy the panel into the CEP extensions folder
-  package.sh                     builds dist/com.scenepack.builder-<version>.zip (no .debug, no uxp/)
+  install-cep.sh                 link/copy the panel into the CEP extensions folder (macOS, bash)
+  install-cep.ps1                Windows installer: junction/copy, PlayerDebugMode, -Remove, -DryRun
+  package.sh                     builds dist/com.scenepack.builder-<version>.zip + SHA256SUMS.txt (no .debug, no uxp/)
+  package-zxp.sh                 optional signed .zxp via ZXPSignCmd (self-signed dev cert when no cert is given)
+  release-note-checksums.py      replaces only the SHA-256 block of a release body, never the hand-written notes
   check.sh                       syntax + version + unit checks for the repo
   test-jsx.js                    runs hostscript.jsx against a stubbed Premiere DOM
   test-panel.js                  boots index.html in jsdom and drives the panel
   test-timecode.js               tick/timecode fuzz + drop-frame checks
+.zxpignore                       what a .zxp build must never contain (the scripts enforce it; ZXPSignCmd does not read it)
 .github/workflows/
   ci.yml                         npm ci + tools/check.sh on every push
   release.yml                    on a v* tag: check, verify tag == version, attach the ZIP
@@ -140,13 +169,18 @@ tools/
 
 ```bash
 npm ci                            # jsdom, for the headless panel tests only
-bash tools/install-cep.sh         # symlink into the CEP extensions folder, prints the PlayerDebugMode commands
+bash tools/install-cep.sh         # macOS/Git Bash: symlink into the CEP extensions folder + PlayerDebugMode commands
+#   Windows PowerShell instead:
+#   powershell -ExecutionPolicy Bypass -File tools/install-cep.ps1 -Copy
 bash tools/check.sh               # syntax, versions, wiring, host logic, timecode and the jsdom panel suite
 bash tools/package.sh             # optional: dist/com.scenepack.builder-<version>.zip to copy elsewhere
 ```
 
-Tagged releases (`v1.5.0` and later) attach that ZIP to the GitHub release, so a
-machine without the repo only needs to unzip it into the CEP extensions folder.
+Tagged releases (`v2.0.0` and later) attach that ZIP and its `SHA256SUMS.txt` to
+the GitHub release, so a machine without the repo only needs to unzip it into the
+CEP extensions folder. `bash tools/package-zxp.sh` builds the optional signed
+`.zxp` (a self-signed development certificate needs `PlayerDebugMode`; a
+production build needs your own `.p12` via `ZXP_CERT`/`ZXP_CERT_PASSWORD`).
 
 Then: enable `PlayerDebugMode`, restart Premiere Pro, **Window ▸ Extensions ▸
 Character Scenepack Builder**. Full steps:
@@ -154,9 +188,17 @@ Character Scenepack Builder**. Full steps:
 
 ## Verified vs. not verified
 
-- Verified in this repo (`tools/check.sh`): **162 host assertions + 67 panel
-  assertions + 12 timecode checks**, jsdom booting the real `index.html`. Every
-  panel file parses and every version field agrees.
+| Runtime | Status |
+|---|---|
+| Premiere Pro **2024 (24.x)** | The target. Every assertion below runs against a **stubbed** Premiere DOM; the field run on real hardware is still pending — [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md) is the runbook and the results template, and it is the gate for calling 2.0.0 field-verified. |
+| Premiere Pro **2025 (25.x)** | Expected to load (CEP 11, same panel runtime). Never run. |
+| Premiere Pro **2022–2023** | Not supported: `CSXS/manifest.xml` starts its host range at 24.0. |
+| **UXP** (25.2+) | Not supported. `extension/uxp/` is a skeleton only and is not in any release artifact. |
+
+- Verified in this repo (`tools/check.sh`): **183 host assertions + 79 panel
+  assertions + 12 timecode checks**, jsdom booting the real `index.html`, plus a
+  1,000-cut marker write and a 2,500-cut render. Every panel file parses, every
+  version field agrees, and the release ZIP/sums are checked in CI.
   The ExtendScript host runs against a stubbed Premiere DOM — JSON shim
   round-trips, clip and marker scanning, handle clamping, contiguous/timecode
   insert positions, mark capture/restore, bin/sequence naming and reuse,
@@ -176,12 +218,22 @@ Character Scenepack Builder**. Full steps:
   validation, the records inventory and its scoped cleanup, the marker-comment
   size probe, the self-test's full
   create → verify → delete cycle, session persistence and the `ok/error`
-  protocol. The panel suite covers boot/settings, scan and cut table, keyboard
-  labelling, review queue, Timeline selection, playhead sync, marker undo,
-  marker-history cleanup, incremental skipping, import merging, XML and plan
-  export, name validation, version skew, diagnostics and shortcut targets.
+  protocol, the build journal (record, restore, created-sequence delete,
+  versioned-build refusal), bin listing, the chunked marker write (a re-write
+  must not replace the snapshot with its own result), the diagnostics file
+  (project folder, sanitised name, desktop fallback) and 1,000-cut scale. The
+  panel suite covers boot/settings, scan and cut table, keyboard labelling,
+  review queue, Timeline selection, playhead sync, marker undo, marker-history
+  cleanup, incremental skipping, import merging, XML and plan export, name
+  validation, version skew, diagnostics (clipboard and file), shortcut targets,
+  the update banner (newer release, dismissal, prerelease, failure), the undo
+  button, a batch build over a bin, chunked marker writes and windowed rendering
+  of 2,500 cuts.
 - **Not** verified: behaviour inside a real Premiere Pro 2024 session (no host
-  available here). Instead of guessing, the panel ships a **Self-test** button
+  available here). The Self-test now reports per-call rows plus the measured
+  marker-comment limit, and `SPB-diagnostics.txt` records the environment for a
+  report; [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md) states the four calls a field
+  run must prove. Instead of guessing, the panel ships a **Self-test** button
   that creates a throwaway bin + sequence, exercises `setSettings`,
   `createNewSequenceFromClips`, `TrackItem.remove`, `overwriteClip` and marker
   create/delete on your install, deletes everything again and reports pass/fail
@@ -218,6 +270,16 @@ Character Scenepack Builder**. Full steps:
 - **Undo is never lossy.** The marker history is capped on very long sequences,
   and when the snapshot itself would not fit it is dropped entirely (the button
   says so) rather than restoring a subset over markers that were just deleted.
+- **Undo is a journal, not a backup bin.** `SPB build` stores the clips each
+  target sequence held (track, position, media range) before the build replaces
+  them, so undo is exact and costs one marker; it is capped (800 clips / 14,000
+  characters) and says so instead of promising an undo it cannot keep.
+- **Long work is sliced, never interrupted.** ExtendScript cannot be
+  interrupted, so marker writes go out in 200-cut chunks with a repaint between
+  them, and the cut table renders a window of rows instead of the whole timeline.
+- **The update check never gets in the way.** One cached request, no prompt, no
+  blocking call, no telemetry: a newer stable tag adds a banner, anything else
+  (offline, rate limit, pre-release) adds nothing or one log line.
 - **One release, one version.** `tools/check.sh` fails unless the host, panel,
   both manifests and `package.json`/`package-lock.json` all read the same
   version, and the release workflow refuses a tag that does not match it.

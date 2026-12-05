@@ -59,35 +59,51 @@
       });
     },
 
-    /** Invoke a host command; resolves with res.data, rejects with res.error. */
+    /**
+     * Invoke a host command; resolves with res.data, rejects with res.error.
+     *
+     * ExtendScript runs one call at a time, so calls are queued rather than
+     * refused: two panel features asking for something at the same moment (a
+     * boot-time sequence refresh and a bin listing, say) must not turn into an
+     * "already running" error for the user.
+     */
     call: function (command, args) {
       var self = this;
-      if (self.busy) return Promise.reject(new Error('Another host command is already running.'));
-      self.busy = true;
-      return self.boot().then(function () {
+      var run = function () {
+        self.busy = true;
+        return self.boot().then(function () {
         var script =
           '$._scenepack.invoke(' + JSON.stringify(command) + ', ' +
           JSON.stringify(JSON.stringify(args || {})) + ')';
         return rawEval(script);
-      }).then(function (raw) {
-        self.busy = false;
-        if (isFatal(raw)) {
-          throw new Error('The host returned no result for "' + command + '": ' + raw);
-        }
-        var res;
-        try {
-          res = JSON.parse(raw);
-        } catch (e) {
-          throw new Error('Unreadable host response for "' + command + '": ' + String(raw).slice(0, 300));
-        }
-        if (!res || res.ok !== true) throw new Error((res && res.error) || 'Host command failed.');
-        return res.data;
-      }, function (err) {
-        self.busy = false;
-        throw err;
-      });
+        }).then(function (raw) {
+          self.busy = false;
+          if (isFatal(raw)) {
+            throw new Error('The host returned no result for "' + command + '": ' + raw);
+          }
+          var res;
+          try {
+            res = JSON.parse(raw);
+          } catch (e) {
+            throw new Error('Unreadable host response for "' + command + '": ' + String(raw).slice(0, 300));
+          }
+          if (!res || res.ok !== true) throw new Error((res && res.error) || 'Host command failed.');
+          return res.data;
+        }, function (err) {
+          self.busy = false;
+          throw err;
+        });
+      };
+
+      var result = self.queue.then(run, run);
+      // Keep the queue alive after a failure: a rejected command must not stop
+      // the next one from running.
+      self.queue = result.then(function () { return null; }, function () { return null; });
+      return result;
     }
   };
+
+  bridge.queue = Promise.resolve();
 
   global.SPBHost = bridge;
 })(window);

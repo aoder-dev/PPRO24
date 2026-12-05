@@ -5,7 +5,7 @@
 (function (global) {
   'use strict';
 
-  var VERSION = '1.5.0';
+  var VERSION = '2.0.0';
   var STORAGE_KEY = 'scenepack.builder.settings.v1';
   var SESSION_KEY = 'scenepack.builder.session.v1';
   var ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\u0000-\u001f]/g;
@@ -215,6 +215,29 @@
     return out;
   }
 
+  /**
+   * Compares two dotted versions ("1.10.0" > "1.9.9"). Returns -1, 0 or 1.
+   * A prerelease suffix sorts before the release it belongs to, and anything
+   * unparseable compares equal so a bad tag can never offer a fake update.
+   */
+  function compareVersions(a, b) {
+    function parse(value) {
+      var match = String(value == null ? '' : value).replace(/^v/i, '')
+        .match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?/);
+      if (!match) { return null; }
+      return { parts: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] || '' };
+    }
+    var left = parse(a), right = parse(b);
+    if (!left || !right) { return 0; }
+    for (var i = 0; i < 3; i++) {
+      if (left.parts[i] !== right.parts[i]) { return left.parts[i] < right.parts[i] ? -1 : 1; }
+    }
+    if (left.pre === right.pre) { return 0; }
+    if (!left.pre) { return 1; }
+    if (!right.pre) { return -1; }
+    return left.pre < right.pre ? -1 : 1;
+  }
+
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
 
   /**
@@ -309,6 +332,7 @@
     NAME_MAX: NAME_MAX,
     STORAGE_KEY: STORAGE_KEY,
     SESSION_KEY: SESSION_KEY,
+    compareVersions: compareVersions,
     fingerprintCuts: fingerprintCuts,
     saveSession: saveSession,
     loadSession: loadSession,

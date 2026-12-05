@@ -1,24 +1,67 @@
-# Smoke test in Premiere Pro
+# Field verification in Premiere Pro
 
-Nothing in this repo can prove how Premiere's DOM behaves — the test suite runs
-`hostscript.jsx` against a stubbed DOM. This is the five-minute check that turns
-"should work" into "does work" on a real install.
+**Status: not yet field-verified.** The test suite runs `hostscript.jsx` against a
+stubbed Premiere Pro DOM — 163 host assertions, the jsdom panel suite and the plan
+fixtures all pass, and none of them has ever run inside Premiere Pro. This
+runbook is how that gap closes, and until a results table from a real machine is
+attached to a release, "works in Premiere Pro" means "works against a faithful
+stub of it".
 
-## 1. Run the built-in self-test
+This document is the **gate for claiming 2.0.0 field-verified**: run it, fill in
+the results template, and fix or file everything that fails before the release is
+presented as verified.
 
-1. Install the panel ([SETUP-AND-USAGE.md](SETUP-AND-USAGE.md)) and open a project
-   with a sequence that has at least one clip on V1.
-2. Pick that sequence in **① Source** (or open it in the Timeline).
-3. Click **Self-test** in the header.
+---
 
-The self-test runs 12 checks, creates a throwaway bin (`SPB Self Test <timestamp>`) plus a
-sequence, exercises the calls the panel depends on, deletes both again and
-re-opens your sequence. **Nothing you own is modified.**
+## 1. Prerequisites
 
-The activity log prints one line per check. It should read:
+1. **Install the panel** — see [SETUP-AND-USAGE.md](SETUP-AND-USAGE.md). Either
+   `tools/install-cep.sh` from a checkout or the release ZIP unzipped into the CEP
+   extensions folder as `com.scenepack.builder`.
+2. **Allow unsigned panels** (a development install is not signed):
+   - macOS: `defaults write com.adobe.CSXS.11 PlayerDebugMode 1`, the same for
+     `CSXS.12`, then `killall cfprefsd`.
+   - Windows: a String value `PlayerDebugMode = 1` under
+     `HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.11` (and `CSXS.12`).
+3. **Restart Premiere Pro.**
+4. **Open a project with a real edit**: a sequence that carries Scene Edit
+   Detection cuts on V1, or scene markers. Nothing in the self-test touches your
+   media, but it does need a clip to work with.
+5. Record the environment before you start: **Premiere Pro version** (Help ▸
+   About), OS and version, and whether the panel came from the ZIP or a checkout.
+   These go in the report — a result without a host version is not a result.
+
+## 2. Run the in-panel Self-test
+
+1. **Window ▸ Extensions ▸ Character Scenepack Builder**.
+2. Select the Main (Cut) sequence in **① Source** (or open it in the Timeline and
+   press **Active**).
+3. Click **Self-test** in the panel header.
+
+The self-test creates a throwaway bin (`SPB Self Test <timestamp>`) and a
+sequence, exercises the host calls the panel depends on, deletes both again and
+re-selects your sequence. **Nothing you own is modified.**
+
+## 3. What the run must cover
+
+Four things decide whether the panel works at all. All four are covered by the
+Self-test and the end-to-end build below; the report must show a row for each.
+
+| # | Must be proven | Where it is exercised |
+|---|---|---|
+| 1 | `Track.overwriteClip` inserts a media range at a given time | Self-test row *a clip range can be inserted on V1 (`overwriteClip`)* |
+| 2 | `Sequence.setSettings` matches resolution, PAR, frame rate and audio | Self-test row *Main (Cut) settings can be applied (`Sequence.setSettings`)* |
+| 3 | A marker comment keeps long JSON (the `SPB` records are sized from this) | Self-test row *marker comments keep long text (record size probe)* — it reports the measured character limit |
+| 4 | End-to-end build: scan → assign → build two characters, contiguous, verified | §5 **End-to-end build** below |
+
+## 4. Expected result shape
+
+The activity log prints one summary line and then **one row per call**: the call
+name, a pass/fail mark, and — where there is one — the measured value. The shape
+is what matters, not the exact wording:
 
 ```
-Self-test on Premiere 24.6.0: 12 passed, 0 failed.
+Self-test on Premiere 24.6.0: N passed, M failed.
   ✓ project is open — STEPS.prproj
   ✓ a Main (Cut) sequence is available — STEPS_SDR · 23.976 fps · V1
   ✓ that sequence has a clip to test with — STEPS.mov
@@ -32,7 +75,74 @@ Self-test on Premiere 24.6.0: 12 passed, 0 failed.
   ✓ the self-test cleans up after itself — temporary bin and sequence removed
 ```
 
-### What each failure means
+Every row above is a check, and the run passes only when **`0 failed`**. The
+measured number on the record-size row is the one to quote in the report: it is
+the limit the settings and marker-undo records are sized against, and the host
+caps its records below it.
+
+## 5. End-to-end build (the check a self-test cannot fake)
+
+1. **Scan cuts** on the Main (Cut) → the cut count matches Scene Edit Detection.
+2. Assign **two** characters to at least one cut each (e.g. cut 1 → `Lilith`,
+   cut 2 → `Cinderella`).
+3. **Build scenepacks** → two sequences appear under `Character Scenepacks/`,
+   each back-to-back with no gaps, and the log ends with
+   `verified: N clip(s) on V1 match the plan`.
+4. Scrub both cut points in each built sequence: no frame of the neighbouring
+   shot, and the first clip starts at `00:00:00:00` in contiguous mode.
+5. **Write markers**, then **Scan cuts** again → the chips come back from the
+   markers, proving the round trip through Premiere's marker API.
+
+A build that inserts in the wrong place, drops a clip, or produces a sequence
+whose settings differ from the Main (Cut) is a **failed** row even if the
+self-test passed.
+
+## 6. Capture the results
+
+Attach all three to the report:
+
+1. **Activity log** — open **Activity log** at the bottom of the panel, select
+   all, copy. It holds every host call and its result.
+2. **Diagnostics** — press **Diagnostics** in the header. It copies both
+   versions, the project and sequence, the scan summary, the settings and the
+   last log lines to the clipboard; paste it into the report.
+3. **The results table** from §7, filled in by hand from the log.
+
+Screenshots help for anything visual (a chip that did not appear, a marker in
+the wrong place). If a call failed, also attach the panel version and the
+`hostscript.jsx` version from the Diagnostics header — a half-updated install is
+the most common cause of a "missing" command.
+
+## 7. Results template
+
+Copy this into the issue or release note and fill in one row per call. Use the
+Premiere build string (e.g. `24.6.0 (Build 68)`) in the header.
+
+```
+Premiere Pro: ______   OS: ______   Panel version: ______
+Install: release ZIP / checkout   Sequence: ______   Cuts scanned: ______
+```
+
+| Call | Expected | Observed | Pass/Fail | Notes |
+|---|---|---|---|---|
+| project is open | project name reported | | | |
+| Main (Cut) sequence available | sequence + fps + track | | | |
+| sequence has a clip to test with | clip name | | | |
+| temporary bin can be created | bin name created | | | |
+| sequence from clip (`createNewSequenceFromClips`) | sequence created | | | |
+| sequence can be emptied (`TrackItem.remove`) | `n clip(s) removed` | | | |
+| settings applied (`Sequence.setSettings`) | resolution/PAR/fps/audio match | | | |
+| insert on V1 (`overwriteClip`) | `V1 now holds n clip(s)` | | | |
+| marker comment size probe | measured character limit | | | |
+| marker create / find / delete | all three work | | | |
+| self-test cleans up | temporary bin + sequence gone | | | |
+| end-to-end 2-character build | 2 sequences, contiguous, `verified: n clip(s) match the plan` | | | |
+| markers → re-scan round trip | chips restored from markers | | | |
+
+Verdict: **field-verified** only when every row is Pass on a stated Premiere
+build. Anything else is *partially verified* and must be reported that way.
+
+## 8. When a call fails
 
 | Failing check | Consequence in the panel | Fallback already in the code |
 |---|---|---|
@@ -41,13 +151,18 @@ Self-test on Premiere 24.6.0: 12 passed, 0 failed.
 | `createNewSequenceFromClips` | Sequence creation | Falls back to `createNewSequence` (default settings), then warns |
 | insert on V1 (`overwriteClip`) | Nothing can be built | — the build fails with a clear error; report this one |
 | marker create/find/delete | Write-back / Clear markers | Write renames stale markers instead of deleting them |
-| record size probe | The `SPB settings`/`SPB markers` records may be truncated | The log states the real limit; report it. `SPB_SETTINGS_MAX_CHARS` in `hostscript.jsx` is the cap to lower |
-| cleanup | A leftover `SPB Self Test` bin | Delete it by hand — and please report whether `Project.deleteSequence()` or `ProjectItem.deleteBin()` refused |
+| record size probe | The `SPB settings` / `SPB markers` records may be truncated | The log states the real limit; report it. `SPB_SETTINGS_MAX_CHARS` in `hostscript.jsx` is the cap to lower |
+| cleanup | A leftover `SPB Self Test` bin | Delete it by hand — and report whether `Project.deleteSequence()` or `ProjectItem.deleteBin()` refused |
 
-If **`a Main (Cut) sequence is available`** fails, the panel just has no sequence
+Attach for a failure: the failing log lines, the Diagnostics output, the Premiere
+build and OS, and — if the panel reported a JSX error — the exact message. If
+**`a Main (Cut) sequence is available`** fails, the panel simply has no sequence
 selected; pick one and run it again.
 
-## 2. Manual pass (the parts a self-test cannot judge)
+## 9. Manual pass (the parts a self-test cannot judge)
+
+Run these once on the verifying machine; they cover behaviour rather than API
+availability.
 
 1. **Scan** the Main (Cut) → the cut count matches what Scene Edit Detection made.
 2. **Assign** one character to one cut, then press **Undo** (or `Ctrl/Cmd+Z`) →
@@ -127,15 +242,15 @@ selected; pick one and run it again.
     any host call.
 18. **Build** with several characters and press **Cancel** → it stops after the
     character being built, keeps what was finished, and says so.
-19. **Self-test** again after all of this → still 0 failed (proves nothing was left
-    behind or corrupted).
+19. **Self-test** again after all of this → still `0 failed` (proves nothing was
+    left behind or corrupted).
 20. **Records**: press **Records** → the log lists only the sequences that carry
     `SPB manifest` / `SPB markers` / `SPB settings`, with their sizes, and asks
     before dropping the settings and marker history of the scanned sequence. After
     confirming, the `SPB settings` and `SPB markers` markers are gone from that
     sequence, the `Char:` markers and the `SPB manifest` record are still there.
 
-## 3. Where to look when something is off
+## 10. Where to look when something is off
 
 - Panel with `Host not connected`: the JSX failed to evaluate. Click the ↻
   **reload** button and read the log; a syntax error names the line.

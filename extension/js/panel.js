@@ -19,6 +19,16 @@
   var settings = S.load();
   var PANEL_VERSION = S.VERSION;
   var ROW_PAGE = 250;
+  // Above this many visible cuts the table switches from paging to windowing:
+  // only the rows around the scroll position exist in the DOM. CEP 11 ships an
+  // old Chromium, and 2,500 rows of four nodes each is where it starts to stall.
+  var WINDOW_MAX = 300;
+  // Cuts per writeMarkers host call. Each call blocks the panel, so a long
+  // timeline is written in slices with a repaint between them.
+  var MARKER_CHUNK = 200;
+  var UPDATE_URL = 'https://api.github.com/repos/aoder-dev/PPRO24/releases/latest';
+  var UPDATE_CACHE_KEY = 'scenepack.builder.update.v1';
+  var UPDATE_TTL_MS = 6 * 60 * 60 * 1000;
 
   var state = {
     sequences: [],
@@ -33,6 +43,11 @@
     focused: null,         // cutIndex of the keyboard cursor
     reviewCharacter: '',   // '' = every cut, otherwise one character's queue
     rowLimit: ROW_PAGE,
+    windowStart: 0,        // first rendered row when the table is windowed
+    windowEnd: 0,
+    visibleRows: 0,
+    rowHeight: 0,          // measured from the first rendered row
+    scrollPending: false,
     hostVersion: '',
     projectName: '',
     busy: false
@@ -101,6 +116,9 @@
     });
     updateHistoryButtons();
     updateMarkerUndoButton();
+    // Every host operation clears busy, so this is the one place that keeps the
+    // "Undo last build" availability in step with what is on the sequence.
+    if (!busy) { refreshBuildJournal(); }
   }
 
   /* ── theme ───────────────────────────────────────────────────────────── */
@@ -573,68 +591,150 @@
     });
   }
 
+  /** One <div class="cut-row"> for a cut; shared by paging and windowing. */
+  function buildCutRow(cut) {
+    var row = mk('div', 'cut-row' + (state.selected[cut.index] ? ' sel' : '') +
+      (state.focused === cut.index ? ' focus' : ''));
+    row.setAttribute('data-index', String(cut.index));
+    row.setAttribute('aria-selected', state.selected[cut.index] ? 'true' : 'false');
+
+    var sel = mk('label', 'cut-sel');
+    var box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = !!state.selected[cut.index];
+    box.setAttribute('data-act', 'select');
+    sel.appendChild(box);
+    row.appendChild(sel);
+
+    row.appendChild(mk('div', 'cut-idx', cut.index));
+
+    var times = mk('div', 'cut-times');
+    times.appendChild(mk('span', '', TC.ticksToTimecode(cut.start, fps())));
+    times.appendChild(mk('span', 'arrow', '\u2192'));
+    times.appendChild(mk('span', '', TC.ticksToTimecode(cut.end, fps())));
+    row.appendChild(times);
+
+    var name = mk('div', 'cut-name', cut.clipName);
+    name.title = cut.clipName + '\nSource: ' + (cut.mediaName || '—') + '\n' + cut.track;
+    if (cut.truncated) {
+      name.appendChild(mk('span', 'trunc', ' *'));
+      name.title += '\nMarker segment extended past the clip and was shortened.';
+    }
+    row.appendChild(name);
+
+    var chips = mk('div', 'cut-chips');
+    var names = state.assignments[cut.index] || [];
+    if (!names.length) {
+      chips.appendChild(mk('span', 'chip muted', '\u2014'));
+    }
+    names.forEach(function (character) {
+      var chip = mk('span', 'chip');
+      chip.appendChild(document.createTextNode(character));
+      var x = mk('button', '', '\u00d7');
+      x.type = 'button';
+      x.title = 'Remove ' + character + ' from this cut';
+      x.setAttribute('data-act', 'unassign');
+      x.setAttribute('data-character', character);
+      chip.appendChild(x);
+      chips.appendChild(chip);
+    });
+    row.appendChild(chips);
+    return row;
+  }
+
+  function rowHeightPx() { return state.rowHeight || 30; }
+
+  /** Remembers the real row height so the spacers line up with the content. */
+  function measureRowHeight(table) {
+    var first = table.querySelector ? table.querySelector('.cut-row') : null;
+    if (first && first.offsetHeight > 0) { state.rowHeight = first.offsetHeight; }
+  }
+
   function renderTable() {
     var table = $('cutTable');
     table.innerHTML = '';
     var rows = visibleCuts();
-    var frag = document.createDocumentFragment();
-
-    rows.slice(0, state.rowLimit).forEach(function (cut) {
-      var row = mk('div', 'cut-row' + (state.selected[cut.index] ? ' sel' : '') +
-        (state.focused === cut.index ? ' focus' : ''));
-      row.setAttribute('data-index', String(cut.index));
-      row.setAttribute('aria-selected', state.selected[cut.index] ? 'true' : 'false');
-
-      var sel = mk('label', 'cut-sel');
-      var box = document.createElement('input');
-      box.type = 'checkbox';
-      box.checked = !!state.selected[cut.index];
-      box.setAttribute('data-act', 'select');
-      sel.appendChild(box);
-      row.appendChild(sel);
-
-      row.appendChild(mk('div', 'cut-idx', cut.index));
-
-      var times = mk('div', 'cut-times');
-      times.appendChild(mk('span', '', TC.ticksToTimecode(cut.start, fps())));
-      times.appendChild(mk('span', 'arrow', '\u2192'));
-      times.appendChild(mk('span', '', TC.ticksToTimecode(cut.end, fps())));
-      row.appendChild(times);
-
-      var name = mk('div', 'cut-name', cut.clipName);
-      name.title = cut.clipName + '\nSource: ' + (cut.mediaName || '—') + '\n' + cut.track;
-      if (cut.truncated) {
-        name.appendChild(mk('span', 'trunc', ' *'));
-        name.title += '\nMarker segment extended past the clip and was shortened.';
-      }
-      row.appendChild(name);
-
-      var chips = mk('div', 'cut-chips');
-      var names = state.assignments[cut.index] || [];
-      if (!names.length) {
-        chips.appendChild(mk('span', 'chip muted', '\u2014'));
-      }
-      names.forEach(function (character) {
-        var chip = mk('span', 'chip');
-        chip.appendChild(document.createTextNode(character));
-        var x = mk('button', '', '\u00d7');
-        x.type = 'button';
-        x.title = 'Remove ' + character + ' from this cut';
-        x.setAttribute('data-act', 'unassign');
-        x.setAttribute('data-character', character);
-        chip.appendChild(x);
-        chips.appendChild(chip);
-      });
-      row.appendChild(chips);
-
-      frag.appendChild(row);
-    });
-
-    table.appendChild(frag);
+    state.visibleRows = rows.length;
     var more = $('btnMore');
+
+    if (rows.length > WINDOW_MAX) {
+      renderWindow(table, rows);
+      more.hidden = true;
+      more.textContent = '';
+      return;
+    }
+
+    state.windowStart = 0;
+    state.windowEnd = 0;
+    var frag = document.createDocumentFragment();
+    rows.slice(0, state.rowLimit).forEach(function (cut) { frag.appendChild(buildCutRow(cut)); });
+    table.appendChild(frag);
+    measureRowHeight(table);
+
     var hidden = Math.max(0, rows.length - state.rowLimit);
     more.hidden = hidden === 0;
     more.textContent = 'Show more (' + hidden + ' hidden)';
+  }
+
+  /**
+   * Windowing: spacer blocks stand in for the rows outside the window, so the
+   * scrollbar still reflects the whole list while the DOM stays bounded.
+   */
+  function renderWindow(table, rows) {
+    var box = table.parentNode;
+    var height = rowHeightPx();
+    var total = rows.length;
+    var viewport = (box && box.clientHeight) || 420;
+    var visible = Math.max(8, Math.floor(viewport / height));
+    var span = Math.max(WINDOW_MAX, visible + 40);
+    if (span > total) { span = total; }
+
+    var scrollTop = (box && box.scrollTop) || 0;
+    var start = Math.floor(scrollTop / height) - Math.floor((span - visible) / 2);
+    if (start < 0) { start = 0; }
+    if (start + span > total) { start = Math.max(0, total - span); }
+    var end = Math.min(total, start + span);
+    state.windowStart = start;
+    state.windowEnd = end;
+
+    var top = mk('div', 'cut-spacer');
+    top.style.height = (start * height) + 'px';
+    table.appendChild(top);
+
+    var frag = document.createDocumentFragment();
+    rows.slice(start, end).forEach(function (cut) { frag.appendChild(buildCutRow(cut)); });
+    table.appendChild(frag);
+    measureRowHeight(table);
+
+    var bottom = mk('div', 'cut-spacer');
+    bottom.style.height = Math.max(0, (total - end) * height) + 'px';
+    table.appendChild(bottom);
+  }
+
+  /** Re-windows a long table on scroll, at most once per frame. */
+  function onCutScroll() {
+    if (state.visibleRows <= WINDOW_MAX || state.scrollPending) { return; }
+    state.scrollPending = true;
+    var run = function () {
+      state.scrollPending = false;
+      renderTable();
+    };
+    if (typeof window.requestAnimationFrame === 'function') { window.requestAnimationFrame(run); }
+    else { setTimeout(run, 16); }
+  }
+
+  /** Scrolls a windowed table so the row for `index` is inside the window. */
+  function scrollToCut(index) {
+    if (state.visibleRows <= WINDOW_MAX) { return false; }
+    var rows = visibleCuts();
+    var at = -1, i;
+    for (i = 0; i < rows.length; i++) { if (rows[i].index === index) { at = i; break; } }
+    if (at < 0) { return false; }
+    var box = $('cutTable').parentNode;
+    if (!box) { return false; }
+    box.scrollTop = Math.max(0, at * rowHeightPx() - Math.round(rowHeightPx() * 3));
+    renderTable();
+    return true;
   }
 
   /* ── keyboard cursor ─────────────────────────────────────────────────── */
@@ -695,6 +795,10 @@
     state.focused = (index === null || index === undefined) ? null : Number(index);
     renderTable();
     var row = state.focused === null ? null : rowEl(state.focused);
+    // The row may be outside a windowed table; bring the window to it and retry.
+    if (!row && state.focused !== null && scrollToCut(state.focused)) {
+      row = rowEl(state.focused);
+    }
     if (row && typeof row.scrollIntoView === 'function') {
       row.scrollIntoView({ block: 'nearest' });
     }
@@ -741,6 +845,7 @@
     }
     renderTable();
     renderReviewMeta();
+    scrollToCut(cut.index);
     focusCut(cut.index);
     setStatus('Cut #' + cut.index + ' \u00b7 ' + TC.ticksToTimecode(cut.start, fps()), 'ok');
   }
@@ -1417,7 +1522,25 @@
           payload.length + ' to rebuild.', '');
       }
 
-      var chain = Promise.resolve();
+      // Record what this build is about to overwrite before touching anything,
+      // so "Undo last build" has an exact state to go back to.
+      var chain = host.call('beginBuild', {
+        sourceSequenceId: sequenceId,
+        characters: payload.map(function (entry) { return entry.character; }),
+        options: opts,
+        videoTrackIndex: Number($('videoTrackSelect').value || 0)
+      }).then(function (journal) {
+        if (journal && journal.available) {
+          log('Undo recorded: ' + journal.clipCount + ' clip(s) across ' + journal.entries +
+            ' sequence(s) can be restored with "Undo last build".', '');
+        } else if (journal && journal.reason) {
+          log('This build is not undoable in one step: ' + journal.reason, '');
+        }
+        return journal;
+      }, function (err) {
+        log('The build could not be recorded for undo: ' + err.message, 'warn');
+        return null;
+      });
       payload.forEach(function (entry, i) {
         chain = chain.then(function () {
           if (state.cancelRequested) { return; }
@@ -1570,16 +1693,350 @@
     return false;
   }
 
-  function diagnostics() {
+    function diagnostics() {
     var text = diagnosticsText();
-    if (copyText(text)) {
+    // Clipboard first (instant feedback), then a file next to the project so the
+    // report can be attached instead of retyped.
+    var copied = copyText(text);
+    if (copied) {
+      // Reported immediately: the clipboard is the fast path and must not wait
+      // on a host round trip.
       log('Diagnostics copied (' + text.length + ' characters). Paste them into the report.', 'ok');
       setStatus('Diagnostics copied', 'ok');
+    } else {
+      // Same reason, opposite outcome: the report goes into the log now, and the
+      // file write below only adds to it.
+      log('The clipboard is not available here; the diagnostics follow.', 'warn');
+      log(text, '');
+      setStatus('Diagnostics written to the log', 'warn');
+    }
+    host.call('writeDiagnostics', { text: text, fileName: 'SPB-diagnostics.txt' }).then(function (res) {
+      if (!res || !res.path) { throw new Error('the host reported no file path'); }
+      log('Also saved to ' + res.path + ' (' + res.bytes + ' characters, ' + res.where + ' folder).', 'ok');
+      if (copied) { setStatus('Diagnostics copied and saved', 'ok'); }
+      else { setStatus('Diagnostics saved', 'ok'); }
+    }).catch(function (err) {
+      log('The diagnostics file could not be written: ' + err.message, 'warn');
+    });
+  }
+
+  /* ── undo the last build ─────────────────────────────────────────────── */
+  /*
+   * The build captures the sequences it is about to touch first (host:
+   * beginBuild), so a wrong roster can be reverted in one step instead of
+   * through a manual trip to _Previous builds. The journal lives on the
+   * sequence, so the button is still offered after a panel reload.
+   */
+  var buildJournal = null;
+
+  function refreshBuildJournal() {
+    var button = $('btnUndoBuild');
+    if (!button) { return; }
+    var sequenceId = $('seqSelect') ? $('seqSelect').value : '';
+    if (!sequenceId || state.busy) {
+      button.disabled = true;
+      if (!sequenceId) { button.title = 'Choose a Main (Cut) sequence first'; }
       return;
     }
-    log('The clipboard is not available here; the diagnostics follow.', 'warn');
-    log(text, '');
-    setStatus('Diagnostics written to the log', 'warn');
+    host.call('readBuildJournal', { sequenceId: sequenceId }).then(function (res) {
+      buildJournal = res;
+      var ready = !!(res && res.available && res.entries && res.entries.length);
+      button.disabled = !ready;
+      button.title = ready
+        ? 'Undo the last build: restore ' + res.entries.length + ' sequence(s) recorded ' +
+          (res.at ? 'at ' + res.at : 'on this sequence')
+        : ((res && res.reason) || 'No build has been recorded on this sequence');
+    }).catch(function () {
+      buildJournal = null;
+      button.disabled = true;
+    });
+  }
+
+  function undoLastBuild() {
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    if (!buildJournal || !buildJournal.available || !buildJournal.entries.length) {
+      log('There is no recorded build to undo on this sequence.', 'warn');
+      return;
+    }
+    var names = buildJournal.entries.map(function (e) {
+      return e.sequenceName + (e.existed ? ' (restore ' + e.clipCount + ' clip(s))' : ' (remove, it did not exist)');
+    });
+    if (typeof window.confirm === 'function') {
+      var go = window.confirm('Put these sequences back the way they were before the last build?\n\n  \u2022 ' +
+        names.join('\n  \u2022 ') + '\n\nWhat the build inserted is discarded.');
+      if (!go) { log('Undo cancelled: nothing was changed.', 'warn'); return; }
+    }
+
+    setBusy(true);
+    setStatus('Undoing the last build\u2026');
+    setProgress(0.4, 'Undo');
+    host.call('undoBuild', { sourceSequenceId: sequenceId }).then(function (res) {
+      (res.results || []).forEach(function (row) {
+        log('  ' + row.character + ': ' + row.action + (row.clips ? ' (' + row.clips + ' clip(s))' : ''),
+          row.ok ? 'ok' : 'err');
+      });
+      (res.problems || []).forEach(function (p) { log('  ' + p, 'err'); });
+      if (res.ok) {
+        log('Undo complete: ' + res.entries + ' sequence(s) put back.', 'ok');
+        setStatus('Last build undone', 'ok');
+      } else {
+        log('Undo finished with problems; the record was kept so it can be retried.', 'err');
+        setStatus('Undo had problems', 'err');
+      }
+      setProgress(1, '');
+      return refreshSequences();
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Undo failed', 'err');
+      setProgress(0, '');
+    }).then(function () {
+      setBusy(false);
+      refreshBuildJournal();
+    });
+  }
+
+  /* ── batch build across a bin ─────────────────────────────────────────── */
+  /*
+   * A bin of Main (Cut) sequences is built by replaying each sequence's own
+   * `Char:` markers through the single-sequence commands: scan, plan, then one
+   * buildCharacter per character. Nothing here needs a batch-aware host call.
+   */
+  function refreshBins() {
+    var select = $('binSelect');
+    if (!select) { return; }
+    host.call('binSequences', {}).then(function (res) {
+      var previous = select.value;
+      select.innerHTML = '';
+      (res.bins || []).forEach(function (bin) {
+        var option = document.createElement('option');
+        option.value = bin.path;
+        option.textContent = bin.path + ' \u00b7 ' + bin.sequenceCount + ' sequence(s)';
+        select.appendChild(option);
+      });
+      if (!select.options.length) {
+        var empty = document.createElement('option');
+        empty.value = '';
+        empty.textContent = 'No bins in this project yet';
+        select.appendChild(empty);
+      }
+      if (previous) { select.value = previous; }
+    }).catch(function (err) {
+      log('Could not read the project bins: ' + err.message, 'warn');
+    });
+  }
+
+  function batchBuild() {
+    var binPath = $('binSelect').value;
+    if (!binPath) { log('Pick a bin with Main (Cut) sequences to batch build.', 'err'); return; }
+    var vtIndex = Number($('videoTrackSelect').value || 0);
+    var opts = collectOptions();
+    var results = [];
+
+    state.cancelRequested = false;
+    $('btnCancelBuild').hidden = false;
+    $('btnCancelBuild').disabled = false;
+    setBusy(true);
+    setStatus('Reading the bin\u2026');
+    setProgress(0.01, 'Batch');
+
+    host.call('binSequences', { binPath: binPath }).then(function (res) {
+      var seqs = (res.sequences || []).filter(function (s) { return s.clipCount > 0; });
+      if (!seqs.length) {
+        throw new Error('The bin "' + binPath + '" holds no sequence with clips on it.');
+      }
+      log('Batch: ' + seqs.length + ' sequence(s) in "' + binPath +
+        '". Each is built from the Char: markers already on it.', '');
+
+      var chain = Promise.resolve();
+      seqs.forEach(function (seq, i) {
+        chain = chain.then(function () {
+          if (state.cancelRequested) { return null; }
+          setProgress(i / seqs.length, (i + 1) + '/' + seqs.length + ' \u00b7 ' + seq.name);
+          setStatus('Batch: ' + seq.name + '\u2026');
+          return host.call('scanSequence', {
+            sequenceId: seq.sequenceId,
+            mode: 'auto',
+            videoTrackIndex: vtIndex
+          }).then(function (scan) {
+            var cuts = scan.cuts || [];
+            var restored = S.restoreFromMarkers({}, cuts);
+            var plan = S.buildPlan(cuts, restored.assignments);
+            if (!plan.length) {
+              log(seq.name + ': no Char: markers on it; skipped.', 'warn');
+              results.push({ name: seq.name, ok: true, inserted: 0, note: 'no labelled cuts' });
+              return null;
+            }
+            return host.call('beginBuild', {
+              sourceSequenceId: seq.sequenceId,
+              characters: plan.map(function (p) { return p.character; }),
+              options: opts,
+              videoTrackIndex: vtIndex
+            }).then(function (journal) {
+              if (!journal.available && journal.reason) {
+                log('  ' + seq.name + ': undo not available \u2014 ' + journal.reason, 'warn');
+              }
+              var inserted = 0, failed = 0, built = 0;
+              var inner = Promise.resolve();
+              plan.forEach(function (entry) {
+                inner = inner.then(function () {
+                  if (state.cancelRequested) { return null; }
+                  return host.call('buildCharacter', {
+                    sourceSequenceId: seq.sequenceId,
+                    character: entry.character,
+                    cuts: entry.cuts,
+                    options: opts,
+                    videoTrackIndex: vtIndex
+                  }).then(function (r) {
+                    built++;
+                    inserted += r.inserted;
+                    if (!r.verified) { failed++; }
+                    log('  ' + seq.name + ' / ' + r.character + ': ' + r.inserted + '/' +
+                      r.requestedCuts + ' clip(s) \u2192 ' + r.sequenceName,
+                      (r.skipped || !r.verified) ? 'warn' : 'ok');
+                  }, function (err) {
+                    failed++;
+                    log('  ' + seq.name + ' / ' + entry.character + ' failed: ' + err.message, 'err');
+                  }).then(nextFrame);
+                });
+              });
+              return inner.then(function () {
+                results.push({ name: seq.name, ok: failed === 0, built: built, inserted: inserted, failed: failed });
+              });
+            });
+          }, function (err) {
+            results.push({ name: seq.name, ok: false, inserted: 0, error: err.message });
+            log(seq.name + ': scan failed \u2014 ' + err.message, 'err');
+          });
+        });
+      });
+      return chain;
+    }).then(function () {
+      var ok = 0, inserted = 0;
+      results.forEach(function (r) { if (r.ok) { ok++; } inserted += (r.inserted || 0); });
+      log('Batch finished: ' + ok + '/' + results.length + ' sequence(s) built, ' +
+        inserted + ' clip(s) inserted' + (state.cancelRequested ? ' (cancelled)' : '') + '.',
+        ok === results.length ? 'ok' : 'warn');
+      setStatus('Batch finished', ok === results.length ? 'ok' : 'warn');
+      setProgress(1, state.cancelRequested ? 'Cancelled' : 'Done');
+      return refreshSequences().catch(function () { return null; });
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Batch failed', 'err');
+      setProgress(0, '');
+    }).then(function () {
+      $('btnCancelBuild').hidden = true;
+      setBusy(false);
+    });
+  }
+
+  /* ── update check ─────────────────────────────────────────────────────── */
+  /*
+   * One request to the public releases API, cached for a few hours, never
+   * blocking: a failure (offline, rate limit, firewall) is a log line and
+   * nothing else. A pre-release is never offered, so an rc never prompts.
+   */
+  function readUpdateCache() {
+    try {
+      var raw = window.localStorage && window.localStorage.getItem(UPDATE_CACHE_KEY);
+      if (!raw) { return null; }
+      var parsed = JSON.parse(raw);
+      return (parsed && parsed.checkedAt) ? parsed : null;
+    } catch (e) { return null; }
+  }
+
+  function writeUpdateCache(info) {
+    try {
+      if (window.localStorage) { window.localStorage.setItem(UPDATE_CACHE_KEY, JSON.stringify(info)); }
+    } catch (e) { /* storage disabled: the check simply runs again next launch */ }
+  }
+
+  function requestJson(url, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      if (typeof window.XMLHttpRequest !== 'function') {
+        reject(new Error('this host has no XMLHttpRequest'));
+        return;
+      }
+      var xhr = new window.XMLHttpRequest();
+      var done = false;
+      function finish(err, value) {
+        if (done) { return; }
+        done = true;
+        if (err) { reject(err); } else { resolve(value); }
+      }
+      try {
+        xhr.open('GET', url, true);
+        try { xhr.setRequestHeader('Accept', 'application/vnd.github+json'); } catch (e0) { /* CSP */ }
+        xhr.timeout = timeoutMs || 6000;
+        xhr.onload = function () {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try { finish(null, JSON.parse(xhr.responseText)); }
+            catch (e) { finish(new Error('unreadable response')); }
+          } else {
+            finish(new Error('HTTP ' + xhr.status));
+          }
+        };
+        xhr.onerror = function () { finish(new Error('network error')); };
+        xhr.ontimeout = function () { finish(new Error('timed out')); };
+        xhr.send();
+      } catch (e2) {
+        finish(e2);
+      }
+    });
+  }
+
+  function openUrl(url) {
+    if (!url) { return; }
+    try {
+      if (window.cep && window.cep.util && window.cep.util.openURLInDefaultBrowser) {
+        window.cep.util.openURLInDefaultBrowser(url);
+        return;
+      }
+    } catch (e) { /* fall through */ }
+    try { window.open(url, '_blank'); } catch (e2) { log('Open ' + url + ' in a browser.', 'warn'); }
+  }
+
+  function showUpdateBanner(info) {
+    var banner = $('updateBanner');
+    if (!banner) { return; }
+    $('updateText').textContent = 'Version ' + info.version + ' is available (this panel is v' + PANEL_VERSION + ').';
+    banner.setAttribute('data-url', info.url || '');
+    banner.hidden = false;
+  }
+
+  function dismissUpdate() {
+    var cached = readUpdateCache() || {};
+    cached.dismissedVersion = cached.version || '';
+    cached.checkedAt = cached.checkedAt || new Date().getTime();
+    writeUpdateCache(cached);
+    var banner = $('updateBanner');
+    if (banner) { banner.hidden = true; }
+  }
+
+  function checkForUpdate() {
+    var cached = readUpdateCache();
+    var now = new Date().getTime();
+    if (cached && (now - cached.checkedAt) < UPDATE_TTL_MS) {
+      var known = cached.version && S.compareVersions(cached.version, PANEL_VERSION) > 0;
+      if (known && cached.dismissedVersion !== cached.version) { showUpdateBanner(cached); }
+      return Promise.resolve(cached);
+    }
+    return requestJson(UPDATE_URL, 6000).then(function (release) {
+      // A prerelease is for testers: never offer it as an update.
+      var version = (release && release.prerelease) ? '' : String((release && release.tag_name) || '').replace(/^v/i, '');
+      var info = {
+        version: version,
+        url: (release && release.html_url) || '',
+        checkedAt: now,
+        dismissedVersion: (cached && cached.dismissedVersion) || ''
+      };
+      writeUpdateCache(info);
+      if (version && S.compareVersions(version, PANEL_VERSION) > 0) { showUpdateBanner(info); }
+      return info;
+    }).catch(function (err) {
+      log('Update check skipped: ' + err.message, '');
+      return null;
+    });
   }
 
   /* ── project records ─────────────────────────────────────────────────── */
@@ -1726,14 +2183,71 @@
     // tells this write whether a marker was renamed by hand since the last one.
     loadMarkerMemory(sequenceId, prefix).then(function () {
       var memory = cachedMarkerMemory(sequenceId, prefix);
-      return host.call('writeMarkers', {
-        sequenceId: sequenceId,
-        prefix: prefix,
-        mode: 'sync',
-        clearUnassigned: true,
-        markUnlabelled: true,
-        previous: (memory && memory.previous) ? memory.previous : [],
-        cuts: markerPayload()
+      var payload = markerPayload();
+      var total = payload.length;
+      var chunked = total > MARKER_CHUNK;
+      var index = 0;
+      var startedMs = new Date().getTime();
+      var sums = { written: 0, updated: 0, unchanged: 0, cleared: 0, unlabelled: 0, kept: 0, durationMs: 0 };
+      var warnings = [], conflicts = [], failures = [];
+      var last = null;
+
+      function merge(res) {
+        Object.keys(sums).forEach(function (k) { sums[k] += (res[k] || 0); });
+        (res.warnings || []).forEach(function (w) { if (warnings.indexOf(w) < 0) { warnings.push(w); } });
+        (res.conflicts || []).forEach(function (c) { conflicts.push(c); });
+        (res.failures || []).forEach(function (f) { failures.push(f); });
+        return res;
+      }
+
+      // One host call per chunk: ExtendScript cannot be interrupted, but
+      // between calls the panel repaints the progress bar and stays alive.
+      function step() {
+        var chunkArgs = {
+          sequenceId: sequenceId,
+          prefix: prefix,
+          mode: 'sync',
+          clearUnassigned: true,
+          markUnlabelled: true,
+          previous: (memory && memory.previous) ? memory.previous : [],
+          cuts: chunked ? payload.slice(index, index + MARKER_CHUNK) : payload
+        };
+        if (chunked) { chunkArgs.chunk = { start: index, count: MARKER_CHUNK, total: total }; }
+        return host.call('writeMarkers', chunkArgs).then(function (res) {
+          last = merge(res);
+          if (!chunked) { return res; }
+          index = (res.chunk && res.chunk.next !== undefined) ? res.chunk.next : total;
+          setProgress(0.4 + 0.55 * (Math.min(index, total) / Math.max(1, total)),
+            'Writing markers ' + Math.min(index, total) + '/' + total);
+          if (res.chunk && !res.chunk.done) { return nextFrame().then(step); }
+          return res;
+        });
+      }
+
+      return step().then(function (finalRes) {
+        return {
+          sequenceName: finalRes.sequenceName,
+          prefix: finalRes.prefix,
+          written: sums.written,
+          updated: sums.updated,
+          unchanged: sums.unchanged,
+          cleared: sums.cleared,
+          unlabelled: sums.unlabelled,
+          kept: sums.kept,
+          conflicts: conflicts,
+          failures: failures,
+          warnings: warnings,
+          totalMarkers: last ? last.totalMarkers : 0,
+          snapshot: last ? last.snapshot : [],
+          previous: last ? last.previous : [],
+          memorySaved: last ? last.memorySaved : false,
+          memoryTruncated: last ? last.memoryTruncated : { previous: 0, snapshot: 0 },
+          // Host-reported time (what Premiere blocked for), not wall clock.
+          durationMs: sums.durationMs,
+          wallMs: new Date().getTime() - startedMs,
+          chunks: chunked ? Math.ceil(total / MARKER_CHUNK) : 1,
+          requested: total
+        };
       });
     }).then(function (res) {
       log('Markers on "' + res.sequenceName + '": ' + res.written + ' written, ' + res.updated +
@@ -1741,8 +2255,9 @@
         (res.unlabelled || 0) + ' unlabelled · ' + res.totalMarkers + ' marker(s) on the sequence.',
         res.failures.length ? 'warn' : 'ok');
       if (res.durationMs > 1000) {
-        log('  The write took ' + (res.durationMs / 1000).toFixed(1) +
-          's; Premiere blocks the panel for the whole call.', res.durationMs > 5000 ? 'warn' : '');
+        log('  The write took ' + (res.durationMs / 1000).toFixed(1) + 's across ' + res.chunks +
+          ' host call(s), ' + Math.round(res.durationMs / Math.max(1, res.requested)) +
+          ' ms per cut.', res.durationMs > 5000 ? 'warn' : '');
       }
       if (res.kept) {
         log('  ' + res.kept + ' marker(s) were edited by hand since the last write and were left alone.', 'warn');
@@ -2378,6 +2893,16 @@
     on($('btnValidate'), 'click', function () { validate(); });
     on($('btnBuild'), 'click', build);
     on($('btnSelfTest'), 'click', selfTest);
+    on($('btnUndoBuild'), 'click', undoLastBuild);
+    on($('btnBatchBuild'), 'click', batchBuild);
+    on($('btnRefreshBins'), 'click', refreshBins);
+    on($('btnUpdateGet'), 'click', function () {
+      var banner = $('updateBanner');
+      openUrl(banner ? banner.getAttribute('data-url') : '');
+    });
+    on($('btnUpdateDismiss'), 'click', dismissUpdate);
+    var cutsBox = $('cutTable') ? $('cutTable').parentNode : null;
+    if (cutsBox) { cutsBox.addEventListener('scroll', onCutScroll); }
     on($('btnUndo'), 'click', undo);
     on($('btnRedo'), 'click', redo);
 
@@ -2415,6 +2940,7 @@
         setStatus('Sequence changed \u2014 scan it to load its cuts', '');
       }
       loadSequenceRecords($('seqSelect').value);
+      refreshBuildJournal();
     });
     on($('btnForgetMarkers'), 'click', forgetMarkerMemory);
     on($('btnDiagnostics'), 'click', diagnostics);
@@ -2471,7 +2997,12 @@
       $('hostBadge').textContent = 'Premiere Pro \u00b7 hostscript v' + version;
       log('Connected to hostscript v' + version + '.', 'ok');
       if (state.hostVersion !== PANEL_VERSION) { warnVersionSkew(state.hostVersion); }
-      return refreshSequences();
+      return refreshSequences().then(function () {
+        refreshBins();
+        refreshBuildJournal();
+        // Never blocking, never fatal: a failed check is one log line.
+        checkForUpdate();
+      });
     }).catch(function (err) {
       $('hostBadge').textContent = 'Host not connected';
       log(err.message, 'err');

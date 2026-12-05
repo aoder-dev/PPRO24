@@ -2,28 +2,36 @@
 <!--
   Character Scenepack Builder — CEP manifest.
   Premiere Pro 2024 (24.x) loads CEP 11 panels only; UXP panels start at 25.2.
-  Host range is left open above 24 so the same build keeps loading on 25.x while
-  the UXP port in extension/uxp/ is developed.
+
+  Host range: 2024 (24.x) is the version this panel is built and tested for.
+  2025 (25.x) still ships CEP 11, so the same build is allowed to load there and
+  is expected to work, but it has not been exercised. 2022–2023 are outside the
+  range on purpose: nothing in this repo was ever run on those hosts, and an
+  advertised range nobody tested is a promise the project cannot keep.
+  See docs/SMOKE-TEST.md for the field run that moves a host from "expected"
+  to "verified", and docs/ARCHITECTURE.md for the full status table.
 -->
 <ExtensionManifest Version="7.0"
                    ExtensionBundleId="com.scenepack.builder"
-                   ExtensionBundleVersion="1.5.0"
+                   ExtensionBundleVersion="2.0.0"
                    ExtensionBundleName="Character Scenepack Builder"
                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <ExtensionList>
-    <Extension Id="com.scenepack.builder.panel" Version="1.5.0"/>
+    <Extension Id="com.scenepack.builder.panel" Version="2.0.0"/>
   </ExtensionList>
 
   <ExecutionEnvironment>
     <HostList>
-      <!-- PPRO = Premiere Pro. [22.0,99.9] keeps 2022+ working; 24.0 is the target. -->
-      <Host Name="PPRO" Version="[22.0,99.9]"/>
+      <!-- PPRO = Premiere Pro. [24.0,25.99]: 2024 is the target, 2025 is
+           expected to load through CEP 11 but unverified, 2022–2023 unsupported. -->
+      <Host Name="PPRO" Version="[24.0,25.99]"/>
     </HostList>
     <LocaleList>
       <Locale Code="All"/>
     </LocaleList>
     <RequiredRuntimeList>
-      <!-- Premiere Pro 23.x and 24.x ship CEP 11. -->
+      <!-- Premiere Pro 24.x and 25.x ship CEP 11; a host without it never loads
+           this panel, which is the intended behaviour on older releases. -->
       <RequiredRuntime Name="CSXS" Version="11.0"/>
     </RequiredRuntimeList>
   </ExecutionEnvironment>

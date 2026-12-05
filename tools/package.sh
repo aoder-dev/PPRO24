@@ -109,8 +109,30 @@ if command -v unzip >/dev/null 2>&1; then
   fi
 fi
 
+# Publish the checksum next to the archive: the release workflow renders it into
+# the release body, and a user can run `sha256sum -c SHA256SUMS.txt` in the
+# unzip folder to confirm a download is intact.
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA256="$(sha256sum "$ZIP" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA256="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
+else
+  printf 'package: neither sha256sum nor shasum is available; cannot checksum the archive.\n' >&2
+  exit 1
+fi
+
+if ! printf '%s' "$SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+  printf 'package: %s did not produce a SHA-256 digest.\n' "$ZIP" >&2
+  exit 1
+fi
+
+# POSIX two-space format, exactly what `sha256sum -c` reads back.
+printf '%s  %s\n' "$SHA256" "$(basename "$ZIP")" > "$DIST/SHA256SUMS.txt"
+
 COUNT="$(find "$STAGE/$BUNDLE" -type f | wc -l | tr -d ' ')"
 SIZE="$(wc -c < "$ZIP" | tr -d ' ')"
 
 printf 'Packaged %s file(s) · version %s · %s bytes\n' "$COUNT" "$VERSION" "$SIZE"
 printf '  %s\n' "$ZIP"
+printf '  SHA-256 %s\n' "$SHA256"
+printf '  %s\n' "$DIST/SHA256SUMS.txt"

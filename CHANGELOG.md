@@ -6,6 +6,70 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-05
+
+### Added
+
+- **Undo last build.** Before a rebuild touches anything, the clips each target
+  sequence holds (track, position, media range) are recorded in an `SPB build`
+  marker on the Main (Cut). One confirmed action refills the emptied sequences or
+  deletes the ones the build created, then drops the record. Versioned builds are
+  not recorded because they replace nothing; the journal is capped at 800 clips /
+  14,000 characters and says so instead of offering a partial undo.
+- **Batch build across a bin.** Pick a bin, press **Build bin**: every sequence
+  in it is scanned for its own `Char:` markers and built from them, one sequence
+  and one character at a time, with progress and a per-run summary. Unlabelled
+  sequences are skipped and reported.
+- **Update banner.** A cached, non-blocking request to the public releases API
+  offers a newer stable version as a one-line banner with a download button and a
+  per-version dismiss. Pre-releases are never offered.
+- **`SPB-diagnostics.txt`.** Diagnostics writes the report next to the project
+  (desktop, then temp folder, when the project is unsaved) in addition to the
+  clipboard copy, so a bug report can be attached instead of retyped.
+- **Field-verification harness.** The self-test now covers an end-to-end
+  two-clip build, reports an `environment` block (host, project, project path,
+  sequence, track) and keeps its per-call rows; `docs/SMOKE-TEST.md` is a runbook
+  with a copy-paste results template for a physical Premiere 2024 machine.
+- **Optional signed `.zxp`** (`tools/package-zxp.sh`) with a dev self-signed
+  certificate, a production path through `ZXP_CERT`/`ZXP_CERT_PASSWORD`, and a
+  documented `SKIPPED` exit when ZXPSignCmd is not installed.
+- **Windows installer** (`tools/install-cep.ps1`): junction or copy, `-System`,
+  `-Remove`, `-DryRun`, idempotent `PlayerDebugMode` per CEP version.
+- **Pre-release channel.** `vX.Y.Z-rc.N` tags publish a GitHub prerelease and
+  never move the "latest" pointer; `vX.Y.Z` publishes as latest.
+- **Release checksums.** `tools/package.sh` writes `dist/SHA256SUMS.txt`, the
+  release attaches it, and a delimited block in the release body carries the
+  ZIP/ZXP SHA-256 values.
+
+### Changed
+
+- **Marker writes are chunked** (200 cuts per host call) with progress between
+  chunks and the measured cost per cut in the log, so a 1,000+ cut timeline no
+  longer freezes the panel for one long call.
+- **The cut table is windowed above 300 visible cuts:** only the rows around the
+  scroll position are in the DOM, with spacers keeping the scrollbar honest.
+- **Host calls are queued instead of refused.** Two panel features asking for
+  something at the same moment used to produce "Another host command is already
+  running"; the bridge now serialises them.
+- The release workflow is re-runnable: it creates a missing release, updates an
+  existing one in place, uploads with `--clobber`, and edits only the checksum
+  block of the notes, so hand-written release notes survive a re-run.
+- The manifest's host range is now `[24.0,25.99]` (was `[22.0,99.9]`), matching
+  what the project can claim; `docs/ARCHITECTURE.md` and the README carry a
+  verified/expected/unsupported table.
+
+### Fixed
+
+- A chunked marker write reported its first slice as the whole timeline, so the
+  panel stopped after 200 cuts. The panel now sends `chunk.total` and the host
+  reports `done` against it.
+- The host sliced the incoming chunk a second time (it is already the slice), so
+  every chunk after the first wrote markers from the wrong offset.
+- Later chunks recomputed the undo snapshot from the partially written timeline,
+  which would have made "Undo marker write" restore a half-written state.
+- Diagnostics reported its result only after a host round trip, so a failed
+  clipboard produced no fallback message at the moment the user pressed it.
+
 ## [1.5.0] - 2026-12-05
 
 ### Added

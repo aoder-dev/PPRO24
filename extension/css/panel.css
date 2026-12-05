@@ -239,6 +239,14 @@ input[type="number"] { width: 62px; }
 .settings-notice[hidden] { display: none; }
 .notice-actions { display: flex; gap: 4px; flex: 0 0 auto; }
 
+/* Windowed cut table: the spacers stand in for the rows that are not in the
+   DOM, so the scrollbar still measures the whole list. */
+.cut-spacer { width: 100%; flex: 0 0 auto; pointer-events: none; }
+
+/* A newer release is available: informational, never in the way. */
+.notice.update { border-left-color: var(--accent); }
+.notice.update .notice-actions { margin-left: auto; }
+
 /* "Show" button on a log line that points at a cut. */
 .log-jump {
   margin-left: 6px; padding: 0 5px; font: inherit; font-size: 9.5px;

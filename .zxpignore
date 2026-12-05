@@ -1,0 +1,28 @@
+# .zxpignore — what a signed .zxp must NOT contain.
+#
+# ZXPSignCmd itself does not read this file: it signs whatever folder it is
+# given. tools/package-zxp.sh therefore stages extension/ with exactly these
+# exclusions before signing, and tools/package.sh applies the same list to the
+# release ZIP. This file is the readable contract both scripts implement.
+#
+# Keep in sync with tools/package.sh and tools/package-zxp.sh.
+
+# The Chrome DevTools port file. Shipping it would open a debugging port on
+# every user's machine.
+.debug
+
+# The UXP (Premiere 25.x+) adapter skeleton: unverified, and not part of a CEP
+# install.
+uxp/
+
+# OS junk, at any depth.
+.DS_Store
+**/.DS_Store
+Thumbs.db
+**/Thumbs.db
+desktop.ini
+**/desktop.ini
+
+# Only the contents of extension/ can reach a package at all: both scripts stage
+# from that folder alone, so repo-level files (node_modules/, tools/, tests) are
+# out of scope by construction rather than by a rule here.
