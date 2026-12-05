@@ -82,12 +82,15 @@ characters — a re-scan never overwrites in-session edits. That is also why the
 `(unassigned)` placeholder parses to an empty list: it means "this cut was
 deliberately cleared".
 
-### `validateJob` → args `{sourceSequenceId, characters:[{character, cuts:[…]}], options}`
+### `validateJob` → args `{sourceSequenceId, characters:[{character, cuts:[…]}], options, videoTrackIndex}`
 Per-character dry run: `valid`, `failed`, `failures[]`, `warnings[]`,
 `durationTicks`, clamp counters, and the sequence name that would be created.
-Nothing in the project is modified.
+Also `exists` and `existingClips` — whether a sequence of that name is already in
+the target bin and how many clips it holds, which is what the panel's
+"this will empty …" confirmation is built from. Nothing in the project is
+modified (bin lookup uses `spbFindBin`, never `spbEnsureBin`).
 
-### `buildCharacter` → args `{sourceSequenceId, character, cuts:[…], options}`
+### `buildCharacter` → args `{sourceSequenceId, character, cuts:[…], options, videoTrackIndex}`
 ```json
 {"character":"Lilith","sequenceName":"Lilith","sequenceId":"…",
  "binPath":"Character Scenepacks / Lilith","created":true,"reused":false,
@@ -125,6 +128,25 @@ Deletes only the markers whose name starts with the prefix, back to front so the
 collection is not renumbered mid-loop. Returns `found`, `removed`, `refused`,
 `totalMarkers`. `refused > 0` means the host exposes no marker delete API.
 
+### `selfTest` → args `{sequenceId, videoTrackIndex}`
+Creates a throwaway bin and sequence from the first clip of the given (or
+active) sequence, then exercises every DOM call this panel depends on:
+`createBin`, `createNewSequenceFromClips`, `TrackItem.remove` (via
+`spbClearSequence`), `Sequence.setSettings` + verification, `overwriteClip`,
+marker create/name/find/delete, and `ProjectItem.delete`. Finally it deletes both
+items and re-opens the source sequence.
+
+```json
+{"checks":[{"name":"Main (Cut) settings can be applied (Sequence.setSettings)",
+             "ok":true,"detail":"resolution, PAR, fps and audio channels match"}],
+ "support":{"setSettings":true,"clearSequence":true,"markerDelete":true},
+ "passed":10,"failed":0,"allPassed":true,"cleaned":true,"warnings":[]}
+```
+
+It never touches existing project items, and it is the only way to find out which
+of the unverified calls work on a given Premiere build — see
+[SMOKE-TEST.md](SMOKE-TEST.md) for what each failure means.
+
 ### `options`
 ```json
 {
@@ -134,9 +156,11 @@ collection is not renumbered mid-loop. Returns `found`, `removed`, `refused`,
   "existingPolicy":"reuse" | "version",
   "placement":"contiguous" | "timecode",
   "audioMode":"none" | "linked",
-  "handles":{"enabled":true,"frames":6}
+  "handles":{"enabled":true,"frames":6,"sceneSafe":true}
 }
 ```
+`handles.sceneSafe` (default `true`) stops handles at the neighbouring cut; see
+[3.6](#36-scene-safe-handles-spbtrackbounds).
 
 ### Errors
 Every command returns `{"ok":false,"error":"human readable"}`. The panel surfaces
@@ -246,6 +270,32 @@ Consequences worth stating in the UI/docs: master-clip source marks are
 temporarily changed and restored; a failure mid-character leaves the clips
 already inserted (the panel lists it as a failure and the sequence can be
 rebuilt with `reuse`).
+
+### 3.6 Scene-safe handles (`spbTrackBounds`)
+Handles default to the whole media, so a ±N-frame handle can pull in the
+neighbouring shot — the one thing a scenepack must not contain.
+`spbTrackBounds()` walks the source track once and records, per clip, the media
+`outPoint` of the previous clip (`headLimit`) and the media `inPoint` of the next
+clip (`tailLimit`), but only when the two are adjacent on the timeline (≤1 frame
+apart) and come from the same media. `spbPlan` then clamps `inPoint - handles`
+and `outPoint + handles` to those limits, and reports the count as
+`sceneClamps = sceneHead + sceneTail`.
+
+`handles.sceneSafe = false` restores the old media-only clamping. Bounds are
+matched to cuts by start time, so marker-detected cuts that do not begin exactly
+on a clip start keep the old behaviour.
+
+### 3.7 Session persistence and undo
+Settings live in `localStorage` under `scenepack.builder.settings.v1`;
+assignments live under `scenepack.builder.session.v1` as
+`{version, sessions: {[sequenceId]: {fingerprint, savedAt, assignments}}}`,
+capped at six sequences (oldest pruned by `savedAt`).
+
+The fingerprint is frame rate + cut count + a hash of every cut start, so a
+re-cut sequence is never restored onto the wrong edit. On scan the merge order
+is: the panel's previous in-memory remap (lowest) → markers → saved session
+(highest). Undo/redo is a 40-step stack of assignment snapshots held in the
+panel; roster edits (`Add`/`remove character`) are not part of it.
 
 ## 4. Why one host call per character
 

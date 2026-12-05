@@ -25,6 +25,8 @@
     source: null,          // scan summary for the current Main (Cut) sequence
     cuts: [],
     scanMode: '',
+    fingerprint: '',       // identifies the scanned cut list for session restore
+    cancelRequested: false,
     assignments: {},       // cutIndex -> [character, ...]
     selected: {},          // cutIndex -> true
     rowLimit: ROW_PAGE,
@@ -69,7 +71,7 @@
 
   var BUSY_IDS = ['btnScan', 'btnBuild', 'btnValidate', 'btnRefreshSeqs', 'btnUseActive',
     'btnImport', 'btnExportJson', 'btnExportCsv', 'btnSelectAll', 'btnSelectNone', 'btnInvert',
-    'btnWriteMarkers', 'btnClearMarkers'];
+    'btnWriteMarkers', 'btnClearMarkers', 'btnSelfTest', 'btnUndo', 'btnRedo'];
 
   function setBusy(busy) {
     state.busy = busy;
@@ -77,6 +79,7 @@
       var el = $(id);
       if (el) { el.disabled = busy; }
     });
+    updateHistoryButtons();
   }
 
   /* ── theme ───────────────────────────────────────────────────────────── */
@@ -127,11 +130,15 @@
     $('handlesEnabled').checked = settings.handlesEnabled === true;
     $('handleFrames').value = String(settings.handleFrames == null ? 6 : settings.handleFrames);
     $('handleFrames').disabled = settings.handlesEnabled !== true;
+    $('handlesSceneSafe').checked = settings.handlesSceneSafe !== false;
+    $('handlesSceneSafe').disabled = settings.handlesEnabled !== true;
     $('detectMode').value = settings.detectMode || 'auto';
     $('markerPrefix').value = settings.markerPrefix || 'Char: ';
     (settings.placement === 'timecode' ? $('placementTimecode') : $('placementContiguous')).checked = true;
     $('handleNote').textContent = settings.handlesEnabled
-      ? 'Handles are clamped to the source media bounds (head clamp at 0, tail clamp at the media end).'
+      ? (settings.handlesSceneSafe === false
+        ? 'Handles stop at the media bounds only: they may include frames from the neighbouring shot.'
+        : 'Handles stop at the media bounds and at the neighbouring cut, so no frames from the next shot are used.')
       : 'Handles are off: cuts are inserted exactly as detected on V1.';
   }
 
@@ -143,7 +150,11 @@
       existingPolicy: $('existingPolicy').value,
       placement: $('placementTimecode').checked ? 'timecode' : 'contiguous',
       audioMode: $('audioMode').value,
-      handles: { enabled: $('handlesEnabled').checked, frames: Number($('handleFrames').value) || 0 }
+      handles: {
+        enabled: $('handlesEnabled').checked,
+        frames: Number($('handleFrames').value) || 0,
+        sceneSafe: $('handlesSceneSafe').checked
+      }
     };
   }
 
@@ -157,6 +168,7 @@
     settings.audioMode = opts.audioMode;
     settings.handlesEnabled = opts.handles.enabled;
     settings.handleFrames = opts.handles.frames;
+    settings.handlesSceneSafe = opts.handles.sceneSafe;
     settings.detectMode = $('detectMode').value;
     settings.videoTrackIndex = Number($('videoTrackSelect').value || 0);
     settings.markerPrefix = $('markerPrefix').value;
@@ -252,6 +264,23 @@
       var remapped = remapAssignments(previousCuts, previousAssignments, res.cuts, res.sequence.fps);
       var restored = S.restoreFromMarkers(remapped, res.cuts);
       state.assignments = restored.assignments;
+      state.fingerprint = S.fingerprintCuts(res.cuts, res.sequence.fps);
+      history.past.length = 0;
+      history.future.length = 0;
+
+      // The panel's own last session wins over markers (markers may be stale).
+      var session = S.loadSession(sequenceId, state.fingerprint);
+      var fromSession = 0;
+      if (session) {
+        Object.keys(session.assignments).forEach(function (key) {
+          state.assignments[key] = session.assignments[key].slice();
+          fromSession++;
+        });
+      }
+      if (fromSession) {
+        log('Restored ' + fromSession + ' cut assignment(s) from the last panel session on this sequence.', 'ok');
+      }
+      updateHistoryButtons();
       state.selected = {};
       state.rowLimit = ROW_PAGE;
       settings.sourceSequenceId = sequenceId;
@@ -356,7 +385,8 @@
     more.textContent = 'Show more (' + hidden + ' hidden)';
   }
 
-  function setAssignments(index, names) {
+  function setAssignments(index, names, noHistory) {
+    if (!noHistory) { pushHistory('assign cut #' + index); }
     if (names && names.length) { state.assignments[index] = names; }
     else { delete state.assignments[index]; }
     renderTable();
@@ -386,6 +416,8 @@
     var targets = selectedIndexes();
     if (!targets.length) { targets = visibleCuts().map(function (c) { return c.index; }); }
     if (!targets.length) { log('No cuts match the current filter.', 'warn'); return; }
+
+    pushHistory(add ? 'bulk assign ' + names.join(', ') : 'bulk unassign');
 
     targets.forEach(function (index) {
       var next = add ? (state.assignments[index] || []).slice() : [];
@@ -469,6 +501,7 @@
   }
 
   function removeCharacter(name) {
+    pushHistory('remove character ' + name);
     settings.characters = settings.characters.filter(function (n) { return !sameName(n, name); });
     Object.keys(state.assignments).forEach(function (index) {
       var next = (state.assignments[index] || []).filter(function (n) { return !sameName(n, name); });
@@ -519,6 +552,67 @@
     renderRoster();
     renderPatternPreview();
     updateCounts();
+    persistAssignments();
+  }
+
+  /* ── session persistence (assignments survive closing the panel) ─────── */
+  function persistAssignments() {
+    if (!state.fingerprint) { return; }
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { return; }
+    S.saveSession(sequenceId, state.fingerprint, state.assignments);
+  }
+
+  /* ── undo / redo ─────────────────────────────────────────────────────── */
+  var history = { past: [], future: [], limit: 40 };
+
+  function cloneAssignments(map) {
+    var out = {};
+    Object.keys(map || {}).forEach(function (key) { out[key] = (map[key] || []).slice(); });
+    return out;
+  }
+
+  function pushHistory(label) {
+    history.past.push({ assignments: cloneAssignments(state.assignments), label: label || 'edit' });
+    if (history.past.length > history.limit) { history.past.shift(); }
+    history.future.length = 0;
+    updateHistoryButtons();
+  }
+
+  function updateHistoryButtons() {
+    var undoBtn = $('btnUndo'), redoBtn = $('btnRedo');
+    if (undoBtn) {
+      undoBtn.disabled = state.busy || !history.past.length;
+      undoBtn.title = history.past.length
+        ? 'Undo ' + history.past[history.past.length - 1].label + ' (Ctrl/Cmd+Z)'
+        : 'Nothing to undo';
+    }
+    if (redoBtn) {
+      redoBtn.disabled = state.busy || !history.future.length;
+      redoBtn.title = history.future.length ? 'Redo (Ctrl/Cmd+Shift+Z)' : 'Nothing to redo';
+    }
+  }
+
+  function applyHistoryEntry(entry) {
+    state.assignments = cloneAssignments(entry.assignments);
+    renderAll();
+    log('Undo/redo: ' + entry.label + '.', '');
+  }
+
+  function undo() {
+    if (state.busy || !history.past.length) { return; }
+    var entry = history.past.pop();
+    history.future.push({ assignments: cloneAssignments(state.assignments), label: entry.label });
+    applyHistoryEntry(entry);
+    updateHistoryButtons();
+  }
+
+  function redo() {
+    if (state.busy || !history.future.length) { return; }
+    var entry = history.future.pop();
+    history.past.push({ assignments: cloneAssignments(state.assignments), label: entry.label });
+    applyHistoryEntry(entry);
+    updateHistoryButtons();
   }
 
   /* ── validate / build ────────────────────────────────────────────────── */
@@ -590,6 +684,11 @@
     var inserted = 0;
     var skipped = 0;
     var built = 0;
+    var aborted = false;
+
+    state.cancelRequested = false;
+    $('btnCancelBuild').hidden = false;
+    $('btnCancelBuild').disabled = false;
 
     setBusy(true);
     setStatus('Validating plan\u2026');
@@ -598,23 +697,50 @@
     host.call('validateJob', {
       sourceSequenceId: sequenceId,
       characters: payload,
-      options: opts
+      options: opts,
+      videoTrackIndex: Number($('videoTrackSelect').value || 0)
     }).then(function (validation) {
       logValidation(validation);
       var viable = validation.characters.filter(function (c) { return c.valid > 0; });
       if (!viable.length) {
         throw new Error('No cut in the plan can be inserted (every source clip failed validation).');
       }
+
+      // "Reuse & rebuild" empties existing sequences: say so before doing it.
+      var destructive = opts.existingPolicy === 'reuse'
+        ? validation.characters.filter(function (c) { return c.exists; })
+        : [];
+      if (destructive.length) {
+        var lines = destructive.map(function (c) {
+          return '  \u2022 ' + c.sequenceName + ' \u2014 ' + c.existingClips + ' clip(s)';
+        });
+        var go = true;
+        if (typeof window.confirm === 'function') {
+          go = window.confirm('Reuse & rebuild will empty these sequences, then rebuild them:\n\n' +
+            lines.join('\n') + '\n\nContinue?');
+        }
+        if (!go) {
+          aborted = true;
+          log('Build cancelled at the confirmation: nothing was changed.', 'warn');
+          setStatus('Build cancelled', 'warn');
+          setProgress(0, '');
+          setBusy(false);
+          return null;
+        }
+      }
+
       var chain = Promise.resolve();
       payload.forEach(function (entry, i) {
         chain = chain.then(function () {
+          if (state.cancelRequested) { return; }
           setProgress(i / total, 'Building ' + entry.character + ' (' + (i + 1) + '/' + total + ')');
           setStatus('Building ' + entry.character + '\u2026');
           return host.call('buildCharacter', {
             sourceSequenceId: sequenceId,
             character: entry.character,
             cuts: entry.cuts,
-            options: opts
+            options: opts,
+            videoTrackIndex: Number($('videoTrackSelect').value || 0)
           }).then(function (res) {
             inserted += res.inserted;
             skipped += res.skipped;
@@ -632,6 +758,16 @@
       });
       return chain;
     }).then(function () {
+      $('btnCancelBuild').hidden = true;
+      if (aborted) { return; }
+      if (state.cancelRequested) {
+        setProgress(0, 'Cancelled');
+        setStatus('Cancelled after ' + built + ' of ' + total + ' character(s)', 'warn');
+        log('Build cancelled: ' + built + '/' + total + ' character(s) built, ' + inserted +
+          ' clip(s) inserted. Already-built sequences were kept.', 'warn');
+        setBusy(false);
+        return;
+      }
       setProgress(1, 'Done');
       if (built) {
         setStatus('Built ' + built + ' sequence(s), inserted ' + inserted + ' clip(s).', 'ok');
@@ -641,11 +777,40 @@
       }
       setBusy(false);
     }).catch(function (err) {
+      $('btnCancelBuild').hidden = true;
       log(err.message, 'err');
       setStatus('Build failed', 'err');
       setProgress(0, '');
       setBusy(false);
     });
+  }
+
+  /* ── self-test ───────────────────────────────────────────────────────── */
+  function selfTest() {
+    var sequenceId = $('seqSelect').value;
+    setBusy(true);
+    setStatus('Running self-test\u2026');
+    setProgress(0.3, 'Self-test');
+    host.call('selfTest', {
+      sequenceId: sequenceId,
+      videoTrackIndex: Number($('videoTrackSelect').value || 0)
+    }).then(function (res) {
+      log('Self-test on Premiere ' + (res.app || '?') + ': ' + res.passed + ' passed, ' +
+        res.failed + ' failed.', res.failed ? 'err' : 'ok');
+      (res.checks || []).forEach(function (c) {
+        log((c.ok ? '  \u2713 ' : '  \u2717 ') + c.name + (c.detail ? ' \u2014 ' + c.detail : ''), c.ok ? '' : 'err');
+      });
+      (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
+      setStatus(res.allPassed ? 'Self-test passed' : res.failed + ' self-test check(s) failed',
+        res.allPassed ? 'ok' : 'err');
+      setProgress(1, '');
+      // A failed sequence refresh must not turn a passing self-test red.
+      return refreshSequences().catch(function () { return null; });
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Self-test failed', 'err');
+      setProgress(0, '');
+    }).then(function () { setBusy(false); });
   }
 
   /* ── marker write-back ───────────────────────────────────────────────── */
@@ -876,6 +1041,7 @@
       return (best && bestDelta <= frame) ? best : null;
     }
 
+    pushHistory('import');
     var imported = {};
     var applied = 0;
     var unmatched = 0;
@@ -1035,10 +1201,20 @@
     });
 
     ['rootBinName', 'namePattern', 'perCharBin', 'existingPolicy', 'audioMode',
-      'handlesEnabled', 'handleFrames', 'detectMode'].forEach(function (id) {
+      'handlesEnabled', 'handleFrames', 'handlesSceneSafe', 'detectMode'].forEach(function (id) {
       on($(id), (id === 'handlesEnabled' || id === 'perCharBin' || id === 'namePattern' ||
         id === 'rootBinName' || id === 'handleFrames') ? 'input' : 'change', function () {
-        if (id === 'handlesEnabled') { $('handleFrames').disabled = !$('handlesEnabled').checked; }
+        if (id === 'handlesEnabled') {
+          $('handleFrames').disabled = !$('handlesEnabled').checked;
+          $('handlesSceneSafe').disabled = !$('handlesEnabled').checked;
+        }
+        if (id === 'handlesEnabled' || id === 'handlesSceneSafe') {
+          $('handleNote').textContent = !$('handlesEnabled').checked
+            ? 'Handles are off: cuts are inserted exactly as detected on V1.'
+            : ($('handlesSceneSafe').checked
+              ? 'Handles stop at the media bounds and at the neighbouring cut: no frames from the next shot.'
+              : 'Handles stop at the media bounds only: they may include frames from the neighbouring shot.');
+        }
         persist();
         renderPatternPreview();
       });
@@ -1051,6 +1227,28 @@
 
     on($('btnValidate'), 'click', function () { validate(); });
     on($('btnBuild'), 'click', build);
+    on($('btnSelfTest'), 'click', selfTest);
+    on($('btnUndo'), 'click', undo);
+    on($('btnRedo'), 'click', redo);
+
+    on($('btnCancelBuild'), 'click', function () {
+      if (!state.busy) { return; }
+      state.cancelRequested = true;
+      $('btnCancelBuild').disabled = true;
+      setStatus('Cancelling after the current character\u2026', 'warn');
+      log('Cancelling: the character being built finishes first (ExtendScript cannot be interrupted mid-call).', 'warn');
+    });
+
+    document.addEventListener('keydown', function (ev) {
+      var mod = ev.metaKey || ev.ctrlKey;
+      if (!mod) { return; }
+      var key = String(ev.key || '').toLowerCase();
+      if (key !== 'z') { return; }
+      var tag = ev.target && ev.target.tagName ? ev.target.tagName : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') { return; }
+      ev.preventDefault();
+      if (ev.shiftKey) { redo(); } else { undo(); }
+    });
     on($('btnWriteMarkers'), 'click', writeMarkers);
     on($('btnClearMarkers'), 'click', clearMarkers);
     on($('btnExportJson'), 'click', exportJson);
@@ -1068,6 +1266,7 @@
     syncInputs();
     wireEvents();
     renderAll();
+    updateHistoryButtons();
     setStatus('Ready');
     setProgress(0, '');
 

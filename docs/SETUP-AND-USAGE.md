@@ -47,7 +47,7 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
 
 1. Open a project and a sequence.
 2. **Window ▸ Extensions ▸ Character Scenepack Builder**.
-3. The header should read `Premiere Pro · hostscript v1.1.0`. If it says
+3. The header should read `Premiere Pro · hostscript v1.2.0`. If it says
    `Host not connected`, see §7.
 4. Remote debugging (optional): with the panel open, browse
    `http://localhost:8092` in Chrome/Edge. Console snippets:
@@ -55,6 +55,14 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
    SPBHost.evalScript('$._scenepack.invoke("ping","{}")')
    await SPBHost.call('getSequences', {})
    ```
+
+### First run on a new machine: press Self-test
+
+Click **Self-test** in the panel header. It builds a throwaway bin + sequence
+from the first clip of the chosen sequence, checks the DOM calls this panel
+needs, deletes both again and re-opens your sequence — your project is not
+modified. The log shows one line per call; [SMOKE-TEST.md](SMOKE-TEST.md) explains
+what a failure means and which fallback kicks in.
 
 ## 4. Prepare the Main (Cut) sequence
 
@@ -100,8 +108,10 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
 4. **④ Assembly** —
    - *Contiguous scenepack* (default): back-to-back, zero gaps, Main (Cut) order.
    - *Original Main (Cut) timecode*: same positions as the source timeline.
-   - *Frame handles*: ±N frames, clamped to the media; head clamps at frame 0,
-     tail clamps at the media end, unknown media length ⇒ tail handles skipped.
+   - *Frame handles*: ±N frames, clamped to the media (head at frame 0, tail at
+     the media end; unknown media length ⇒ tail handles skipped) **and** stopped
+     at the neighbouring cut while *Keep handles inside the shot* is ticked
+     (default), so a handle never contains frames from the next shot.
    - *Audio*: video-only (clean scenepack) or video + linked audio.
 5. **Validate plan** — read-only: per character `valid/requested`, target
    sequence name, duration, clamp warnings and skipped cuts.
@@ -110,6 +120,14 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
 7. Premiere opens each new sequence as it is built. Finished sequences land in
    the bins you configured; the log ends with
    `Finished: 42 clip(s) inserted, 0 skipped.`
+
+While the build runs, **Cancel** stops it at the next character boundary and
+keeps whatever was already built. If *Reuse & rebuild* is about to empty existing
+sequences, a confirmation lists them with their clip counts first.
+
+Assignments are saved as you go (per sequence and cut list), so closing the panel
+and reopening it keeps the labelling; **Undo**/**Redo** (`Ctrl/Cmd+Z`,
+`Ctrl/Cmd+Shift+Z`) cover assign, bulk, unassign, character removal and import.
 
 ### Rebuilds
 

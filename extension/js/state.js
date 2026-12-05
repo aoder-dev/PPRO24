@@ -6,6 +6,7 @@
   'use strict';
 
   var STORAGE_KEY = 'scenepack.builder.settings.v1';
+  var SESSION_KEY = 'scenepack.builder.session.v1';
   var ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\u0000-\u001f]/g;
 
   function defaults() {
@@ -20,6 +21,7 @@
       audioMode: 'none',
       handlesEnabled: false,
       handleFrames: 6,
+      handlesSceneSafe: true,
       // Scanning
       detectMode: 'auto',
       videoTrackIndex: 0,
@@ -54,6 +56,97 @@
     try {
       if (global.localStorage) global.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
     } catch (e) { /* quota / disabled storage: settings are simply not persisted */ }
+  }
+
+  /** Small 32-bit string hash, used to recognise the same edit after a reload. */
+  function hashString(text) {
+    var s = String(text || ''), h = 5381, i;
+    for (i = 0; i < s.length; i++) { h = ((h * 33) ^ s.charCodeAt(i)) >>> 0; }
+    return h.toString(36);
+  }
+
+  /**
+   * Identifies the cut list a labelling belongs to: frame rate, cut count and
+   * every cut start. A re-cut sequence produces a different fingerprint, so a
+   * stale session is never applied to the wrong edit.
+   */
+  function fingerprintCuts(cuts, fps) {
+    var starts = (cuts || []).map(function (cut) { return Math.round(Number(cut.start) || 0); });
+    return String(Math.round((Number(fps) || 0) * 1000)) + '|' + starts.length + '|' + hashString(starts.join(','));
+  }
+
+  var SESSION_LIMIT = 6;
+
+  /** All saved sessions, keyed by sequence id (never throws). */
+  function readSessions() {
+    try {
+      var raw = global.localStorage && global.localStorage.getItem(SESSION_KEY);
+      if (!raw) return {};
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return {};
+      if (!parsed.sessions || typeof parsed.sessions !== 'object') return {};
+      return parsed.sessions;
+    } catch (e) { return {}; }
+  }
+
+  /** Keeps the newest SESSION_LIMIT sequences; ISO timestamps sort as text. */
+  function pruneSessions(sessions) {
+    var ids = Object.keys(sessions);
+    if (ids.length <= SESSION_LIMIT) return sessions;
+    ids.sort(function (a, b) {
+      var sa = (sessions[a] && sessions[a].savedAt) ? sessions[a].savedAt : '';
+      var sb = (sessions[b] && sessions[b].savedAt) ? sessions[b].savedAt : '';
+      return sa < sb ? -1 : (sa > sb ? 1 : 0);
+    });
+    while (ids.length > SESSION_LIMIT) { delete sessions[ids.shift()]; }
+    return sessions;
+  }
+
+  /** Assignments survive closing the panel, per sequence + cut fingerprint. */
+  function saveSession(sequenceId, fingerprint, assignments) {
+    try {
+      if (!global.localStorage) return false;
+      var id = String(sequenceId || '');
+      if (!id) return false;
+      var sessions = readSessions();
+      sessions[id] = {
+        fingerprint: String(fingerprint || ''),
+        savedAt: new Date().toISOString(),
+        assignments: assignments || {}
+      };
+      pruneSessions(sessions);
+      global.localStorage.setItem(SESSION_KEY, JSON.stringify({ version: 1, sessions: sessions }));
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function loadSession(sequenceId, fingerprint) {
+    try {
+      var saved = readSessions()[String(sequenceId || '')];
+      if (!saved || !saved.assignments) return null;
+      if (String(saved.fingerprint) !== String(fingerprint)) return null;
+      var out = {};
+      Object.keys(saved.assignments).forEach(function (key) {
+        var list = saved.assignments[key];
+        if (!Array.isArray(list)) return;
+        var clean = list.filter(function (n) { return typeof n === 'string' && n !== ''; });
+        if (clean.length) out[key] = clean;
+      });
+      return { assignments: out, savedAt: saved.savedAt || '' };
+    } catch (e) { return null; }
+  }
+
+  function clearSession(sequenceId) {
+    try {
+      if (!global.localStorage) return;
+      if (sequenceId === undefined) {
+        global.localStorage.removeItem(SESSION_KEY);
+        return;
+      }
+      var sessions = readSessions();
+      delete sessions[String(sequenceId)];
+      global.localStorage.setItem(SESSION_KEY, JSON.stringify({ version: 1, sessions: sessions }));
+    } catch (e) { /* storage disabled */ }
   }
 
   function sanitizeName(name) {
@@ -151,6 +244,11 @@
 
   global.SPBState = {
     STORAGE_KEY: STORAGE_KEY,
+    SESSION_KEY: SESSION_KEY,
+    fingerprintCuts: fingerprintCuts,
+    saveSession: saveSession,
+    loadSession: loadSession,
+    clearSession: clearSession,
     defaults: defaults,
     load: load,
     save: save,

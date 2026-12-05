@@ -74,20 +74,28 @@ function makeMedia(name, mediaPath, nodeId, frames) {
   return item;
 }
 
-function makeBin(name, nodeId) {
+function makeBin(name, nodeId, parentList) {
   const children = [];
-  return {
+  const bin = {
     nodeId,
     name,
     _children: children,
     children: collection(children),
     createBin(childName) {
-      const child = makeBin(childName, 'bin-' + childName + '-' + children.length);
+      const child = makeBin(childName, 'bin-' + childName + '-' + children.length, children);
       children.push(child);
       return child;
     },
-    getMediaPath() { return ''; }
+    getMediaPath() { return ''; },
+    delete() {
+      if (parentList) {
+        const at = parentList.indexOf(bin);
+        if (at >= 0) parentList.splice(at, 1);
+      }
+      return true;
+    }
   };
+  return bin;
 }
 
 function makeSettings(width, height, fps, channels) {
@@ -227,6 +235,15 @@ function makeProject() {
       item._out = savedOut;
       if (bin && bin._children) bin._children.push(sequence.projectItem);
       sequences.push(sequence);
+      sequence.projectItem.delete = function () {
+        const at = sequences.indexOf(sequence);
+        if (at >= 0) sequences.splice(at, 1);
+        if (bin && bin._children) {
+          const bt = bin._children.indexOf(sequence.projectItem);
+          if (bt >= 0) bin._children.splice(bt, 1);
+        }
+        return true;
+      };
       return sequence;
     },
     createNewSequence(name, id) {
@@ -378,7 +395,7 @@ console.log('\nHost helpers');
   ok('answers ping', () => {
     const res = invoke(ctx, 'ping');
     assert.strictEqual(res.ok, true);
-    assert.strictEqual(res.data.version, '1.1.0');
+    assert.strictEqual(res.data.version, '1.2.0');
     assert.strictEqual(res.data.projectOpen, true);
   });
 }
@@ -785,6 +802,32 @@ console.log('\nPanel modules (timecode.js, state.js)');
     assert.deepStrictEqual(Array.from(res.assignments[1]), ['Lilith']);
     assert.deepStrictEqual(Object.keys(res.assignments), ['1']);
   });
+  ok('fingerprints the cut list so a stale session is not reused', () => {
+    const a = S.fingerprintCuts([{ start: 0 }, { start: 100 }], 24);
+    assert.strictEqual(a, S.fingerprintCuts([{ start: 0 }, { start: 100 }], 24));
+    assert.notStrictEqual(a, S.fingerprintCuts([{ start: 0 }, { start: 101 }], 24));
+    assert.notStrictEqual(a, S.fingerprintCuts([{ start: 0 }, { start: 100 }], 25));
+    assert.notStrictEqual(a, S.fingerprintCuts([{ start: 0 }], 24));
+  });
+  ok('round-trips an assignment session and rejects a mismatch', () => {
+    S.saveSession('seq-1', 'fp', { 1: ['Lilith'], 2: ['Lilith', 'Cinderella'], 3: [] });
+    const hit = S.loadSession('seq-1', 'fp');
+    assert.deepStrictEqual(Array.from(hit.assignments[2]), ['Lilith', 'Cinderella']);
+    assert.strictEqual(hit.assignments[3], undefined);
+    assert.strictEqual(S.loadSession('seq-1', 'other'), null);
+    assert.strictEqual(S.loadSession('seq-2', 'fp'), null);
+    S.saveSession('seq-1', 'fp', {});
+    assert.deepStrictEqual(Object.keys(S.loadSession('seq-1', 'fp').assignments), []);
+  });
+  ok('keeps a session per sequence instead of overwriting', () => {
+    S.saveSession('seq-A', 'fpA', { 1: ['Lilith'] });
+    S.saveSession('seq-B', 'fpB', { 1: ['Cinderella'] });
+    assert.deepStrictEqual(Array.from(S.loadSession('seq-A', 'fpA').assignments[1]), ['Lilith']);
+    assert.deepStrictEqual(Array.from(S.loadSession('seq-B', 'fpB').assignments[1]), ['Cinderella']);
+    S.clearSession('seq-A');
+    assert.strictEqual(S.loadSession('seq-A', 'fpA'), null);
+    assert.deepStrictEqual(Array.from(S.loadSession('seq-B', 'fpB').assignments[1]), ['Cinderella']);
+  });
 }
 
 /* ── 11. CEP shim ────────────────────────────────────────────────────── */
@@ -970,6 +1013,101 @@ console.log('\nMarker read-back');
     assert.strictEqual(out.data.markers.found, 0);
     assert.strictEqual(out.data.markers.applied, 0);
     assert.strictEqual(out.data.cuts[0].markerCharacters, undefined);
+  });
+}
+
+/* ── 14. self-test and safety rails ──────────────────────────────────── */
+console.log('\nSelf-test and safety rails');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+
+  const res = invoke(ctx, 'selfTest', { sequenceId: 'src', videoTrackIndex: 0 });
+  ok('self-test passes every check against a working host', () => {
+    assert.strictEqual(res.ok, true, res.error);
+    const failures = res.data.checks.filter((c) => !c.ok).map((c) => c.name + ': ' + c.detail);
+    assert.strictEqual(res.data.failed, 0, failures.join(' | '));
+    assert.strictEqual(res.data.allPassed, true);
+    assert.ok(res.data.passed >= 6, 'only ' + res.data.passed + ' checks ran');
+  });
+  ok('self-test deletes the bin and sequence it created', () => {
+    assert.strictEqual(res.data.cleaned, true);
+    assert.deepStrictEqual(Array.from(project.rootItem._children, (b) => b.name), ['STEPS.mov']);
+    assert.ok(!project.sequences.some((s) => s.name === 'SPB Self Test'));
+    assert.strictEqual(project.activeSequence.sequenceID, 'src');
+  });
+  ok('self-test reports a missing sequence instead of throwing', () => {
+    const bad = invoke(ctx, 'selfTest', { sequenceId: 'nope' });
+    assert.strictEqual(bad.ok, true);
+    assert.strictEqual(bad.data.allPassed, false);
+    assert.match(bad.data.checks.find((c) => !c.ok).detail, /No sequence/);
+  });
+}
+
+/* ── 15. scene-safe handles and rebuild preview ─────────────────────── */
+console.log('\nScene-safe handles');
+{
+  // Two cuts that are contiguous on the timeline AND in the media, so a
+  // 10-frame handle would otherwise reach into the neighbouring shot.
+  const project = makeProject();
+  buildSourceSequence(project, {
+    clips: [
+      { start: 0, frames: 17, in: 0, out: 17, audio: false },
+      { start: f(17), frames: 18, in: 17, out: 35, audio: false }
+    ]
+  });
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const base = {
+    rootBinName: 'Character Scenepacks', perCharBin: false, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none'
+  };
+
+  const safe = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Safe', cuts,
+    options: Object.assign({}, base, { handles: { enabled: true, frames: 10, sceneSafe: true } })
+  });
+  ok('stops handles at the neighbouring cut', () => {
+    assert.strictEqual(safe.ok, true, safe.error);
+    const sequence = project.sequences.find((s) => s.sequenceID === safe.data.sequenceId);
+    const clips = sequence.videoTracks[0]._clips;
+    assert.deepStrictEqual(clips.map((c) => c._insertedIn), [0, f(17)]);
+    assert.deepStrictEqual(clips.map((c) => c._insertedOut), [f(17), f(45)]);
+    assert.strictEqual(safe.data.sceneClamps, 2);
+    assert.match(safe.data.warnings.join(' '), /stopped at the shot boundary/);
+  });
+
+  const unsafe = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Unsafe', cuts,
+    options: Object.assign({}, base, { handles: { enabled: true, frames: 10, sceneSafe: false } })
+  });
+  ok('sceneSafe:false keeps the old media-only clamp', () => {
+    assert.strictEqual(unsafe.ok, true, unsafe.error);
+    const sequence = project.sequences.find((s) => s.sequenceID === unsafe.data.sequenceId);
+    const clips = sequence.videoTracks[0]._clips;
+    assert.deepStrictEqual(clips.map((c) => c._insertedIn), [0, f(7)]);
+    assert.deepStrictEqual(clips.map((c) => c._insertedOut), [f(27), f(45)]);
+    assert.strictEqual(unsafe.data.sceneClamps, 0);
+  });
+
+  ok('validation reports what a rebuild would empty', () => {
+    const before = invoke(ctx, 'validateJob', {
+      sourceSequenceId: 'src', characters: [{ character: 'Later', cuts }], options: base, videoTrackIndex: 0
+    });
+    assert.strictEqual(before.data.characters[0].exists, false);
+    assert.strictEqual(before.data.characters[0].existingClips, 0);
+
+    invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Later', cuts,
+      options: Object.assign({}, base, { handles: { enabled: false, frames: 0 } })
+    });
+    const after = invoke(ctx, 'validateJob', {
+      sourceSequenceId: 'src', characters: [{ character: 'Later', cuts }], options: base, videoTrackIndex: 0
+    });
+    assert.strictEqual(after.data.characters[0].exists, true);
+    assert.strictEqual(after.data.characters[0].existingClips, 2);
+    assert.strictEqual(after.data.characters[0].exists && before.data.characters[0].exists, false);
   });
 }
 

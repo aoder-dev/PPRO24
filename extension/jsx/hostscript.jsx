@@ -16,6 +16,7 @@
  *      buildCharacter    -> one character: bin + sequence + contiguous inserts
  *      writeMarkers      -> sync assignments to sequence markers on the Main (Cut)
  *      clearMarkers      -> remove only the markers written under a prefix
+ *      selfTest          -> create a throwaway bin/sequence, verify the DOM, delete it
  *
  *  Everything is deliberately stateless apart from two caches (media items and
  *  media durations); the panel may abort the job at any character boundary.
@@ -25,7 +26,7 @@
  * ============================================================================
  */
 
-var SPB_VERSION = '1.1.0';
+var SPB_VERSION = '1.2.0';
 var SPB_TPS = 254016000000;   // Premiere's ticks per second
 var SPB_MEDIA = {};           // nodeId -> ProjectItem (live references)
 var SPB_DURATIONS = {};       // nodeId -> media duration in ticks
@@ -699,7 +700,10 @@ function spbNormalizeOptions(raw) {
         audioMode: o.audioMode === 'linked' ? 'linked' : 'none',
         handles: {
             enabled: handles.enabled === true,
-            frames: Math.max(0, Math.min(120, Math.round(spbNum(handles.frames))))
+            frames: Math.max(0, Math.min(120, Math.round(spbNum(handles.frames)))),
+            // Handles stop at the neighbouring cut instead of pulling frames
+            // from the shot next door. On unless explicitly turned off.
+            sceneSafe: handles.sceneSafe !== false
         }
     };
 }
@@ -775,6 +779,35 @@ function spbFindChildSequence(bin, name) {
         if (seq) { return seq; }
     }
     return null;
+}
+
+/** Lookup-only bin search: never creates anything (validateJob must be read-only). */
+function spbFindBin(parent, name) {
+    var label = spbSanitizeName(name);
+    var children = null, i;
+    if (!parent || !label) { return null; }
+    try { children = parent.children; } catch (e) { return null; }
+    if (!children) { return null; }
+    for (i = 0; i < children.numItems; i++) {
+        if (spbIsBin(children[i]) && spbItemName(children[i]) === label) { return children[i]; }
+    }
+    return null;
+}
+
+function spbCountClips(sequence) {
+    var n = 0, t, clips;
+    if (!sequence) { return 0; }
+    try {
+        for (t = 0; t < sequence.videoTracks.numTracks; t++) {
+            clips = sequence.videoTracks[t].clips;
+            n += clips ? clips.numItems : 0;
+        }
+        for (t = 0; t < sequence.audioTracks.numTracks; t++) {
+            clips = sequence.audioTracks[t].clips;
+            n += clips ? clips.numItems : 0;
+        }
+    } catch (e) { return n; }
+    return n;
 }
 
 function spbNextAvailableName(bin, base) {
@@ -892,6 +925,63 @@ function spbObtainSequence(bin, seqName, sourceSequence, referenceItem, opts, wa
 /* ---------------------------------------------------------------------------
  * Planning: handles, clamping, insert positions
  * ------------------------------------------------------------------------- */
+
+/**
+ * Where a clip sits relative to its neighbours on the Main (Cut), so handles
+ * can be stopped at the shot boundary. headLimit/tailLimit are 0 when there is
+ * no adjacent cut from the same media (nothing to respect).
+ */
+function spbTrackBounds(sequence, trackIndex, info) {
+    var rows = [], out = [], track = null, clips = null, frame, i, clip, item;
+    var start, end, inP, outP, prev, next;
+    try { track = sequence.videoTracks[trackIndex]; } catch (e) { return out; }
+    if (!track) { return out; }
+    try { clips = track.clips; } catch (e2) { return out; }
+    if (!clips) { return out; }
+    frame = spbFrameTicks(info.fps);
+
+    for (i = 0; i < clips.numItems; i++) {
+        clip = clips[i];
+        try { start = spbTicks(clip.start); end = spbTicks(clip.end); } catch (e3) { continue; }
+        if (!(end > start)) { continue; }
+        item = null;
+        try { item = clip.projectItem; } catch (e4) { item = null; }
+        if (!item) { continue; }
+        try { inP = spbTicks(clip.inPoint); } catch (e5) { inP = 0; }
+        try { outP = spbTicks(clip.outPoint); } catch (e6) { outP = 0; }
+        if (outP <= inP) { outP = inP + (end - start); }
+        rows.push({
+            start: start,
+            end: end,
+            inPoint: inP,
+            outPoint: outP,
+            mediaId: spbItemNodeId(item)
+        });
+    }
+    rows.sort(function (a, b) { return a.start - b.start; });
+
+    for (i = 0; i < rows.length; i++) {
+        prev = i > 0 ? rows[i - 1] : null;
+        next = (i + 1 < rows.length) ? rows[i + 1] : null;
+        out.push({
+            start: rows[i].start,
+            headLimit: (prev && prev.mediaId === rows[i].mediaId &&
+                Math.abs(prev.end - rows[i].start) <= frame) ? prev.outPoint : 0,
+            tailLimit: (next && next.mediaId === rows[i].mediaId &&
+                Math.abs(next.start - rows[i].end) <= frame) ? next.inPoint : 0
+        });
+    }
+    return out;
+}
+
+function spbBoundsFor(bounds, startTicks, frame) {
+    var tol = Math.max(1, Math.round(frame / 2)), i;
+    for (i = 0; i < bounds.length; i++) {
+        if (Math.abs(bounds[i].start - startTicks) <= tol) { return bounds[i]; }
+    }
+    return null;
+}
+
 function spbPlan(args, info) {
     var opts = spbNormalizeOptions(args.options);
     var cuts = args.cuts || [];
@@ -899,6 +989,8 @@ function spbPlan(args, info) {
     var handleTicks = opts.handles.enabled
         ? Math.round((spbNum(opts.handles.frames) / info.fps) * SPB_TPS)
         : 0;
+    var bounds = args.bounds || [];
+    var sceneSafe = opts.handles.enabled && opts.handles.sceneSafe && bounds.length > 0;
 
     var steps = [];
     var failures = [];
@@ -906,8 +998,10 @@ function spbPlan(args, info) {
     var cursor = 0;
     var headClamps = 0;
     var tailClamps = 0;
+    var sceneHead = 0;
+    var sceneTail = 0;
     var unknownTail = 0;
-    var i, cut, item, rawIn, rawOut, inT, outT, dur, mediaDur, mediaEnd, insertAt;
+    var i, cut, item, rawIn, rawOut, inT, outT, dur, mediaDur, mediaEnd, insertAt, near;
 
     for (i = 0; i < cuts.length; i++) {
         cut = cuts[i];
@@ -926,7 +1020,13 @@ function spbPlan(args, info) {
             continue;
         }
 
+        near = sceneSafe ? spbBoundsFor(bounds, spbTicks(cut.start), frame) : null;
+
         inT = rawIn - handleTicks;
+        if (near && near.headLimit > 0 && inT < near.headLimit) {
+            inT = near.headLimit;
+            sceneHead++;
+        }
         if (inT < 0) {
             inT = 0;
             if (handleTicks > 0) { headClamps++; }
@@ -946,9 +1046,19 @@ function spbPlan(args, info) {
             }
         }
 
+        // Scene-safe tail: never borrow frames from the next shot.
+        if (near && near.tailLimit > 0 && outT > near.tailLimit) {
+            outT = (near.tailLimit > rawOut) ? near.tailLimit : rawOut;
+            sceneTail++;
+        }
+
         inT = spbSnapFloor(inT, frame);
         outT = spbSnapCeil(outT, frame);
         if (mediaEnd > 0 && outT > mediaEnd) { outT = spbSnapFloor(mediaEnd, frame); }
+        if (near && near.tailLimit > 0 && outT > near.tailLimit) {
+            outT = spbSnapFloor(near.tailLimit, frame);
+            if (outT < rawOut) { outT = rawOut; }
+        }
 
         dur = outT - inT;
         if (dur <= 0) {
@@ -975,6 +1085,10 @@ function spbPlan(args, info) {
 
     if (headClamps) { warnings.push(headClamps + ' cut(s) had handles clamped at the start of their media.'); }
     if (tailClamps) { warnings.push(tailClamps + ' cut(s) had handles clamped at the end of their media.'); }
+    if (sceneHead || sceneTail) {
+        warnings.push('Handles were stopped at the shot boundary on ' + (sceneHead + sceneTail) +
+            ' side(s): no frames from the neighbouring cut were included.');
+    }
     if (unknownTail) { warnings.push(unknownTail + ' cut(s) had no readable media length; tail handles were skipped.'); }
 
     return {
@@ -983,6 +1097,8 @@ function spbPlan(args, info) {
         warnings: warnings,
         headClamps: headClamps,
         tailClamps: tailClamps,
+        sceneHead: sceneHead,
+        sceneTail: sceneTail,
         unknownTail: unknownTail,
         options: opts,
         totalTicks: cursor
@@ -1470,15 +1586,28 @@ function spbApiValidateJob(args) {
     spbWarmMediaRegistry(source);
 
     var chars = args.characters || [];
-    var out = [], total = 0, i, plan, dur, j;
+    var out = [], total = 0, i, plan, dur, j, character, seqName, targetBin, existingSeq;
+    var trackIndex = Math.max(0, Math.round(spbNum(args.videoTrackIndex)));
+    var bounds = (opts.handles.enabled && opts.handles.sceneSafe)
+        ? spbTrackBounds(source, trackIndex, info) : [];
 
     for (i = 0; i < chars.length; i++) {
-        plan = spbPlan({ cuts: chars[i].cuts || [], options: args.options }, info);
+        character = spbSanitizeName(chars[i].character) || 'Character';
+        plan = spbPlan({ cuts: chars[i].cuts || [], options: args.options, bounds: bounds }, info);
         dur = 0;
         for (j = 0; j < plan.steps.length; j++) { dur += plan.steps[j].duration; }
         total += dur;
+
+        // Where the build would land, and whether that would clear something.
+        seqName = spbFormatName(opts.namePattern, character, info.name, 1);
+        targetBin = spbFindBin(app.project.rootItem, opts.rootBinName);
+        if (targetBin && opts.perCharBin) {
+            targetBin = spbFindBin(targetBin, spbSanitizeName(character) || 'Character');
+        }
+        existingSeq = targetBin ? spbFindChildSequence(targetBin, seqName) : null;
+
         out.push({
-            character: spbSanitizeName(chars[i].character) || 'Character',
+            character: character,
             requested: (chars[i].cuts || []).length,
             valid: plan.steps.length,
             failed: plan.failures.length,
@@ -1487,8 +1616,11 @@ function spbApiValidateJob(args) {
             durationTicks: dur,
             headClamps: plan.headClamps,
             tailClamps: plan.tailClamps,
+            sceneClamps: plan.sceneHead + plan.sceneTail,
             unknownTail: plan.unknownTail,
-            sequenceName: spbFormatName(opts.namePattern, chars[i].character, info.name, 1)
+            sequenceName: seqName,
+            exists: !!existingSeq,
+            existingClips: existingSeq ? spbCountClips(existingSeq) : 0
         });
     }
 
@@ -1510,7 +1642,10 @@ function spbApiBuildCharacter(args) {
     var character = spbSanitizeName(args.character) || 'Character';
     spbWarmMediaRegistry(source);
 
-    var plan = spbPlan(args, info);
+    var trackIndex = Math.max(0, Math.round(spbNum(args.videoTrackIndex)));
+    var bounds = (opts.handles.enabled && opts.handles.sceneSafe)
+        ? spbTrackBounds(source, trackIndex, info) : [];
+    var plan = spbPlan({ cuts: args.cuts || [], options: args.options, bounds: bounds }, info);
     if (!plan.steps.length) {
         throw new Error('Nothing to insert for "' + character + '": ' +
             (plan.failures.length ? plan.failures[0].reason : 'no cuts were supplied.'));
@@ -1585,9 +1720,168 @@ function spbApiBuildCharacter(args) {
         warnings: plan.warnings,
         headClamps: plan.headClamps,
         tailClamps: plan.tailClamps,
+        sceneClamps: plan.sceneHead + plan.sceneTail,
         unknownTail: plan.unknownTail,
         durationTicks: sequenceEnd
     };
+}
+
+/* ---------------------------------------------------------------------------
+ * Self-test: prove the host DOM paths on a real install, then clean up
+ * ---------------------------------------------------------------------------
+ * Creates a throwaway bin + sequence from the first clip of the given (or
+ * active) sequence, exercises the calls this panel depends on, deletes both and
+ * re-opens the source sequence. Nothing the user owns is modified.
+ */
+function spbApiSelfTest(args) {
+    spbEnsureProject();
+    var report = { checks: [], warnings: [], support: {}, passed: 0, failed: 0, allPassed: false, cleaned: false };
+    var source = null, info = null, bin = null, sequence = null, refItem = null;
+    var trackIndex = Math.max(0, Math.round(spbNum(args.videoTrackIndex)));
+    var i;
+
+    function check(name, fn) {
+        var row = { name: name, ok: false, detail: '' };
+        try {
+            var detail = fn();
+            row.ok = true;
+            if (detail !== undefined && detail !== null) { row.detail = String(detail); }
+        } catch (e) {
+            row.detail = spbMsg(e);
+        }
+        report.checks.push(row);
+        return row.ok;
+    }
+
+    check('project is open', function () {
+        return (app.project.name ? String(app.project.name) : 'untitled project');
+    });
+
+    if (check('a Main (Cut) sequence is available', function () {
+        source = spbResolveSequence(args.sequenceId);
+        if (!source) { throw new Error('No sequence: open one in the Timeline or pick one in the panel first.'); }
+        info = spbDescribeSequence(source);
+        return info.name + ' · ' + info.fps + ' fps · V' + (trackIndex + 1);
+    }) && check('that sequence has a clip to test with', function () {
+        var track = null;
+        try { track = source.videoTracks[trackIndex]; } catch (e) { track = null; }
+        if (!track || track.clips.numItems === 0) {
+            throw new Error('V' + (trackIndex + 1) + ' is empty; put one clip on it and run the self-test again.');
+        }
+        refItem = track.clips[0].projectItem;
+        if (!refItem) { throw new Error('The first clip has no project item.'); }
+        return spbItemName(refItem);
+    }) && check('a temporary bin can be created', function () {
+        bin = app.project.rootItem.createBin('SPB Self Test ' + new Date().getTime());
+        if (!bin) { throw new Error('createBin returned nothing.'); }
+        return spbItemName(bin);
+    }) && check('a sequence can be created from that clip', function () {
+        sequence = app.project.createNewSequenceFromClips('SPB Self Test', [refItem], bin);
+        if (!sequence || sequence === 0) { throw new Error('createNewSequenceFromClips returned nothing.'); }
+        return sequence.name;
+    })) {
+        check('the new sequence can be emptied (TrackItem.remove)', function () {
+            var cleared = spbClearSequence(sequence);
+            report.support.clearSequence = cleared >= 0;
+            if (cleared < 0) {
+                throw new Error('TrackItem.remove() was refused: "Reuse & rebuild" cannot clear an existing sequence.');
+            }
+            return cleared + ' clip(s) removed';
+        });
+
+        check('Main (Cut) settings can be applied (Sequence.setSettings)', function () {
+            try {
+                sequence.setSettings(source.getSettings());
+                report.support.setSettings = true;
+            } catch (e) {
+                report.support.setSettings = false;
+                throw new Error('setSettings failed: ' + spbMsg(e) + ' (the media-derived settings would be kept)');
+            }
+            var cmp = spbCompareSettings(source, sequence);
+            if (cmp.mismatches.length) { throw new Error(cmp.mismatches.join('; ')); }
+            return 'resolution, PAR, fps and audio channels match the Main (Cut)';
+        });
+
+        check('a clip range can be inserted on V1 (overwriteClip)', function () {
+            var track = null;
+            try { track = sequence.videoTracks[0]; } catch (e) { track = null; }
+            if (!track) { throw new Error('The test sequence has no video track.'); }
+            var before = track.clips ? track.clips.numItems : 0;
+            var rec = spbCaptureMarks(refItem);
+            try {
+                var outTicks = spbTicks(refItem.getOutPoint());
+                var wanted = spbFrameTicks(info.fps) * 10;
+                refItem.setInPoint(0, 4);
+                refItem.setOutPoint(outTicks > 0 ? Math.min(wanted, outTicks) : wanted, 4);
+                if (track.overwriteClip(refItem, 0) === false) { throw new Error('overwriteClip returned false.'); }
+            } finally {
+                spbRestoreMarks(refItem, rec);
+            }
+            var after = track.clips ? track.clips.numItems : 0;
+            if (after !== before + 1) { throw new Error('V1 went from ' + before + ' to ' + after + ' clip(s).'); }
+            return 'V1 now holds ' + after + ' clip(s)';
+        });
+
+        check('a sequence marker can be created, found and deleted', function () {
+            var markers = sequence.markers;
+            var marker = markers.createMarker(0);
+            if (!marker) { throw new Error('createMarker returned nothing.'); }
+            try { marker.name = 'SPB self test'; } catch (e) { /* name is best effort */ }
+            var found = spbFindOwnMarker(markers, 0, 10, 'SPB ') !== null;
+            var removed = spbDeleteMarker(markers, marker);
+            report.support.markerDelete = removed;
+            if (!found) { throw new Error('The marker was created but not found by name/position.'); }
+            if (!removed) { throw new Error('No marker delete API: stale labels would be renamed instead of removed.'); }
+            return 'create, name, find and delete all work';
+        });
+    }
+
+    check('the self-test cleans up after itself', function () {
+        var problems = [];
+        // Premiere may have opened the new sequence; close it by re-opening the
+        // source, otherwise deleting an active sequence can be refused.
+        if (source) {
+            try { app.project.openSequence(String(source.sequenceID)); } catch (e0) { /* best effort */ }
+        }
+        if (sequence) {
+            try {
+                if (!sequence.projectItem || typeof sequence.projectItem.delete !== 'function') {
+                    throw new Error('no ProjectItem.delete()');
+                }
+                sequence.projectItem.delete();
+            } catch (e1) { problems.push('sequence: ' + spbMsg(e1)); }
+        }
+        if (bin) {
+            try {
+                if (typeof bin.delete !== 'function') { throw new Error('no ProjectItem.delete() on bins'); }
+                bin.delete();
+            } catch (e2) { problems.push('bin: ' + spbMsg(e2)); }
+        }
+        if (problems.length) {
+            throw new Error(problems.join('; ') + ' — remove "SPB Self Test" from the project by hand if it is still there.');
+        }
+        if (!sequence && !bin) { return 'nothing was created, so nothing had to be removed'; }
+        report.cleaned = true;
+        return 'temporary bin and sequence removed';
+    });
+
+    if (source) {
+        try { app.project.openSequence(String(source.sequenceID)); } catch (e3) { /* cosmetic */ }
+    }
+
+    for (i = 0; i < report.checks.length; i++) {
+        if (report.checks[i].ok) { report.passed++; } else { report.failed++; }
+    }
+    report.allPassed = report.failed === 0;
+    report.app = (typeof app !== 'undefined' && app.version) ? String(app.version) : '';
+    report.project = (app.project && app.project.name) ? String(app.project.name) : '';
+    if (report.support.clearSequence === false) {
+        report.warnings.push('TrackItem.remove() is not available: "Reuse & rebuild" would fall back to a versioned copy.');
+    }
+    if (report.support.markerDelete === false) {
+        report.warnings.push('Marker deletion is not available: Clear would rename markers instead of removing them.');
+    }
+    return report;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1611,6 +1905,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'buildCharacter') { data = spbApiBuildCharacter(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }
+        else if (command === 'selfTest') { data = spbApiSelfTest(args); }
         else { throw new Error('Unknown command "' + command + '".'); }
         return SPB_JSON.stringify({ ok: true, data: data });
     } catch (err) {

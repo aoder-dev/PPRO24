@@ -14,6 +14,7 @@
       <h1>Character Scenepacks</h1>
       <span class="sub" id="hostBadge">Premiere Pro —</span>
     </div>
+    <button class="btn ghost sm" id="btnSelfTest" title="Create a throwaway bin and sequence, check the Premiere calls this panel needs, then delete them">Self-test</button>
     <button class="btn ghost sm" id="btnReloadHost" title="Re-evaluate hostscript.jsx">&#8635;</button>
   </header>
 
@@ -65,6 +66,8 @@
         <button class="btn xs" id="btnSelectAll">Select all</button>
         <button class="btn xs" id="btnSelectNone">Clear</button>
         <button class="btn xs" id="btnInvert">Invert</button>
+        <button class="btn xs" id="btnUndo" title="Nothing to undo" disabled>Undo</button>
+        <button class="btn xs" id="btnRedo" title="Nothing to redo" disabled>Redo</button>
         <span class="spacer"></span>
         <button class="btn xs" id="btnExportJson" title="Export character assignments as JSON">Export JSON</button>
         <button class="btn xs" id="btnExportCsv" title="Export character assignments as CSV">CSV</button>
@@ -159,6 +162,10 @@
           <span>Frames &plusmn;</span>
           <input id="handleFrames" type="number" min="0" max="120" step="1" value="6"/>
         </label>
+        <label class="check" title="Stop handles at the neighbouring cut so no frames from the next shot are included">
+          <input id="handlesSceneSafe" type="checkbox" checked/>
+          <span>Keep handles inside the shot</span>
+        </label>
         <label class="field grow">
           <span>Audio</span>
           <select id="audioMode">
@@ -180,6 +187,7 @@
     </div>
     <div class="foot-actions">
       <button class="btn" id="btnValidate">Validate plan</button>
+      <button class="btn" id="btnCancelBuild" hidden>Cancel</button>
       <button class="btn primary grow" id="btnBuild">Build scenepacks</button>
     </div>
     <details class="log">

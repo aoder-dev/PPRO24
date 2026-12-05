@@ -6,7 +6,7 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 
 ```
 ┌───────────────────────────────────────────────────────────┐
-│ Character Scenepacks                          ↻ (reload) │  header
+│ Character Scenepacks               [Self-test] ↻ (reload) │  header
 │ Premiere Pro · hostscript v1.0.0                          │
 ├───────────────────────────────────────────────────────────┤
 │ ① MAIN (CUT) SOURCE                                       │
@@ -16,7 +16,7 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 ├───────────────────────────────────────────────────────────┤
 │ ② CUTS & CHARACTERS                          148 cuts · … │
 │ [Filter by clip name or #index______]  [All cuts ▾]       │
-│ [Select all][Clear][Invert]      [Export JSON][CSV][Import]│
+│ [Select all][Clear][Invert][Undo][Redo]  [Export JSON][CSV][Import]│
 │ [Char: ] [Write markers][Clear]   markers on Main (Cut)   │
 │ [Character name (bulk assign to selection) ▾] [Assign][–] │
 │ ┌───────────────────────────────────────────────────────┐ │
@@ -40,12 +40,13 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 │      Back-to-back clips, zero gaps, Main (Cut) order.     │
 │ ○ Original Main (Cut) timecode                            │
 │      Clips sit at their source positions; gaps preserved.  │
-│ ☐ Frame handles   Frames ±[6]  Audio [Video only ▾]       │
+│ ☐ Frame handles  Frames ±[6]  ☑ Keep handles inside shot   │
+│ Audio [Video only ▾]                                      │
 │ Handles are clamped to the source media bounds.           │
 ├───────────────────────────────────────────────────────────┤
 │ ▓▓▓▓▓▓▓░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ │ progress
 │ Building Cinderella (3/3)         12 cuts · assigned · …  │
-│ [Validate plan]            [ Build scenepacks ]           │
+│ [Validate plan]   [Cancel]      [ Build scenepacks ]      │
 │ ▸ Activity log                                            │
 └───────────────────────────────────────────────────────────┘
 ```
@@ -61,8 +62,10 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 | Table row | checkbox, index, in→out TC, clip name, character chips | Click a row to select; chip `×` removes one character from that cut; `*` after the name means a marker segment was shortened to the clip. |
 | Markers row | prefix field, **Write markers**, **Clear** | `Write markers` syncs one sequence marker per assigned cut onto the Main (Cut) — `prefix + characters` — so the labelling survives in the project. `Clear` deletes only markers with that prefix; markers from other tools are untouched. The same prefix is used by **Scan cuts** to restore characters from markers, so changing it starts a separate, parallel set of markers. |
 | ③ Naming | root bin, per-character bin, pattern, policy, preview, roster | Preview line renders the exact bin path + sequence name the host will create. Roster chips show how many cuts each character owns. |
-| ④ Assembly | placement radios, handles toggle + frames, audio mode | Handles input is disabled while handles are off; help text explains the clamp rule. |
-| Footer | progress bar, status, progress text, Validate, Build, log | Log keeps the last 300 lines, colour-coded `ok / warn / err`. |
+| ④ Assembly | placement radios, handles toggle + frames, scene-safe toggle, audio mode | Handles and the scene-safe toggle are disabled while handles are off; the note under the row explains the active clamp rule. |
+| Header | host badge, Self-test, reload | Self-test builds and deletes a throwaway bin + sequence and logs one line per DOM call; see [SMOKE-TEST.md](SMOKE-TEST.md). |
+| Footer | progress bar, status, progress text, Validate, Cancel, Build, log | **Cancel** appears only while a build runs and stops it at the next character boundary (ExtendScript cannot be interrupted mid-call). Log keeps the last 300 lines, colour-coded `ok / warn / err`. |
+| Undo/redo | two buttons in ② plus `Ctrl/Cmd+Z` / `Ctrl+Shift+Z` | Covers assign, bulk, unassign, remove-character and import; disabled while a build runs. Roster additions are outside the history. |
 
 ## States
 
@@ -74,6 +77,9 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 | Filter hides everything | Table body empty, "Show more" hidden; bulk assign warns "No cuts match the current filter." |
 | Busy | Scan/Build/Validate/Refresh/Import/Export disabled; progress bar moves per character. |
 | Build finished | Status `Built N sequence(s), inserted M clip(s).` ; per character a log line `Lilith: 18/18 clip(s) → Character Scenepacks / Lilith / Lilith (1:24) [reused]`. |
+| Rebuild would empty a sequence | A native confirm lists `Lilith — 42 clip(s)` per target before anything is cleared; declining logs "nothing was changed". |
+| Cancelling | Status `Cancelling after the current character…`, then `Cancelled after 2 of 5 character(s)`; finished sequences are kept. |
+| Self-test failed | Status `N self-test check(s) failed`, each failing call in `err` with Premiere's message. |
 | Partial failure | Same line in `warn`, plus `cut #7: Insert failed: …` in `err`. |
 
 ## Keyboard

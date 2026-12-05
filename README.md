@@ -39,7 +39,11 @@ and a clearly-marked adapter skeleton for the 25.x+ port; see
    Main (Cut) resolution / frame rate / PAR / audio layout, then insert the cuts
    **back-to-back with zero gaps** in Main (Cut) order, optionally with clamped
    frame handles, or at their **original Main (Cut) timecode**.
-5. **Mark back, read back** — writes each cut's characters back onto the Main
+5. **Guarded** — assignments survive closing the panel (per sequence + cut
+   fingerprint), assign/bulk/unassign/import are undoable, a rebuild that would
+   empty existing sequences asks first, a long build can be cancelled between
+   characters, and handles can be kept inside their own shot.
+6. **Mark back, read back** — writes each cut's characters back onto the Main
    (Cut) as a sequence marker (`Char: Lilith, Cinderella`) at the cut start, with
    the in→out range and source clip in the comments. Re-running syncs the markers
    in place instead of duplicating them, and a cut you unassign loses its marker.
@@ -68,6 +72,7 @@ docs/
   ARCHITECTURE.md                layers, data contracts, algorithms, limits
   UI-LAYOUT.md                   wireframe + component/state inventory
   SETUP-AND-USAGE.md             install, run, walkthrough, troubleshooting
+  SMOKE-TEST.md                  self-test runbook for a real Premiere session
   ASSIGNMENTS-FORMAT.md          JSON / CSV schemas for pre-labelling
 tools/
   install-cep.sh                 link/copy the panel into the CEP extensions folder
@@ -88,17 +93,22 @@ Character Scenepack Builder**. Full steps:
 
 ## Verified vs. not verified
 
-- Verified in this repo (`tools/check.sh`): every panel file parses; the
+- Verified in this repo (`tools/check.sh`): 73 assertions. Every panel file
+  parses; the
   ExtendScript host runs against a stubbed Premiere DOM — JSON shim round-trips,
   clip and marker scanning, handle clamping, contiguous/timecode insert
   positions, mark capture/restore, bin/sequence naming and reuse, marker
   write-back and read-back (create / rename in place / clear / prefix isolation /
-  parse back onto cuts / orphan reporting) and the `ok/error` protocol.
+  parse back onto cuts / orphan reporting), scene-safe handle clamping, the
+  rebuild preview (`exists` / `existingClips`), the self-test's full create →
+  verify → delete cycle, session persistence and the `ok/error` protocol.
 - **Not** verified: behaviour inside a real Premiere Pro 2024 session (no host
-  available here). `Sequence.setSettings`, `createNewSequenceFromClips`,
-  `TrackItem.remove` and the `getOutPoint()` media-length assumption are the
-  places to watch; each is guarded by try/catch with a documented fallback, and
-  the build reports any setting mismatch back to the panel.
+  available here). Instead of guessing, the panel ships a **Self-test** button
+  that creates a throwaway bin + sequence, exercises `setSettings`,
+  `createNewSequenceFromClips`, `TrackItem.remove`, `overwriteClip` and marker
+  create/delete on your install, deletes everything again and reports pass/fail
+  per call. See [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md). Each of those calls also
+  has a documented fallback, and the build reports any setting mismatch.
 
 ## Design decisions worth knowing
 
