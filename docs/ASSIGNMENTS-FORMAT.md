@@ -4,6 +4,11 @@ Two files are supported by **Export JSON / CSV** and **Import** in card ②.
 Both are designed so you can label cuts in a spreadsheet (or with a script)
 before opening Premiere, then import and build.
 
+The separate **XML** button is not an assignment format: it asks Premiere for a
+Final Cut Pro 7 XML of the Main (Cut) sequence (`Sequence.exportAsFinalCutProXML`)
+so the whole edit can be opened in Resolve/FCP. Assignments can also live in the
+project itself as markers — see [Markers as an assignment store](#markers-as-an-assignment-store).
+
 ## JSON
 
 ```json
@@ -22,9 +27,11 @@ before opening Premiere, then import and build.
     "perCharBin": true,
     "namePattern": "{character}",
     "existingPolicy": "reuse",
+    "keepPreviousBuild": false,
+    "incrementalRebuild": false,
     "placement": "contiguous",
     "audioMode": "none",
-    "handles": { "enabled": false, "frames": 6 }
+    "handles": { "enabled": false, "frames": 6, "sceneSafe": true }
   },
   "characters": ["Cinderella", "Lilith", "Priscilla"],
   "cuts": [
@@ -57,8 +64,9 @@ Only `cuts[]` matters on import; everything else is documentation for humans.
 | `index` | fallback | 1-based cut index from the last scan |
 | `startTicks` | preferred | exact tick position; matched with ±1 frame tolerance |
 | `start_tc` | alternative | `HH:MM:SS:FF` or `HH:MM:SS;FF` (drop-frame) |
-| `characters` | ✔ | array, or a string with `|`, `,` or `;` separators |
+| `characters` | ✔ | array, or a string with `|`, `,` or `;` separators. Present but empty removes the cut's characters |
 | `characters_list` / `character` | alternative key names | accepted for round-tripping other tools |
+| `endTicks` / `end_tc` / `clipName` | ignored on import | written for humans and diffing |
 
 A minimal hand-written file is equally valid:
 
@@ -85,28 +93,66 @@ index,start_tc,end_tc,start_ticks,clip_name,characters
 ```
 
 - `characters` uses `|` inside the cell so the CSV stays comma-safe; `,` and `;`
-  are also split on import.
+  are also split on import. A blank `characters` cell clears that cut on import.
 - Quoted cells are handled (`"STEPS, take 2"`), and a UTF-8 BOM is stripped.
 - Column order does not matter on import — headers are matched case-insensitively
   (`index` / `cut_index`, `start_ticks` / `startTicks`, `start_tc`).
 - A spreadsheet edit that changes row order is fine: rows are matched to the
-  current scan by tick position first, then by index.
+  current scan by tick position first, then by index. Deleting rows is also
+  safe: only the cuts still in the file are touched.
 
 ## Matching rules on import
 
 ```
 for each row:
-    ticks = startTicks || timecodeToTicks(start_tc)
-    if ticks > 0            → match the scanned cut whose start is within ±1 frame
+    ticks = startTicks (0 is a valid first cut) or timecodeToTicks(start_tc)
+    if ticks present        → match the scanned cut whose start is within ±1 frame
     else                    → match by index
     no match                → counted as "matched no scanned cut" and skipped
 ```
 
-Import **replaces** the current assignment map (it does not merge), and adds the
-characters it finds to the roster. Scan the Main (Cut) sequence first — the
-import needs the scan to resolve tick positions, and the log tells you if rows
-were dropped. If *no* row matches the current scan (for example the file belongs
-to a different sequence), the existing assignments are left untouched.
+Rows the file **names** win; cuts it does not mention keep their current
+characters. That makes a single-character sheet safe to import — it no longer
+wipes everyone else's work. A row whose character field is present but empty
+(`"characters": []`, or a blank `characters` cell) clears that cut; a row with
+no character field at all says nothing about the cut and is ignored on import.
+New characters are added to the roster.
+
+If *no* row matches the current scan (for example the file belongs to a
+different sequence), the existing assignments are left untouched and the log
+says so. Scan the Main (Cut) sequence first — the import needs the scan to
+resolve tick positions — and expect a log line like
+`Imported assignments for 12 cut(s) from … · 2 cut(s) cleared by an empty row · 1 row(s) matched no scanned cut`.
+
+## Markers as an assignment store
+
+**Write markers** puts the labelling into the project itself, on the Main (Cut),
+so it is visible on the timeline and survives a panel reinstall:
+
+| Marker name at the cut start | Meaning |
+|---|---|
+| `Char: Lilith, Cinderella` | the cut's characters |
+| `Char: (unlabelled)` | a scanned cut that was never labelled |
+| `Char: (cleared)` | a cut that had characters and was emptied in the panel |
+| `Char: (unassigned)` | legacy fallback when this build cannot delete markers |
+
+Markers whose name does not start with the configured prefix (Scene Edit
+Detection's `Scene 3`, your own notes) are never renamed or deleted, and the
+`SPB manifest` build record is a separate marker that Clear cannot remove.
+**Scan cuts** reads the `Char:` markers back; placeholders restore as "no
+characters", and cuts already labelled in the panel keep the panel's version.
+
+A marker renamed by hand is treated as an edit and preserved (reported as
+`kept`, with the conflicts listed), unless the write is explicitly sent with
+`onConflict: "replace"`. The panel remembers the names it wrote last time in
+`localStorage`, so the very first write after a panel reload cannot tell a hand
+edit from a stale marker — do hand edits after a write, not before one.
+**Undo marker write** restores every `Char:` marker to the name and comments it
+had before the last write (one step), which is the fastest way back from a
+wrong sync.
+
+These markers are not the JSON/CSV format above: they are a project-side cache
+for the same information, not a file you edit by hand.
 
 ## Re-labelling workflow
 

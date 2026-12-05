@@ -7,7 +7,7 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 ```
 ┌───────────────────────────────────────────────────────────┐
 │ Character Scenepacks               [Self-test] ↻ (reload) │  header
-│ Premiere Pro · hostscript v1.0.0                          │
+│ Premiere Pro · hostscript v1.3.0                          │
 ├───────────────────────────────────────────────────────────┤
 │ ① MAIN (CUT) SOURCE                                       │
 │ [ STEPS_SDR  ·  active           ▾ ] [Refresh] [Active]   │
@@ -15,10 +15,12 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 │ STEPS_SDR · 1920×1080 · 23.976 fps · PAR 1.00 · 2 ch · …  │
 ├───────────────────────────────────────────────────────────┤
 │ ② CUTS & CHARACTERS                          148 cuts · … │
-│ [Filter by clip name or #index______]  [All cuts ▾]       │
-│ [Select all][Clear][Invert][Undo][Redo]  [Export JSON][CSV][Import]│
-│ [Char: ] [Write markers][Clear]   markers on Main (Cut)   │
-│ [Character name (bulk assign to selection) ▾] [Assign][–] │
+│ [Filter by clip name or #index____]  [All cuts ▾]         │
+│ [Select all][Clear][Invert][Undo][Redo] [JSON][CSV][XML][Import]│
+│ Review [All characters ▾]  [‹ Prev] [Next ›]  148 cuts · …│
+│ [Char: ] [Write markers][Clear][Undo marker write]         │
+│ [Character name (bulk assign) ▾] [Assign][Unassign][Timeline sel]│
+│ ↑/↓ or J/K move · 1–9 assign · Space next unlabelled · Esc │
 │ ┌───────────────────────────────────────────────────────┐ │
 │ │☐  #   In → Out            Clip          Characters    │ │ ← sticky head
 │ │☐  1   00:00:00:00 → 00:00:03:12  STEPS   ⓛLilith ×    │ │
@@ -30,6 +32,7 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 │ ③ BINS & SEQUENCE NAMES                                   │
 │ Root bin [Character Scenepacks____]  ☑ Per-character bin  │
 │ Pattern  [{character}____________]   If exists [Reuse ▾]  │
+│ ☐ Keep a copy of previous build   ☐ Rebuild only changed   │
 │ Tokens: {character} {source} {date} {time} {index}        │
 │ Creates: Character Scenepacks / Lilith / Lilith           │
 │ [Add character (e.g. Lilith)____] [Add]                   │
@@ -58,10 +61,13 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 | Header | host badge, reload button | Badge shows the hostscript version once the bridge boots; ↻ re-runs `$.evalFile` after you edit the JSX. |
 | ① Source | sequence select, Refresh, Active, detect mode, video track, Scan | Sequence options are annotated `· active`. Track list is rebuilt from the selected sequence's `videoTracks` count. |
 | Meta line | one line of chips | `name · WxH · fps (assumed) · PAR · channels · cuts · detected from clips|markers`. |
-| ② Cuts | filter, assignment filter, select all/clear/invert, import/export, bulk field, table | Table is a CSS grid, header row is `position: sticky`. |
+| ② Cuts | filter, assignment filter, select all/clear/invert, undo/redo, import/export (JSON, CSV, XML), bulk field, review picker, table | Table is a CSS grid, header row is `position: sticky`. |
+| Review row | character picker, Prev, Next, meta | `All characters` or one roster character. `Prev`/`Next` walk the **filtered** list and move the keyboard cursor + playhead, so a review pass never loses its place. Meta reads `Lilith · 12 cut(s) · 1:24`, and the picker resets to `All characters` if that character is removed. |
+| Bulk row | character field (datalist), Assign, Unassign, **Assign Timeline selection** | Assign/Unassign cover the selected cuts, or every cut in the current view when nothing is selected. **Assign Timeline selection** reads `Sequence.getSelection()` and matches clips to scanned cuts by start *and* end within one frame. |
+| Shortcut hint | one meta line under the bulk row | Documents the keyboard cursor without opening a help panel. |
 | Table row | checkbox, index, in→out TC, clip name, character chips | Click a row to select; chip `×` removes one character from that cut; `*` after the name means a marker segment was shortened to the clip. |
-| Markers row | prefix field, **Write markers**, **Clear** | `Write markers` syncs one sequence marker per assigned cut onto the Main (Cut) — `prefix + characters` — so the labelling survives in the project. `Clear` deletes only markers with that prefix; markers from other tools are untouched. The same prefix is used by **Scan cuts** to restore characters from markers, so changing it starts a separate, parallel set of markers. |
-| ③ Naming | root bin, per-character bin, pattern, policy, preview, roster | Preview line renders the exact bin path + sequence name the host will create. Roster chips show how many cuts each character owns. |
+| Markers row | prefix field, **Write markers**, **Clear**, **Undo marker write** | `Write markers` syncs one sequence marker per cut onto the Main (Cut) — `prefix + characters`, `prefix + (unlabelled)` or `prefix + (cleared)` — so the labelling survives in the project. `Clear` deletes only markers with that prefix; markers from other tools and the `SPB manifest` record are untouched. **Undo marker write** restores the exact marker set from before the last write (stored per sequence + prefix in `localStorage`) and then disables itself. The same prefix is used by **Scan cuts** to restore characters from markers, so changing it starts a separate, parallel set of markers. |
+| ③ Naming | root bin, per-character bin, pattern, policy, keep-previous-build, incremental rebuild, preview, roster | Preview line renders the exact bin path + sequence name the host will create. Roster chips show how many cuts each character owns. **Keep a copy of the previous build** clones the sequence into `<root>/_Previous builds` before a reuse-clear; **Rebuild only changed characters** skips characters whose manifest matches the current cuts, settings and source. |
 | ④ Assembly | placement radios, handles toggle + frames, scene-safe toggle, audio mode | Handles and the scene-safe toggle are disabled while handles are off; the note under the row explains the active clamp rule. |
 | Header | host badge, Self-test, reload | Self-test builds and deletes a throwaway bin + sequence and logs one line per DOM call; see [SMOKE-TEST.md](SMOKE-TEST.md). |
 | Footer | progress bar, status, progress text, Validate, Cancel, Build, log | **Cancel** appears only while a build runs and stops it at the next character boundary (ExtendScript cannot be interrupted mid-call). Log keeps the last 300 lines, colour-coded `ok / warn / err`. |
@@ -76,7 +82,13 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 | Scanned, nothing assigned | `0 assigned`; Build logs "Assign at least one cut to a character before building." |
 | Filter hides everything | Table body empty, "Show more" hidden; bulk assign warns "No cuts match the current filter." |
 | Busy | Scan/Build/Validate/Refresh/Import/Export disabled; progress bar moves per character. |
-| Build finished | Status `Built N sequence(s), inserted M clip(s).` ; per character a log line `Lilith: 18/18 clip(s) → Character Scenepacks / Lilith / Lilith (1:24) [reused]`. |
+| Build finished | Status `Built N sequence(s), inserted M clip(s).` ; per character a log line `Lilith: 18/18 clip(s) → Character Scenepacks / Lilith / Lilith (1:24) [reused]`, followed by `verified: 18 clip(s) on V1 match the plan`. |
+| Source audit found problems | `warn` lines per issue (`gap`, `overlap`, `duplicate`, `short`, `offline`, `nested`, `mismatch`) and status `Source audit: N issue(s)`; the build still runs. |
+| Post-build verification failed | `verification failed:` in `err` with one detail line per problem (count / position / range / duration); the build is kept and the manifest stores `verified:false`, so the next run rebuilds it. |
+| Incremental skip | Per character `… unchanged since its last build; skipped.` and `Incremental build: N unchanged character(s) skipped, M to rebuild.` With nothing left: status `Nothing to rebuild`, progress `Up to date`, and no sequence is touched. |
+| Marker write kept a hand edit | `kept` count in `warn`, plus `cut #7: kept "Char: Priscilla" instead of "Char: Lilith".` |
+| Playhead not moved | Status `Playhead not moved: sequence is not active` in `warn`; the row still focuses. |
+| XML export wrote nothing | `Premiere reported the export but no file was written to …` in `err`, status `XML export wrote no file`; an empty file warns instead. |
 | Rebuild would empty a sequence | A native confirm lists `Lilith — 42 clip(s)` per target before anything is cleared; declining logs "nothing was changed". |
 | Cancelling | Status `Cancelling after the current character…`, then `Cancelled after 2 of 5 character(s)`; finished sequences are kept. |
 | Self-test failed | Status `N self-test check(s) failed`, each failing call in `err` with Premiere's message. |
@@ -86,10 +98,20 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 
 | Key | Action |
 |---|---|
+| `↑` / `↓`, `J` / `K` | Move the keyboard cursor through the filtered cuts and move the playhead with it |
+| `1`–`9` | Assign the matching roster character (roster order, as shown) to the selection or the focused cut |
+| `Space` | Jump to the next unlabelled cut in the current view |
+| `Esc` | Clear the cursor and the multi-selection |
+| `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` | Undo / redo assignment edits |
 | `Enter` in the bulk character field | Assign to selection (or all visible cuts) |
 | `Enter` in the add-character field | Add to roster |
 | `Space` on a focused row checkbox | Toggle multi-select |
 | `Tab` | Standard focus order; every control is a native input/select/button |
+
+Shortcuts are ignored while typing in an input, textarea, select or
+contenteditable, and `Space` is left to a focused button/link/`<summary>` so the
+keyboard cursor never eats a control's own activation. The focused row carries
+`.cut-row.focus` (outline) on top of the `.sel` multi-select tint.
 
 ## Visual tokens (`css/panel.css`)
 
