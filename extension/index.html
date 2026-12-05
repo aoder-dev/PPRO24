@@ -63,6 +63,18 @@
       </div>
 
       <div class="row wrap tight">
+        <label class="field grow">
+          <span>Review character</span>
+          <select id="reviewCharacter" aria-label="Review one character's cuts">
+            <option value="">All characters</option>
+          </select>
+        </label>
+        <button class="btn xs" id="btnReviewPrev" title="Previous cut of this character">&uarr; Prev</button>
+        <button class="btn xs" id="btnReviewNext" title="Next cut of this character">Next &darr;</button>
+        <span class="count" id="reviewMeta">No character selected</span>
+      </div>
+
+      <div class="row wrap tight">
         <button class="btn xs" id="btnSelectAll">Select all</button>
         <button class="btn xs" id="btnSelectNone">Clear</button>
         <button class="btn xs" id="btnInvert">Invert</button>

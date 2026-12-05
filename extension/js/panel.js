@@ -30,6 +30,7 @@
     assignments: {},       // cutIndex -> [character, ...]
     selected: {},          // cutIndex -> true
     focused: null,         // cutIndex of the keyboard cursor
+    reviewCharacter: '',   // '' = every cut, otherwise one character's queue
     rowLimit: ROW_PAGE,
     busy: false
   };
@@ -316,6 +317,11 @@
     var q = (state.filter || '').trim().toLowerCase();
     return state.cuts.filter(function (cut) {
       var names = state.assignments[cut.index] || [];
+      if (state.reviewCharacter) {
+        var match = false;
+        names.forEach(function (n) { if (sameName(n, state.reviewCharacter)) { match = true; } });
+        if (!match) { return false; }
+      }
       if (state.assignFilter === 'assigned' && !names.length) { return false; }
       if (state.assignFilter === 'unassigned' && names.length) { return false; }
       if (!q) { return true; }
@@ -579,6 +585,59 @@
     return n;
   }
 
+  function renderReviewOptions() {
+    var select = $('reviewCharacter');
+    if (!select) { return; }
+    var names = roster();
+    var keep = state.reviewCharacter;
+    select.innerHTML = '';
+    var all = mk('option', '', 'All characters');
+    all.value = '';
+    select.appendChild(all);
+    names.forEach(function (name) {
+      var opt = mk('option', '', name);
+      opt.value = name;
+      select.appendChild(opt);
+    });
+    var stillThere = keep === '';
+    names.forEach(function (name) { if (sameName(name, keep)) { stillThere = true; } });
+    if (!stillThere) {
+      // The reviewed character was removed: drop the filter and repaint the
+      // table now, since renderAll() painted it before the roster changed.
+      state.reviewCharacter = '';
+      select.value = '';
+      renderTable();
+      renderReviewMeta();
+      return;
+    }
+    select.value = state.reviewCharacter;
+  }
+
+  /** Count and total runtime of the current review queue. */
+  function renderReviewMeta() {
+    var el = $('reviewMeta');
+    if (!el) { return; }
+    if (!state.reviewCharacter) {
+      el.textContent = state.cuts.length
+        ? state.cuts.length + ' cut(s) in view'
+        : 'No character selected';
+      return;
+    }
+    var rows = visibleCuts();
+    var ticks = 0;
+    rows.forEach(function (cut) { ticks += Number(cut.duration) || 0; });
+    el.textContent = state.reviewCharacter + ' \u00b7 ' + rows.length + ' cut(s) \u00b7 ' +
+      TC.humanDuration(ticks);
+  }
+
+  function setReviewCharacter(value) {
+    state.reviewCharacter = value || '';
+    state.focused = null;
+    state.rowLimit = ROW_PAGE;
+    renderTable();
+    renderReviewMeta();
+  }
+
   function renderRoster() {
     var wrap = $('charRoster');
     wrap.innerHTML = '';
@@ -605,6 +664,7 @@
       opt.value = name;
       list.appendChild(opt);
     });
+    renderReviewOptions();
   }
 
   function addCharacter(name) {
@@ -667,6 +727,7 @@
     renderMeta();
     renderTable();
     renderRoster();
+    renderReviewMeta();
     renderPatternPreview();
     updateCounts();
     persistAssignments();
@@ -1250,7 +1311,12 @@
       state.assignFilter = ev.target.value;
       state.rowLimit = ROW_PAGE;
       renderTable();
+      renderReviewMeta();
     });
+
+    on($('reviewCharacter'), 'change', function (ev) { setReviewCharacter(ev.target.value); });
+    on($('btnReviewPrev'), 'click', function () { focusStep(-1); });
+    on($('btnReviewNext'), 'click', function () { focusStep(1); });
 
     on($('btnSelectAll'), 'click', function () {
       visibleCuts().forEach(function (cut) { state.selected[cut.index] = true; });

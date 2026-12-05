@@ -301,6 +301,75 @@ async function main() {
     app.window.close();
   }
 
+  console.log('\nPer-character review');
+  {
+    const app = await boot({ settings: { characters: ['Lilith', 'Cinderella'] } });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+
+    // Roster is sorted: 1 = Cinderella, 2 = Lilith.
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '2');
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '2');
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+
+    const select = d.getElementById('reviewCharacter');
+    const change = (value) => {
+      select.value = value;
+      select.dispatchEvent(new app.window.Event('change', { bubbles: true }));
+    };
+
+    await ok('offers every roster character in the review picker', () => {
+      const values = Array.from(select.options, (o) => o.value);
+      if (values.join(',') !== ',Cinderella,Lilith') { throw new Error('unexpected review options: ' + values.join(',')); }
+    });
+
+    await ok('filters the table to one character and reports count + runtime', () => {
+      change('Lilith');
+      const rows = d.querySelectorAll('#cutTable .cut-row');
+      if (rows.length !== 2) { throw new Error('expected 2 Lilith rows, got ' + rows.length); }
+      const meta = d.getElementById('reviewMeta').textContent;
+      if (meta.indexOf('Lilith') < 0 || meta.indexOf('2 cut') < 0) { throw new Error('unexpected meta: ' + meta); }
+      if (!/1\.3s/.test(meta)) { throw new Error('runtime missing from the review meta: ' + meta); }
+    });
+
+    await ok('steps cut to cut inside the character queue', () => {
+      d.getElementById('btnReviewNext').click();
+      let focused = d.querySelector('#cutTable .cut-row.focus');
+      if (!focused || focused.getAttribute('data-index') !== '1') { throw new Error('Next did not start at cut 1'); }
+      d.getElementById('btnReviewNext').click();
+      focused = d.querySelector('#cutTable .cut-row.focus');
+      if (!focused || focused.getAttribute('data-index') !== '2') { throw new Error('Next did not advance to cut 2'); }
+      d.getElementById('btnReviewPrev').click();
+      focused = d.querySelector('#cutTable .cut-row.focus');
+      if (!focused || focused.getAttribute('data-index') !== '1') { throw new Error('Prev did not return to cut 1'); }
+    });
+
+    await ok('returns to every cut when the review picker is cleared', () => {
+      change('');
+      if (d.querySelectorAll('#cutTable .cut-row').length !== 3) { throw new Error('the table stayed filtered'); }
+      if (d.querySelector('#cutTable .cut-row.focus')) { throw new Error('the cursor survived the filter change'); }
+      if (d.getElementById('reviewMeta').textContent.indexOf('3 cut') < 0) {
+        throw new Error('review meta was not reset: ' + d.getElementById('reviewMeta').textContent);
+      }
+    });
+
+    await ok('resets the review when the character is removed', () => {
+      change('Lilith');
+      const chips = Array.from(d.querySelectorAll('#charRoster .chip'));
+      const chip = chips.find((c) => c.textContent.indexOf('Lilith') === 0);
+      if (!chip) { throw new Error('no Lilith chip'); }
+      chip.querySelector('button').click();
+      if (select.value !== '') { throw new Error('the review picker kept a removed character'); }
+      if (d.querySelectorAll('#cutTable .cut-row').length !== 3) { throw new Error('the table stayed filtered'); }
+    });
+
+    app.window.close();
+  }
+
   console.log('\n' + checks + ' panel checks passed.');
 }
 
