@@ -539,6 +539,63 @@ async function main() {
     app.window.close();
   }
 
+  console.log('\nPost-build verification');
+  {
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => {
+        if (script.indexOf('validateJob') >= 0) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              sequence: { name: 'STEPS_SDR', fps: FPS },
+              characters: [{
+                character: 'Lilith', requested: 3, valid: 3, failed: 0, failures: [], warnings: [],
+                durationTicks: f(80), sequenceName: 'Lilith', exists: false, existingClips: 0,
+                binNameCollisions: []
+              }],
+              totalDurationTicks: f(80), options: {}
+            }
+          });
+        }
+        if (script.indexOf('buildCharacter') >= 0) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              character: 'Lilith', inserted: 3, requestedCuts: 3, skipped: 0, failures: [], warnings: [],
+              binPath: 'Character Scenepacks / Lilith', sequenceName: 'Lilith', sequenceId: 'new1',
+              durationTicks: f(80), reused: false,
+              verified: false,
+              verification: {
+                ok: false, clipCount: 2, expectedClips: 3, durationTicks: f(32),
+                expectedDurationTicks: f(80),
+                issues: [{ index: 3, type: 'count', detail: 'V1 holds 2 clip(s); the plan inserted 3.' }]
+              }
+            }
+          });
+        }
+        return defaultEval(script);
+      }
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+    d.getElementById('btnBuild').click();
+    await sleep(app.window, 400);
+
+    await ok('surfaces a failed verification after the build', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('verification failed') < 0) { throw new Error('no verification failure was logged: ' + text); }
+      if (text.indexOf('V1 holds 2 clip(s)') < 0) { throw new Error('the verification detail was not logged'); }
+      if (d.getElementById('status').textContent.indexOf('Built 1') < 0) {
+        throw new Error('the build summary was lost: ' + d.getElementById('status').textContent);
+      }
+    });
+    app.window.close();
+  }
+
   console.log('\n' + checks + ' panel checks passed.');
 }
 

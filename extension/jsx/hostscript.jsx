@@ -1931,6 +1931,83 @@ function spbApiValidateJob(args) {
     };
 }
 
+/**
+ * Re-reads the built sequence and compares it with the plan. overwriteClip's
+ * return value can be optimistic: a clip can land at the wrong range or not at
+ * all. Count, per-clip in/out and total duration are checked here.
+ */
+function spbVerifyBuild(sequence, steps, info) {
+    var frame = spbFrameTicks(info.fps);
+    var clips = [], list = null, i, clip, start, end, inP, outP;
+    try {
+        list = sequence.videoTracks[0].clips;
+    } catch (e) { list = null; }
+    var out = {
+        ok: false,
+        clipCount: 0,
+        expectedClips: steps.length,
+        durationTicks: 0,
+        expectedDurationTicks: 0,
+        issues: []
+    };
+    if (!list) {
+        out.issues.push({ index: 0, type: 'unreadable', detail: 'V1 could not be read back for verification.' });
+        return out;
+    }
+    for (i = 0; i < list.numItems; i++) {
+        clip = list[i];
+        try { start = spbTicks(clip.start); end = spbTicks(clip.end); } catch (e2) { continue; }
+        if (!(end > start)) { continue; }
+        try { inP = spbTicks(clip.inPoint); } catch (e3) { inP = 0; }
+        try { outP = spbTicks(clip.outPoint); } catch (e4) { outP = 0; }
+        clips.push({ start: start, end: end, inPoint: inP, outPoint: outP });
+    }
+    clips.sort(function (a, b) { return a.start - b.start; });
+    out.clipCount = clips.length;
+
+    var expectedDuration = 0;
+    for (i = 0; i < steps.length; i++) { expectedDuration += steps[i].duration; }
+    out.expectedDurationTicks = expectedDuration;
+    for (i = 0; i < clips.length; i++) { out.durationTicks += clips[i].end - clips[i].start; }
+
+    if (clips.length !== steps.length) {
+        out.issues.push({
+            index: 0,
+            type: 'count',
+            detail: 'V1 holds ' + clips.length + ' clip(s); the plan inserted ' + steps.length + '.'
+        });
+    }
+
+    var limit = Math.min(clips.length, steps.length);
+    for (i = 0; i < limit; i++) {
+        if (Math.abs(clips[i].start - steps[i].insertAt) > frame) {
+            out.issues.push({
+                index: steps[i].index, type: 'position',
+                detail: 'Cut #' + steps[i].index + ' starts at ' + spbTc(clips[i].start, info.fps) +
+                    ', the plan put it at ' + spbTc(steps[i].insertAt, info.fps) + '.'
+            });
+        }
+        if (Math.abs(clips[i].inPoint - steps[i].inPoint) > frame ||
+            Math.abs(clips[i].outPoint - steps[i].outPoint) > frame) {
+            out.issues.push({
+                index: steps[i].index, type: 'range',
+                detail: 'Cut #' + steps[i].index + ' landed with a different media range (in ' +
+                    Math.round(clips[i].inPoint / frame) + '/out ' + Math.round(clips[i].outPoint / frame) +
+                    ' instead of in ' + Math.round(steps[i].inPoint / frame) + '/out ' + Math.round(steps[i].outPoint / frame) + ').'
+            });
+        }
+    }
+    if (Math.abs(out.durationTicks - expectedDuration) > frame) {
+        out.issues.push({
+            index: 0, type: 'duration',
+            detail: 'Built duration is ' + spbTc(out.durationTicks, info.fps) +
+                ', the plan is ' + spbTc(expectedDuration, info.fps) + '.'
+        });
+    }
+    out.ok = out.issues.length === 0;
+    return out;
+}
+
 function spbApiBuildCharacter(args) {
     spbEnsureProject();
     var source = spbResolveSequence(args.sourceSequenceId);
@@ -2001,6 +2078,21 @@ function spbApiBuildCharacter(args) {
     var sequenceEnd = 0;
     try { sequenceEnd = spbTicks(sequence.end); } catch (e4) { /* unknown */ }
 
+    var verification;
+    try {
+        verification = spbVerifyBuild(sequence, plan.steps, info);
+    } catch (e5) {
+        verification = {
+            ok: false, clipCount: 0, expectedClips: plan.steps.length,
+            durationTicks: 0, expectedDurationTicks: 0,
+            issues: [{ index: 0, type: 'unreadable', detail: 'Verification failed: ' + spbMsg(e5) }]
+        };
+    }
+    if (!verification.ok) {
+        plan.warnings.push('Post-build verification found ' + verification.issues.length +
+            ' problem(s): ' + verification.issues[0].detail);
+    }
+
     return {
         character: character,
         sequenceName: obtained.name,
@@ -2017,6 +2109,8 @@ function spbApiBuildCharacter(args) {
         inserted: inserted,
         skipped: failures.length,
         failures: failures,
+        verified: verification.ok,
+        verification: verification,
         warnings: plan.warnings,
         headClamps: plan.headClamps,
         tailClamps: plan.tailClamps,

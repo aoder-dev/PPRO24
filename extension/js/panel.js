@@ -1067,6 +1067,16 @@
             log(res.character + ': ' + res.inserted + '/' + res.requestedCuts + ' clip(s) \u2192 ' +
               res.binPath + ' / ' + res.sequenceName + ' (' + TC.humanDuration(res.durationTicks) + ')' +
               (res.reused ? ' [reused]' : ''), res.skipped ? 'warn' : 'ok');
+            if (res.verification) {
+              if (res.verified) {
+                log('  verified: ' + res.verification.clipCount + ' clip(s) on V1 match the plan.', 'ok');
+              } else {
+                log('  verification failed:', 'err');
+                (res.verification.issues || []).forEach(function (issue) {
+                  log('    ' + issue.detail, 'err');
+                });
+              }
+            }
             (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
             (res.failures || []).forEach(function (f) { log('  cut #' + f.index + ': ' + f.reason, 'err'); });
           }, function (err) {

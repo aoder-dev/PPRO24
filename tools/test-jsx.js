@@ -163,13 +163,16 @@ function makeTrack(kind, sequence) {
   const track = {
     kind,
     _clips: clips,
+    _silent: false,      // accepts the insert but adds nothing (a silent no-op)
+    _shrinkBy: 0,        // inserts a shorter clip than asked for
     clips: collection(clips),
     overwriteClip(item, ticks) {
+      if (track._silent) return true;
       const inTicks = item._in === null ? 0 : item._in;
       const outTicks = item._out === null ? item.durationTicks : item._out;
       const clip = {
         start: { ticks },
-        end: { ticks: ticks + (outTicks - inTicks) },
+        end: { ticks: ticks + (outTicks - inTicks) + track._shrinkBy },
         inPoint: { ticks: inTicks },
         outPoint: { ticks: outTicks },
         projectItem: item,
@@ -1454,6 +1457,51 @@ console.log('\nSource audit');
     });
     assert.deepStrictEqual(Array.from(job.data.characters[0].binNameCollisions), ['lilith']);
   });
+}
+
+/* ── 21. post-build verification ────────────────────────────────────── */
+console.log('\nPost-build verification');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+
+  const good = invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts, options });
+  ok('confirms a correct build against the plan', () => {
+    assert.strictEqual(good.ok, true, good.error);
+    assert.strictEqual(good.data.verified, true);
+    assert.strictEqual(good.data.verification.clipCount, 3);
+    assert.strictEqual(good.data.verification.expectedClips, 3);
+    assert.strictEqual(good.data.verification.durationTicks, f(17 + 15 + 48));
+    assert.deepStrictEqual(good.data.verification.issues, []);
+  });
+
+  const target = project.sequences.find((s) => s.sequenceID === good.data.sequenceId);
+  target.videoTracks[0]._silent = true;
+  const silent = invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts, options });
+  ok('catches a silent no-op even when the insert reports success', () => {
+    assert.strictEqual(silent.data.inserted, 3);
+    assert.strictEqual(silent.data.verified, false);
+    assert.strictEqual(silent.data.verification.clipCount, 0);
+    assert.strictEqual(silent.data.verification.issues[0].type, 'count');
+    assert.match(silent.data.warnings.join(' '), /Post-build verification found/);
+  });
+
+  target.videoTracks[0]._silent = false;
+  target.videoTracks[0]._shrinkBy = f(2);
+  const short = invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts, options });
+  ok('catches a clip that lands with the wrong duration', () => {
+    assert.strictEqual(short.data.verified, false);
+    const types = short.data.verification.issues.map((i) => i.type);
+    assert.ok(types.indexOf('duration') >= 0, 'no duration issue: ' + JSON.stringify(short.data.verification.issues));
+  });
+  target.videoTracks[0]._shrinkBy = 0;
 }
 
 console.log('\n' + checks + ' checks passed.');
