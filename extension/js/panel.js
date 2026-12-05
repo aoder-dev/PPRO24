@@ -88,17 +88,29 @@
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
   }
 
+  function luminanceRgb(color) {
+    return (0.2126 * (color.red || 0) + 0.7152 * (color.green || 0) + 0.0722 * (color.blue || 0)) / 255;
+  }
+
   function applyTheme() {
     var theme = 'dark';
     try {
       var env = host.cs.getHostEnvironment() || {};
       var skin = env.appSkinColorValues || {};
       var keys = ['--panel-bg', '--uxp-host-background-color', '--background-color'];
+      var found = false;
       for (var i = 0; i < keys.length; i++) {
         if (skin[keys[i]]) {
           theme = luminance(skin[keys[i]]) < 0.5 ? 'dark' : 'light';
+          found = true;
           break;
         }
+      }
+      // Adobe's CEP HostEnvironment reports appSkinInfo.panelBackgroundColor;
+      // appSkinColorValues is only present in some hosts/UXP.
+      if (!found && env.appSkinInfo && env.appSkinInfo.panelBackgroundColor) {
+        var color = env.appSkinInfo.panelBackgroundColor.color;
+        if (color) { theme = luminanceRgb(color) < 0.5 ? 'dark' : 'light'; }
       }
     } catch (e) { /* host did not report a theme: Premiere's default is dark */ }
     document.body.setAttribute('data-theme', theme);
@@ -189,7 +201,9 @@
     var row = null;
     state.sequences.forEach(function (s) { if (s.sequenceId === id) { row = s; } });
     var count = (row && row.videoTracks > 0) ? row.videoTracks : 1;
-    var previous = Number(select.value || 0);
+    // Restore the saved choice on first render; preserve the current choice
+    // when the user switches sequences.
+    var previous = select.value === '' ? Number(settings.videoTrackIndex || 0) : Number(select.value || 0);
     select.innerHTML = '';
     for (var i = 0; i < count; i++) {
       var opt = mk('option', '', 'V' + (i + 1));
@@ -351,7 +365,9 @@
     var names = $('bulkChar').value.split(',')
       .map(function (n) { return S.sanitizeName(n); })
       .filter(function (n) { return !!n; });
-    if (!names.length) { log('Type a character name (or several, comma separated) first.', 'err'); return; }
+    // Unassign clears the selection/filter and needs no character name;
+    // assigning obviously does.
+    if (add && !names.length) { log('Type a character name (or several, comma separated) first.', 'err'); return; }
 
     var targets = selectedIndexes();
     if (!targets.length) { targets = visibleCuts().map(function (c) { return c.index; }); }
@@ -360,7 +376,9 @@
     targets.forEach(function (index) {
       var next = add ? (state.assignments[index] || []).slice() : [];
       if (add) {
-        names.forEach(function (name) { if (next.indexOf(name) < 0) { next.push(name); } });
+        names.forEach(function (name) {
+          if (!next.some(function (n) { return sameName(n, name); })) { next.push(name); }
+        });
       }
       if (next.length) { state.assignments[index] = next; }
       else { delete state.assignments[index]; }
@@ -368,7 +386,7 @@
 
     if (add) {
       names.forEach(function (name) {
-        if (settings.characters.indexOf(name) < 0) { settings.characters.push(name); }
+        if (!hasCharacter(name)) { settings.characters.push(name); }
       });
     }
     S.save(settings);
@@ -379,10 +397,21 @@
   /* ── roster ──────────────────────────────────────────────────────────── */
   function roster() { return S.effectiveCharacters(settings.characters, state.assignments); }
 
+  function sameName(a, b) {
+    return String(a == null ? '' : a).toLowerCase() === String(b == null ? '' : b).toLowerCase();
+  }
+
+  function hasCharacter(name) {
+    return settings.characters.some(function (n) { return sameName(n, name); });
+  }
+
   function countFor(character) {
     var n = 0;
     Object.keys(state.assignments).forEach(function (index) {
-      if ((state.assignments[index] || []).indexOf(character) >= 0) { n++; }
+      var names = state.assignments[index] || [];
+      for (var i = 0; i < names.length; i++) {
+        if (sameName(names[i], character)) { n++; return; }
+      }
     });
     return n;
   }
@@ -418,9 +447,7 @@
   function addCharacter(name) {
     var clean = S.sanitizeName(name);
     if (!clean) { return; }
-    if (settings.characters.map(function (n) { return n.toLowerCase(); }).indexOf(clean.toLowerCase()) < 0) {
-      settings.characters.push(clean);
-    }
+    if (!hasCharacter(clean)) { settings.characters.push(clean); }
     S.save(settings);
     renderRoster();
     renderPatternPreview();
@@ -428,9 +455,9 @@
   }
 
   function removeCharacter(name) {
-    settings.characters = settings.characters.filter(function (n) { return n !== name; });
+    settings.characters = settings.characters.filter(function (n) { return !sameName(n, name); });
     Object.keys(state.assignments).forEach(function (index) {
-      var next = (state.assignments[index] || []).filter(function (n) { return n !== name; });
+      var next = (state.assignments[index] || []).filter(function (n) { return !sameName(n, name); });
       if (next.length) { state.assignments[index] = next; }
       else { delete state.assignments[index]; }
     });
@@ -720,13 +747,15 @@
       var payload;
       try { payload = JSON.parse(trimmed); }
       catch (e) { log('JSON could not be parsed: ' + e.message, 'err'); return; }
-      rows = payload.cuts || payload.rows || [];
-      if (!rows.length && payload.assignments) {
+      if (!payload || typeof payload !== 'object') { log('No cut rows found in ' + sourcePath, 'err'); return; }
+      rows = Array.isArray(payload.cuts) ? payload.cuts
+        : (Array.isArray(payload.rows) ? payload.rows : []);
+      if (!rows.length && payload.assignments && typeof payload.assignments === 'object') {
         rows = Object.keys(payload.assignments).map(function (index) {
           return { index: Number(index), characters: payload.assignments[index] };
         });
       }
-      if (payload.characters && payload.characters.length) {
+      if (Array.isArray(payload.characters)) {
         payload.characters.forEach(addCharacter);
       }
     } else {
@@ -746,6 +775,20 @@
       byIndex[cut.index] = cut;
     });
 
+    // Match by tick position within ±1 frame (the documented import contract),
+    // not only on an exact frame-boundary bucket.
+    function cutNear(ticks) {
+      var key = Math.round(ticks / frame);
+      var best = null, bestDelta = Infinity;
+      [key - 1, key, key + 1].forEach(function (k) {
+        var cut = byStart[k];
+        if (!cut) { return; }
+        var delta = Math.abs(cut.start - ticks);
+        if (delta < bestDelta) { best = cut; bestDelta = delta; }
+      });
+      return (best && bestDelta <= frame) ? best : null;
+    }
+
     var imported = {};
     var applied = 0;
     var unmatched = 0;
@@ -756,9 +799,18 @@
         .map(function (n) { return S.sanitizeName(n); })
         .filter(function (n) { return !!n; });
 
-      var ticks = Number(row.startTicks || row.start_ticks || 0) || 0;
-      if (!ticks && row.start_tc) { ticks = TC.timecodeToTicks(row.start_tc, fps()); }
-      var target = ticks > 0 ? (byStart[Math.round(ticks / frame)] || null) : null;
+      // A tick position of 0 is valid (the first cut), so test presence
+      // explicitly instead of relying on truthiness.
+      var rawTicks = row.startTicks;
+      if (rawTicks === undefined || rawTicks === null || rawTicks === '') { rawTicks = row.start_ticks; }
+      if (rawTicks === undefined || rawTicks === null || rawTicks === '') { rawTicks = row.startticks; }
+      var ticks = Number(rawTicks);
+      var hasTicks = rawTicks !== undefined && rawTicks !== null && rawTicks !== '' && isFinite(ticks);
+      if (!hasTicks && row.start_tc) {
+        ticks = TC.timecodeToTicks(row.start_tc, fps());
+        hasTicks = ticks >= 0;
+      }
+      var target = hasTicks ? cutNear(ticks) : null;
       if (!target) { target = byIndex[Number(row.index || row.cut_index || 0)] || null; }
       if (!target) { unmatched++; return; }
       if (!names.length) { return; }
@@ -766,11 +818,19 @@
       applied++;
     });
 
+    if (!applied) {
+      // Import replaces the map; never wipe existing work when every row
+      // belongs to another sequence / a stale scan.
+      log('No row in ' + sourcePath + ' matched the current scan' +
+        (unmatched ? ' (' + unmatched + ' unmatched)' : '') + '; assignments left unchanged.', 'warn');
+      return;
+    }
+
     state.assignments = imported;
     S.save(settings);
     renderAll();
     log('Imported assignments for ' + applied + ' cut(s) from ' + sourcePath +
-      (unmatched ? ' \u00b7 ' + unmatched + ' row(s) matched no scanned cut' : ''), applied ? 'ok' : 'warn');
+      (unmatched ? ' \u00b7 ' + unmatched + ' row(s) matched no scanned cut' : ''), 'ok');
   }
 
   function importFile() {

@@ -230,6 +230,51 @@ function spbSnapCeil(ticks, frame) {
 
 function spbPad2(n) { return (n < 10 ? '0' : '') + n; }
 
+/**
+ * Frames per second from a SequenceSettings.videoFrameRate value.
+ * Premiere returns a Time object that represents ONE FRAME, so `ticks` is the
+ * frame duration (e.g. 8475667200 at 29.97) and `seconds` is 1/fps — not the
+ * frame rate itself. Plain numbers / seconds-style values are accepted too.
+ */
+function spbFpsFromSetting(value) {
+    if (value === null || value === undefined) { return 0; }
+    if (typeof value === 'number') { return isFinite(value) && value > 0 ? value : 0; }
+    var ticks = 0, seconds = 0;
+    try { ticks = spbNum(value.ticks); } catch (e) { ticks = 0; }
+    if (ticks > 0) { return SPB_TPS / ticks; }
+    try { seconds = spbNum(value.seconds); } catch (e2) { seconds = 0; }
+    if (seconds > 0) { return seconds > 1 ? seconds : 1 / seconds; }
+    return spbNum(value);
+}
+
+/**
+ * Rate (Hz) from a Time object such as SequenceSettings.audioSampleRate, where
+ * ticks is one sample (5,760,000 at 44.1 kHz) and seconds is 1/rate.
+ */
+function spbRateFromTime(value) {
+    if (value === null || value === undefined) { return 0; }
+    if (typeof value === 'number') { return isFinite(value) ? value : 0; }
+    var ticks = 0, seconds = 0;
+    try { ticks = spbNum(value.ticks); } catch (e) { ticks = 0; }
+    if (ticks > 0) { return SPB_TPS / ticks; }
+    try { seconds = spbNum(value.seconds); } catch (e2) { seconds = 0; }
+    return seconds > 0 ? 1 / seconds : 0;
+}
+
+/** Pixel aspect ratio: Premiere reports "1:1" / "4:3", older hosts a number. */
+function spbParseRatio(value) {
+    if (value === null || value === undefined) { return 0; }
+    if (typeof value === 'number') { return spbNum(value); }
+    var text = spbTrim(value);
+    if (!text) { return 0; }
+    var m = text.match(/^([0-9]*\.?[0-9]+)\s*[:/]\s*([0-9]*\.?[0-9]+)$/);
+    if (m) {
+        var denominator = spbNum(m[2]);
+        return denominator ? spbNum(m[1]) / denominator : 0;
+    }
+    return spbNum(text);
+}
+
 function spbGuid() {
     var stamp = new Date().getTime().toString(16);
     var rand = Math.floor(Math.random() * 4294967295).toString(16);
@@ -292,15 +337,14 @@ function spbDescribeSequence(sequence) {
     if (s) {
         info.width = spbNum(s.videoFrameWidth);
         info.height = spbNum(s.videoFrameHeight);
-        info.par = spbNum(s.videoPixelAspectRatio);
+        info.par = spbParseRatio(s.videoPixelAspectRatio);
         info.audioChannels = spbNum(s.audioChannelCount);
-        info.audioSampleRate = spbNum(s.audioSampleRate);
-        try { info.fps = spbNum(s.videoFrameRate.seconds); } catch (e6) { info.fps = 0; }
+        info.audioSampleRate = spbRateFromTime(s.audioSampleRate);
+        info.fps = spbFpsFromSetting(s.videoFrameRate);
         if (!info.fps) {
-            var tb = spbNum(s.videoTimebase);
+            var tb = spbTicks(s.videoTimebase);
             if (tb > 0) { info.fps = SPB_TPS / tb; }
         }
-        if (!info.fps) { info.fps = spbNum(s.videoFrameRate); }
     }
     if (!info.fps || info.fps < 1 || info.fps > 240) {
         info.fps = 25;
@@ -320,22 +364,22 @@ function spbCompareSettings(sourceSequence, targetSequence) {
         return out;
     }
     var numeric = [
-        ['width', 'videoFrameWidth'],
-        ['height', 'videoFrameHeight'],
-        ['par', 'videoPixelAspectRatio'],
-        ['audioChannels', 'audioChannelCount']
+        ['width', 'videoFrameWidth', spbNum],
+        ['height', 'videoFrameHeight', spbNum],
+        ['par', 'videoPixelAspectRatio', spbParseRatio],
+        ['audioChannels', 'audioChannelCount', spbNum],
+        ['audioSampleRate', 'audioSampleRate', spbRateFromTime]
     ];
     for (i = 0; i < numeric.length; i++) {
-        w = spbNum(want[numeric[i][1]]);
-        g = spbNum(got[numeric[i][1]]);
+        w = numeric[i][2](want[numeric[i][1]]);
+        g = numeric[i][2](got[numeric[i][1]]);
         out[numeric[i][0]] = { want: w, got: g };
         if (Math.abs(w - g) > 0.001) {
             out.mismatches.push(numeric[i][0] + ' is ' + g + ', Main (Cut) is ' + w);
         }
     }
-    var wantFps = 0, gotFps = 0;
-    try { wantFps = spbNum(want.videoFrameRate.seconds); } catch (e3) { wantFps = 0; }
-    try { gotFps = spbNum(got.videoFrameRate.seconds); } catch (e4) { gotFps = 0; }
+    var wantFps = spbFpsFromSetting(want.videoFrameRate);
+    var gotFps = spbFpsFromSetting(got.videoFrameRate);
     out.fps = { want: wantFps, got: gotFps };
     if (wantFps && gotFps && Math.abs(wantFps - gotFps) > 0.02) {
         out.mismatches.push('fps is ' + gotFps + ', Main (Cut) is ' + wantFps);
@@ -453,13 +497,12 @@ function spbMediaDuration(item, nodeId) {
         }
     } catch (e) { /* no XMP */ }
     if (!dur) {
-        try { dur = spbTicks(item.getOutPoint(4)); } catch (e2) { dur = 0; }
-    }
-    if (!dur) {
-        try { dur = spbTicks(item.getOutPoint()); } catch (e3) { dur = 0; }
+        // No mediaType: documented to return the out point for all media.
+        try { dur = spbTicks(item.getOutPoint()); } catch (e2) { dur = 0; }
     }
     if (dur < 0) { dur = 0; }
-    if (key) { SPB_DURATIONS[key] = dur; }
+    // Cache only known lengths; an offline item may become readable later.
+    if (key && dur > 0) { SPB_DURATIONS[key] = dur; }
     return dur;
 }
 
@@ -950,14 +993,14 @@ function spbPlan(args, info) {
 function spbCaptureMarks(item) {
     var rec = { inTicks: 0, outTicks: 0, hasIn: false, hasOut: false };
     try {
-        var inPoint = item.getInPoint(4);
+        var inPoint = item.getInPoint();
         if (inPoint !== null && inPoint !== undefined) {
             rec.inTicks = spbTicks(inPoint);
             rec.hasIn = rec.inTicks > 0;
         }
     } catch (e) { /* no in point */ }
     try {
-        var outPoint = item.getOutPoint(4);
+        var outPoint = item.getOutPoint();
         if (outPoint !== null && outPoint !== undefined) {
             rec.outTicks = spbTicks(outPoint);
             rec.hasOut = rec.outTicks > 0;
@@ -969,11 +1012,11 @@ function spbCaptureMarks(item) {
 function spbRestoreMarks(item, rec) {
     try {
         if (rec.hasIn) { item.setInPoint(rec.inTicks, 4); }
-        else { try { item.clearInPoint(4); } catch (e1) { item.clearInPoint(); } }
+        else { item.clearInPoint(); }
     } catch (e2) { /* best effort */ }
     try {
         if (rec.hasOut) { item.setOutPoint(rec.outTicks, 4); }
-        else { try { item.clearOutPoint(4); } catch (e3) { item.clearOutPoint(); } }
+        else { item.clearOutPoint(); }
     } catch (e4) { /* best effort */ }
 }
 

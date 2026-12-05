@@ -29,38 +29,38 @@
 
   function CSInterface() {}
 
-  var seq = 0;
-  var pending = {};
-
   CSInterface.prototype.evalScript = function (script, callback) {
     var cep = global.__adobe_cep__;
+    var done = (typeof callback === 'function') ? callback : function () {};
     if (!cep || typeof cep.evalScript !== 'function') {
       // Loaded in a plain browser (design preview): answer with a clear marker.
-      if (callback) setTimeout(function () { callback('EvalScript error: not running inside CEP.'); }, 0);
+      setTimeout(function () { done('EvalScript error: not running inside CEP.'); }, 0);
       return;
     }
-    var id = 'spb_cb_' + (++seq);
-    global[id] = function (result) {
-      delete global[id];
-      delete pending[id];
-      if (callback) {
-        try { callback(result); } catch (e) { /* keep the host bridge alive */ }
-      }
-    };
-    pending[id] = true;
+    // CEP's native evalScript() requires a callback *function*; a named global
+    // (string) is not supported, so pass a closure just like Adobe's CSInterface.
     try {
-      cep.evalScript(script, id);
+      cep.evalScript(script, function (result) {
+        try { done(result); } catch (e) { /* keep the host bridge alive */ }
+      });
     } catch (err) {
-      delete global[id];
-      delete pending[id];
-      if (callback) callback('EvalScript error: ' + (err && err.message ? err.message : err));
+      done('EvalScript error: ' + (err && err.message ? err.message : err));
     }
   };
 
   CSInterface.prototype.getSystemPath = function (pathType) {
     var cep = global.__adobe_cep__;
-    if (cep && typeof cep.getSystemPath === 'function') return cep.getSystemPath(pathType);
-    return '';
+    if (!cep || typeof cep.getSystemPath !== 'function') { return ''; }
+    var path;
+    try { path = String(cep.getSystemPath(pathType)); } catch (e) { return ''; }
+    try { path = decodeURI(path); } catch (e2) { /* keep the raw path */ }
+    // CEP returns a file:// URL; ExtendScript's $.evalFile wants an OS path.
+    if (/^file:\/\/\/[A-Za-z]:[\\/]/.test(path)) {
+      path = path.replace(/^file:\/\/\//, '');          // Windows: file:///C:/...
+    } else {
+      path = path.replace(/^file:\/\//, '');            // macOS: file:///Users/...
+    }
+    return path;
   };
 
   CSInterface.prototype.getHostEnvironment = function () {

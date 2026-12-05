@@ -105,7 +105,8 @@ for each row:
 Import **replaces** the current assignment map (it does not merge), and adds the
 characters it finds to the roster. Scan the Main (Cut) sequence first — the
 import needs the scan to resolve tick positions, and the log tells you if rows
-were dropped.
+were dropped. If *no* row matches the current scan (for example the file belongs
+to a different sequence), the existing assignments are left untouched.
 
 ## Re-labelling workflow
 

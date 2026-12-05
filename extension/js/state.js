@@ -37,7 +37,13 @@
       Object.keys(out).forEach(function (k) {
         if (saved[k] !== undefined && saved[k] !== null) out[k] = saved[k];
       });
-      if (!Object.prototype.toString.call(out.characters) === '[object Array]') out.characters = [];
+      if (!Array.isArray(out.characters)) {
+        out.characters = [];
+      } else {
+        out.characters = out.characters.filter(function (name) {
+          return typeof name === 'string' && name !== '';
+        });
+      }
     } catch (e) { /* corrupt storage — fall back to defaults */ }
     return out;
   }

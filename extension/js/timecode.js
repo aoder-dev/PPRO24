@@ -69,7 +69,16 @@
     var m = String(tc).trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[:;.](\d{1,3})$/);
     if (!m) return -1;
     var nominal = Math.max(1, Math.round(fps || 25));
-    var frames = ((+m[1]) * 3600 + (+m[2]) * 60 + (+m[3])) * nominal + (+m[4]);
+    var hh = +m[1], mm = +m[2], ss = +m[3], ff = +m[4];
+    var frames = (hh * 3600 + mm * 60 + ss) * nominal + ff;
+    if (isDropFrame(fps)) {
+      // Drop-frame timecode skips numbers, not actual frames. Undo the skip
+      // so the result is the same frame index framesToTimecode() started from:
+      // 2 frames per minute (4 at 59.94), except every 10th minute.
+      var dropFrames = Math.round((fps || 30) * 0.066666);
+      var totalMinutes = hh * 60 + mm;
+      frames -= dropFrames * (totalMinutes - Math.floor(totalMinutes / 10));
+    }
     return framesToTicks(frames, fps);
   }
 
@@ -77,8 +86,9 @@
   function humanDuration(ticks) {
     var secs = ticks / TICKS_PER_SECOND;
     if (secs < 60) return secs.toFixed(1) + 's';
-    var m = Math.floor(secs / 60);
-    var s = Math.round(secs % 60);
+    var total = Math.round(secs);
+    var m = Math.floor(total / 60);
+    var s = total % 60;
     return m + ':' + pad(s);
   }
 

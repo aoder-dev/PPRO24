@@ -91,13 +91,16 @@ function makeBin(name, nodeId) {
 }
 
 function makeSettings(width, height, fps, channels) {
+  // Match what Premiere actually returns: videoFrameRate and audioSampleRate
+  // are Time objects describing ONE frame / ONE sample, so `seconds` is the
+  // reciprocal of the rate (not the rate itself).
   return {
     videoFrameWidth: width,
     videoFrameHeight: height,
-    videoPixelAspectRatio: 1,
+    videoPixelAspectRatio: '1:1',
     audioChannelCount: channels,
-    audioSampleRate: 48000,
-    videoFrameRate: { ticks: TPS / fps, seconds: fps }
+    audioSampleRate: { ticks: TPS / 48000, seconds: 1 / 48000 },
+    videoFrameRate: { ticks: TPS / fps, seconds: 1 / fps }
   };
 }
 
@@ -375,7 +378,9 @@ console.log('\nClip scan');
   ok('reports sequence settings', () => {
     assert.strictEqual(res.data.sequence.fps, 24);
     assert.strictEqual(res.data.sequence.width, 1920);
+    assert.strictEqual(res.data.sequence.par, 1);
     assert.strictEqual(res.data.sequence.audioChannels, 2);
+    assert.strictEqual(res.data.sequence.audioSampleRate, 48000);
     assert.strictEqual(res.data.sequence.name, 'STEPS_SDR');
   });
   ok('carries media in/out and source identity', () => {
@@ -634,6 +639,15 @@ console.log('\nReuse, versioning, settings');
     assert.strictEqual(mismatch.ok, true, mismatch.error);
     assert.match(mismatch.data.warnings.join(' '), /width is 3840, Main \(Cut\) is 1920/);
   });
+  ok('reports a frame-rate mismatch instead of falling back silently', () => {
+    project._nextSequenceSettings = makeSettings(1920, 1080, 30, 2);
+    project._ignoreSetSettings = true;
+    const mismatch = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'FpsMismatch', cuts, options
+    });
+    assert.strictEqual(mismatch.ok, true, mismatch.error);
+    assert.match(mismatch.data.warnings.join(' '), /fps is 30, Main \(Cut\) is 24/);
+  });
 }
 
 /* ── 9. error protocol ──────────────────────────────────────────────── */
@@ -690,6 +704,16 @@ console.log('\nPanel modules (timecode.js, state.js)');
     assert.strictEqual(TC.timecodeToTicks('00:00:00:03', 24), f(3));
     assert.strictEqual(TC.timecodeToTicks('nonsense', 24), -1);
   });
+  ok('round-trips drop-frame timecode', () => {
+    assert.strictEqual(TC.timecodeToTicks('00:01:00;02', 29.97), TC.framesToTicks(1800, 29.97));
+    assert.strictEqual(TC.timecodeToTicks('00:10:00;00', 29.97), TC.framesToTicks(17982, 29.97));
+    assert.strictEqual(TC.framesToTimecode(TC.ticksToFrames(TC.timecodeToTicks('00:02:03;04', 29.97), 29.97), 29.97), '00:02:03;04');
+  });
+  ok('formats human durations without a 60-second remainder', () => {
+    assert.strictEqual(TC.humanDuration(TC.TICKS_PER_SECOND * 119.7), '2:00');
+    assert.strictEqual(TC.humanDuration(TC.TICKS_PER_SECOND * 61.2), '1:01');
+    assert.strictEqual(TC.humanDuration(TC.TICKS_PER_SECOND * 3.2), '3.2s');
+  });
   ok('expands the same naming tokens as the host', () => {
     assert.strictEqual(S.formatSequenceName('{character}', { character: 'Lilith' }), 'Lilith');
     assert.strictEqual(S.formatSequenceName('{character}_v{index}', { character: 'Lilith', index: 2 }), 'Lilith_v2');
@@ -714,6 +738,53 @@ console.log('\nPanel modules (timecode.js, state.js)');
     const loaded = S.load();
     assert.strictEqual(loaded.rootBinName, 'Custom Packs');
     assert.strictEqual(loaded.handlesEnabled, true);
+  });
+  ok('repairs a corrupt characters value instead of trusting it', () => {
+    store[S.STORAGE_KEY] = JSON.stringify({ characters: 'not-an-array' });
+    assert.deepStrictEqual(Array.from(S.load().characters), []);
+    store[S.STORAGE_KEY] = JSON.stringify({ characters: ['Lilith', 7, null] });
+    assert.deepStrictEqual(Array.from(S.load().characters), ['Lilith']);
+  });
+}
+
+/* ── 11. CEP shim ────────────────────────────────────────────────────── */
+console.log('\nCEP shim');
+{
+  let seenScript = null;
+  let callbackType = null;
+  let captured = null;
+  const fakeWindow = {
+    __adobe_cep__: {
+      evalScript(script, callback) {
+        seenScript = script;
+        callbackType = typeof callback;
+        captured = callback;
+      },
+      getSystemPath(kind) {
+        return kind === 'win'
+          ? 'file:///C:/Users/A%20B/extension'
+          : 'file:///Users/A%20B/extension';
+      }
+    }
+  };
+  const sandbox = { window: fakeWindow, setTimeout, String, Object, JSON, parseInt, isFinite, decodeURI };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'extension/lib/csinterface-lite.js'), 'utf8'), context);
+  const cs = new fakeWindow.CSInterface();
+
+  ok('passes a real callback function to CEP evalScript', () => {
+    let result = null;
+    cs.evalScript('app.version', (value) => { result = value; });
+    assert.strictEqual(seenScript, 'app.version');
+    assert.strictEqual(callbackType, 'function');
+    assert.strictEqual(typeof captured, 'function');
+    captured('24.6.0');
+    assert.strictEqual(result, '24.6.0');
+  });
+
+  ok('turns CEP file URLs into OS paths for ExtendScript', () => {
+    assert.strictEqual(cs.getSystemPath('win'), 'C:/Users/A B/extension');
+    assert.strictEqual(cs.getSystemPath('mac'), '/Users/A B/extension');
   });
 }
 

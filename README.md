@@ -88,7 +88,7 @@ Character Scenepack Builder**. Full steps:
   `ok/error` protocol.
 - **Not** verified: behaviour inside a real Premiere Pro 2024 session (no host
   available here). `Sequence.setSettings`, `createNewSequenceFromClips`,
-  `TrackItem.remove` and the `getOutPoint(4)` media-length assumption are the
+  `TrackItem.remove` and the `getOutPoint()` media-length assumption are the
   places to watch; each is guarded by try/catch with a documented fallback, and
   the build reports any setting mismatch back to the panel.
 

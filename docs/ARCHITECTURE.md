@@ -155,7 +155,7 @@ chronological Main (Cut) order are structural, not a post-pass.
 `spbMediaDuration` tries, in order:
 
 1. XMP `Column.Intrinsic.MediaDuration` (exact when present).
-2. `projectItem.getOutPoint(4)` — equal to the media end for unmarked footage.
+2. `projectItem.getOutPoint()` — equal to the media end for unmarked footage.
 3. `0` → "unknown"; tail handles are refused rather than guessed.
 
 Results are cached per `nodeId` for the session.
@@ -177,6 +177,13 @@ verify: compareSettings(want, got) → mismatches surfaced as warnings
 `Sequence.setSettings` is not honoured by every build/media pair, so the result
 is always verified and the panel reports e.g.
 `width is 3840, Main (Cut) is 1920` instead of silently producing a mismatched pack.
+
+Sequence settings are read through the shapes Premiere actually returns:
+`videoFrameRate` and `audioSampleRate` are `Time` objects describing **one
+frame / one sample**, so the rate is `TICKS_PER_SECOND / ticks` (their `seconds`
+field is the reciprocal), and `videoPixelAspectRatio` is a string such as
+`"1:1"`. Reading `.seconds` directly would report 1/fps and the host would
+silently fall back to 25 fps.
 
 ### 3.5 Insertion
 
