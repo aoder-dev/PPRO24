@@ -1693,4 +1693,60 @@ console.log('\nBuild manifest');
   });
 }
 
+/* ── 24. incremental rebuild ────────────────────────────────────────── */
+console.log('\nIncremental rebuild');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+  const validate = (list, opts) => invoke(ctx, 'validateJob', {
+    sourceSequenceId: 'src',
+    characters: list.map((c) => ({ character: c.character, cuts: c.cuts })),
+    options: opts || options,
+    videoTrackIndex: 0
+  });
+
+  invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts, options });
+  const same = validate([{ character: 'Lilith', cuts }]);
+  ok('marks a character unchanged when cuts, settings and source match', () => {
+    assert.strictEqual(same.ok, true, same.error);
+    assert.strictEqual(same.data.characters[0].unchanged, true);
+    assert.ok(same.data.characters[0].manifest, 'the manifest was not read');
+    assert.strictEqual(same.data.characters[0].signature, ctx.spbSignatureOf(cuts));
+  });
+
+  const fewer = validate([{ character: 'Lilith', cuts: cuts.slice(0, 2) }]);
+  ok('marks it changed when the cut list changes', () => {
+    assert.strictEqual(fewer.data.characters[0].unchanged, false);
+  });
+
+  const setOpts = Object.assign({}, options, { handles: { enabled: true, frames: 3 } });
+  const settings = validate([{ character: 'Lilith', cuts }], setOpts);
+  ok('marks it changed when the build settings change', () => {
+    assert.strictEqual(settings.data.characters[0].unchanged, false);
+    assert.notStrictEqual(settings.data.optionsKey, same.data.optionsKey);
+  });
+
+  const originalStart = project.sequences.find((s) => s.sequenceID === 'src').videoTracks[0]._clips[0].start.ticks;
+  project.sequences.find((s) => s.sequenceID === 'src').videoTracks[0]._clips[0].start.ticks = f(1);
+  const recut = validate([{ character: 'Lilith', cuts }]);
+  ok('marks it changed when the source sequence was re-cut', () => {
+    assert.notStrictEqual(recut.data.sourceFingerprint, same.data.sourceFingerprint);
+    assert.strictEqual(recut.data.characters[0].unchanged, false);
+  });
+  project.sequences.find((s) => s.sequenceID === 'src').videoTracks[0]._clips[0].start.ticks = originalStart;
+
+  ok('a never-built character is not marked unchanged', () => {
+    const fresh = validate([{ character: 'Priscilla', cuts }]);
+    assert.strictEqual(fresh.data.characters[0].unchanged, false);
+    assert.strictEqual(fresh.data.characters[0].manifest, null);
+  });
+}
+
 console.log('\n' + checks + ' checks passed.');

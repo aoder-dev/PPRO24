@@ -140,6 +140,11 @@ function sleep(window, ms) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+function commandOf(script) {
+  const match = /invoke\("([^"]+)"/.exec(script);
+  return match ? match[1] : '';
+}
+
 function press(window, target, key, extra) {
   const ev = new window.KeyboardEvent('keydown', Object.assign({ key: key, bubbles: true, cancelable: true }, extra || {}));
   target.dispatchEvent(ev);
@@ -214,6 +219,14 @@ async function main() {
       if (d.getElementById('handleFrames').disabled !== false) { throw new Error('frame count should be enabled'); }
       if (d.getElementById('handleNote').textContent.indexOf('neighbouring shot') < 0) {
         throw new Error('the handle note does not describe the unsafe setting: ' + d.getElementById('handleNote').textContent);
+      }
+    });
+
+    await ok('defaults incremental rebuild to off and persists it', () => {
+      if (d.getElementById('incrementalRebuild').checked !== false) { throw new Error('incremental rebuild should default to off'); }
+      toggle(app.window, d.getElementById('incrementalRebuild'), true);
+      if (storedSettings(app.window).incrementalRebuild !== true) {
+        throw new Error('incrementalRebuild was not persisted');
       }
     });
 
@@ -590,7 +603,8 @@ async function main() {
       if (text.indexOf('verification failed') < 0) { throw new Error('no verification failure was logged: ' + text); }
       if (text.indexOf('V1 holds 2 clip(s)') < 0) { throw new Error('the verification detail was not logged'); }
       if (d.getElementById('status').textContent.indexOf('Built 1') < 0) {
-        throw new Error('the build summary was lost: ' + d.getElementById('status').textContent);
+        throw new Error('the build summary was lost: ' + d.getElementById('status').textContent +
+          ' | log: ' + d.getElementById('logBody').textContent);
       }
     });
     app.window.close();
@@ -648,6 +662,85 @@ async function main() {
       if (!d.getElementById('btnUndoMarkers').disabled) { throw new Error('undo stayed available after restoring'); }
     });
     app.window.close();
+  }
+
+  console.log('\nIncremental rebuild');
+  {
+    const rowFor = (character, unchanged) => ({
+      character: character, requested: 3, valid: 3, failed: 0, failures: [], warnings: [],
+      durationTicks: f(80), sequenceName: character, exists: true, existingClips: 3,
+      binNameCollisions: [], unchanged: unchanged
+    });
+    const makeApp = (rows) => boot({
+      settings: { characters: ['Lilith', 'Cinderella'], incrementalRebuild: true },
+      onEval: (script) => {
+        const command = commandOf(script);
+        if (command === 'validateJob') {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              sequence: { name: 'STEPS_SDR', fps: FPS }, characters: rows(),
+              totalDurationTicks: f(160), options: {}
+            }
+          });
+        }
+        if (command === 'buildCharacter') {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              character: 'Lilith', inserted: 3, requestedCuts: 3, skipped: 0, failures: [], warnings: [],
+              binPath: 'Character Scenepacks / Lilith', sequenceName: 'Lilith', sequenceId: 'built-1',
+              durationTicks: f(80), reused: true, verified: true,
+              verification: { ok: true, clipCount: 3, expectedClips: 3, durationTicks: f(80), expectedDurationTicks: f(80), issues: [] },
+              manifest: { signature: 'abc' }
+            }
+          });
+        }
+        return defaultEval(script);
+      }
+    });
+
+    const assignBoth = (app) => {
+      const d = app.document;
+      d.getElementById('btnScan').click();
+      return settle(app.window, 6).then(() => {
+        press(app.window, d.body, 'ArrowDown');
+        press(app.window, d.body, '1');   // Cinderella
+        press(app.window, d.body, 'ArrowDown');
+        press(app.window, d.body, '2');   // Lilith
+      });
+    };
+
+    const app = await makeApp(() => [rowFor('Cinderella', true), rowFor('Lilith', false)]);
+    await assignBoth(app);
+    app.document.getElementById('btnBuild').click();
+    await sleep(app.window, 400);
+    await ok('skips a character whose manifest says it is unchanged', () => {
+      const builds = app.calls.filter((s) => commandOf(s) === 'buildCharacter');
+      if (builds.length !== 1) { throw new Error('expected 1 build, got ' + builds.length); }
+      const text = app.document.getElementById('logBody').textContent;
+      if (text.indexOf('Cinderella: cuts, settings and source are unchanged') < 0) {
+        throw new Error('the skip was not logged: ' + text);
+      }
+      if (text.indexOf('Incremental build: 1 unchanged character(s) skipped') < 0) {
+        throw new Error('the incremental summary was not logged');
+      }
+    });
+    app.window.close();
+
+    const stale = await makeApp(() => [rowFor('Cinderella', true), rowFor('Lilith', true)]);
+    await assignBoth(stale);
+    stale.document.getElementById('btnBuild').click();
+    await sleep(stale.window, 400);
+    await ok('builds nothing when every character is unchanged', () => {
+      if (stale.calls.filter((s) => commandOf(s) === 'buildCharacter').length !== 0) {
+        throw new Error('a build ran even though nothing changed');
+      }
+      if (stale.document.getElementById('status').textContent.indexOf('Nothing to rebuild') < 0) {
+        throw new Error('the status did not report an up-to-date project: ' + stale.document.getElementById('status').textContent);
+      }
+    });
+    stale.window.close();
   }
 
   console.log('\n' + checks + ' panel checks passed.');

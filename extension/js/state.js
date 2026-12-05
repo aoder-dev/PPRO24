@@ -17,6 +17,7 @@
       namePattern: '{character}',
       existingPolicy: 'reuse',
       keepPreviousBuild: false,
+      incrementalRebuild: false,
       // Assembly
       placement: 'contiguous',
       audioMode: 'none',

@@ -2150,6 +2150,8 @@ function spbApiValidateJob(args) {
     var trackIndex = Math.max(0, Math.round(spbNum(args.videoTrackIndex)));
     var bounds = (opts.handles.enabled && opts.handles.sceneSafe)
         ? spbTrackBounds(source, trackIndex, info) : [];
+    var sourceFingerprint = spbSourceFingerprint(source, trackIndex, info);
+    var optionsKey = spbOptionsKey(opts);
 
     for (i = 0; i < chars.length; i++) {
         character = spbSanitizeName(chars[i].character) || 'Character';
@@ -2165,6 +2167,12 @@ function spbApiValidateJob(args) {
             targetBin = spbFindBin(targetBin, spbSanitizeName(character) || 'Character');
         }
         existingSeq = targetBin ? spbFindChildSequence(targetBin, seqName) : null;
+        var signature = spbSignatureOf(chars[i].cuts || []);
+        var manifest = existingSeq ? spbReadManifest(existingSeq) : null;
+        // Unchanged means the same cuts, settings and source as the last build.
+        var unchanged = !!(manifest && manifest.signature === signature &&
+            manifest.optionsKey === optionsKey &&
+            manifest.sourceFingerprint === sourceFingerprint);
 
         // Version mode creates a sibling bin per build, so a bin that differs
         // only in case would split the same character across two bins.
@@ -2200,7 +2208,10 @@ function spbApiValidateJob(args) {
             sequenceName: seqName,
             exists: !!existingSeq,
             existingClips: existingSeq ? spbCountClips(existingSeq) : 0,
-            binNameCollisions: collisions
+            binNameCollisions: collisions,
+            signature: signature,
+            manifest: manifest,
+            unchanged: unchanged
         });
     }
 
@@ -2208,7 +2219,9 @@ function spbApiValidateJob(args) {
         sequence: info,
         characters: out,
         totalDurationTicks: total,
-        options: opts
+        options: opts,
+        sourceFingerprint: sourceFingerprint,
+        optionsKey: optionsKey
     };
 }
 

@@ -146,6 +146,10 @@
           <input id="keepPreviousBuild" type="checkbox"/>
           <span>Keep a copy of the previous build</span>
         </label>
+        <label class="check" title="Skip characters whose cuts and build settings have not changed since their last build">
+          <input id="incrementalRebuild" type="checkbox"/>
+          <span>Rebuild only changed characters</span>
+        </label>
       </div>
       <p class="meta-line">Tokens: <code>{character}</code> <code>{source}</code> <code>{date}</code> <code>{time}</code> <code>{index}</code></p>
       <p class="meta-line" id="patternPreview"></p>

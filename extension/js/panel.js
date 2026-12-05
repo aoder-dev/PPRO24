@@ -131,6 +131,7 @@
     $('namePattern').value = settings.namePattern || '{character}';
     $('existingPolicy').value = settings.existingPolicy === 'version' ? 'version' : 'reuse';
     $('keepPreviousBuild').checked = settings.keepPreviousBuild === true;
+    $('incrementalRebuild').checked = settings.incrementalRebuild === true;
     $('audioMode').value = settings.audioMode === 'linked' ? 'linked' : 'none';
     $('handlesEnabled').checked = settings.handlesEnabled === true;
     $('handleFrames').value = String(settings.handleFrames == null ? 6 : settings.handleFrames);
@@ -154,6 +155,7 @@
       namePattern: $('namePattern').value,
       existingPolicy: $('existingPolicy').value,
       keepPreviousBuild: $('keepPreviousBuild').checked,
+      incrementalRebuild: $('incrementalRebuild').checked,
       placement: $('placementTimecode').checked ? 'timecode' : 'contiguous',
       audioMode: $('audioMode').value,
       handles: {
@@ -171,6 +173,7 @@
     settings.namePattern = opts.namePattern;
     settings.existingPolicy = opts.existingPolicy;
     settings.keepPreviousBuild = opts.keepPreviousBuild;
+    settings.incrementalRebuild = opts.incrementalRebuild;
     settings.placement = opts.placement;
     settings.audioMode = opts.audioMode;
     settings.handlesEnabled = opts.handles.enabled;
@@ -909,7 +912,8 @@
       res.characters.length + ' character(s)', 'ok');
     res.characters.forEach(function (c) {
       log('  ' + c.character + ': ' + c.valid + '/' + c.requested + ' clips \u2192 ' + c.sequenceName +
-        ' (' + TC.humanDuration(c.durationTicks) + ')', c.failed ? 'warn' : '');
+        ' (' + TC.humanDuration(c.durationTicks) + ')' +
+        (c.unchanged ? ' \u00b7 unchanged since its last build' : ''), c.failed ? 'warn' : '');
       (c.warnings || []).forEach(function (w) { log('    ' + w, 'warn'); });
       (c.failures || []).forEach(function (f) { log('    cut #' + f.index + ': ' + f.reason, 'err'); });
       if (c.failed > (c.failures || []).length) {
@@ -1002,6 +1006,7 @@
     var inserted = 0;
     var skipped = 0;
     var built = 0;
+    var skippedUnchanged = 0;
     var aborted = false;
 
     state.cancelRequested = false;
@@ -1049,6 +1054,34 @@
           setBusy(false);
           return null;
         }
+      }
+
+      // Incremental mode: the manifest on each built sequence records its cut
+      // signature, options and source, so an unchanged character can be kept.
+      if (opts.incrementalRebuild) {
+        payload = payload.filter(function (entry) {
+          var row = null;
+          validation.characters.forEach(function (c) {
+            if (!row && sameName(c.character, entry.character)) { row = c; }
+          });
+          if (row && row.unchanged) {
+            skippedUnchanged++;
+            log(entry.character + ': cuts, settings and source are unchanged since its last build; skipped.', 'ok');
+            return false;
+          }
+          return true;
+        });
+        total = payload.length;
+        if (!payload.length) {
+          aborted = true;
+          log('Nothing to rebuild: every character matches its last build.', 'ok');
+          setStatus('Nothing to rebuild', 'ok');
+          setProgress(1, 'Up to date');
+          setBusy(false);
+          return null;
+        }
+        log('Incremental build: ' + skippedUnchanged + ' unchanged character(s) skipped, ' +
+          payload.length + ' to rebuild.', '');
       }
 
       var chain = Promise.resolve();
@@ -1103,7 +1136,8 @@
       setProgress(1, 'Done');
       if (built) {
         setStatus('Built ' + built + ' sequence(s), inserted ' + inserted + ' clip(s).', 'ok');
-        log('Finished: ' + inserted + ' clip(s) inserted, ' + skipped + ' skipped.', 'ok');
+        log('Finished: ' + inserted + ' clip(s) inserted, ' + skipped + ' skipped' +
+          (skippedUnchanged ? ', ' + skippedUnchanged + ' unchanged character(s) left as they were' : '') + '.', 'ok');
       } else {
         setStatus('Nothing was built', 'warn');
       }
@@ -1641,10 +1675,12 @@
       }
     });
 
-    ['rootBinName', 'namePattern', 'perCharBin', 'existingPolicy', 'keepPreviousBuild', 'audioMode',
+    ['rootBinName', 'namePattern', 'perCharBin', 'existingPolicy', 'keepPreviousBuild',
+      'incrementalRebuild', 'audioMode',
       'handlesEnabled', 'handleFrames', 'handlesSceneSafe', 'detectMode'].forEach(function (id) {
       on($(id), (id === 'handlesEnabled' || id === 'perCharBin' || id === 'namePattern' ||
-        id === 'rootBinName' || id === 'handleFrames' || id === 'keepPreviousBuild') ? 'input' : 'change', function () {
+        id === 'rootBinName' || id === 'handleFrames' || id === 'keepPreviousBuild' ||
+        id === 'incrementalRebuild') ? 'input' : 'change', function () {
         if (id === 'handlesEnabled') {
           $('handleFrames').disabled = !$('handlesEnabled').checked;
           $('handlesSceneSafe').disabled = !$('handlesEnabled').checked;
