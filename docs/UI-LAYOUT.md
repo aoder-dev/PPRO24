@@ -13,7 +13,7 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 ```
 ┌───────────────────────────────────────────────────────────┐
 │ Character Scenepacks  [Diagnostics][Records][Self-test] ↻ │  header
-│ Premiere Pro · hostscript v1.5.0                          │
+│ Premiere Pro · hostscript v2.0.0                          │
 ├───────────────────────────────────────────────────────────┤
 │ ① MAIN (CUT) SOURCE                                       │
 │ [ STEPS_SDR  ·  active           ▾ ] [Refresh] [Active]   │
