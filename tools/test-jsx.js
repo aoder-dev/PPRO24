@@ -2167,6 +2167,32 @@ console.log('\nPlan preview');
     assert.strictEqual(lilith.cuts[0].inFrame, 3);
   });
 
+  ok('matches the checked-in plan fixture', () => {
+    // A structural snapshot of the plan: it catches a refactor that changes
+    // insert positions or naming without changing the assertion-style tests.
+    // Regenerate deliberately with: UPDATE_FIXTURES=1 node tools/test-jsx.js
+    const fixture = path.join(ROOT, 'tools/fixtures/plan-preview.json');
+    const actual = JSON.parse(JSON.stringify(res.data.characters.map((entry) => ({
+      character: entry.character,
+      sequenceName: entry.sequenceName,
+      binPath: entry.binPath,
+      clipCount: entry.clipCount,
+      durationTicks: entry.durationTicks,
+      cuts: entry.cuts.map((cut) => ({
+        index: cut.index, clipName: cut.clipName, startTc: cut.startTc, endTc: cut.endTc,
+        insertTc: cut.insertTc, inFrame: cut.inFrame, outFrame: cut.outFrame
+      }))
+    }))));
+    if (process.env.UPDATE_FIXTURES === '1') {
+      fs.mkdirSync(path.dirname(fixture), { recursive: true });
+      fs.writeFileSync(fixture, JSON.stringify(actual, null, 2) + '\n');
+      return;
+    }
+    assert.ok(fs.existsSync(fixture),
+      'tools/fixtures/plan-preview.json is missing; run UPDATE_FIXTURES=1 node tools/test-jsx.js');
+    assert.deepStrictEqual(actual, JSON.parse(fs.readFileSync(fixture, 'utf8')));
+  });
+
   ok('creates nothing in the project', () => {
     assert.strictEqual(project.sequences.length, 1);
     assert.strictEqual(project.rootItem._children.map((b) => b.name).indexOf('Character Scenepacks'), -1);

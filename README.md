@@ -139,7 +139,7 @@ Character Scenepack Builder**. Full steps:
 
 ## Verified vs. not verified
 
-- Verified in this repo (`tools/check.sh`): **150 host assertions + 55 panel
+- Verified in this repo (`tools/check.sh`): **151 host assertions + 55 panel
   assertions + 12 timecode checks**, jsdom booting the real `index.html`. Every
   panel file parses and every version field agrees.
   The ExtendScript host runs against a stubbed Premiere DOM — JSON shim
@@ -154,7 +154,9 @@ Character Scenepack Builder**. Full steps:
   source audit, post-build verification, build manifests and incremental
   skipping, XML export (including the file-written check), the `SPB settings`
   record (write/read after a host reload, size refusal, prefix isolation) and the
-  plan preview (rows, insert times, nothing created), the self-test's full
+  plan preview (rows, insert times, nothing created, compared against
+  `tools/fixtures/plan-preview.json`; regenerate with `UPDATE_FIXTURES=1 node
+  tools/test-jsx.js`), the self-test's full
   create → verify → delete cycle, session persistence and the `ok/error`
   protocol. The panel suite covers boot/settings, scan and cut table, keyboard
   labelling, review queue, Timeline selection, playhead sync, marker undo,

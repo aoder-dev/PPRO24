@@ -1,0 +1,47 @@
+[
+  {
+    "character": "Lilith",
+    "sequenceName": "Lilith",
+    "binPath": "Character Scenepacks / Lilith",
+    "clipCount": 2,
+    "durationTicks": 338688000000,
+    "cuts": [
+      {
+        "index": 1,
+        "clipName": "STEPS",
+        "startTc": "00:00:00:00",
+        "endTc": "00:00:00:17",
+        "insertTc": "00:00:00:00",
+        "inFrame": 3,
+        "outFrame": 20
+      },
+      {
+        "index": 2,
+        "clipName": "STEPS",
+        "startTc": "00:00:00:20",
+        "endTc": "00:00:01:11",
+        "insertTc": "00:00:00:17",
+        "inFrame": 30,
+        "outFrame": 45
+      }
+    ]
+  },
+  {
+    "character": "Cinderella",
+    "sequenceName": "Cinderella",
+    "binPath": "Character Scenepacks / Cinderella",
+    "clipCount": 1,
+    "durationTicks": 508032000000,
+    "cuts": [
+      {
+        "index": 3,
+        "clipName": "STEPS",
+        "startTc": "00:00:01:16",
+        "endTc": "00:00:03:16",
+        "insertTc": "00:00:00:00",
+        "inFrame": 50,
+        "outFrame": 98
+      }
+    ]
+  }
+]
