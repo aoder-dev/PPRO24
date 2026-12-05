@@ -1588,6 +1588,45 @@ function spbApiScanSequence(args) {
     };
 }
 
+/**
+ * Moves the Timeline playhead to a scanned cut (ticks). Premiere only shows a
+ * CTI for the sequence that is open in the Timeline, so a sequence that is not
+ * active is reported instead of moved silently.
+ */
+function spbApiSeekSequence(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No Main (Cut) sequence: nothing is active and the saved sequence is gone. Pick one and refresh.');
+    }
+    var id = String(sequence.sequenceID);
+    var activeId = spbActiveSequenceId();
+    var target = Math.max(0, spbTicks(args.ticks));
+    var out = {
+        sequenceId: id,
+        activeSequenceId: activeId,
+        active: activeId === id,
+        targetTicks: target,
+        moved: false,
+        reason: ''
+    };
+    if (activeId !== id) {
+        out.reason = 'The scanned sequence is not the one open in the Timeline, so the playhead did not move.';
+        return out;
+    }
+    if (typeof sequence.setPlayerPosition !== 'function') {
+        out.reason = 'This Premiere build does not expose Sequence.setPlayerPosition().';
+        return out;
+    }
+    try {
+        sequence.setPlayerPosition(target);
+        out.moved = true;
+    } catch (e) {
+        out.reason = 'Premiere refused setPlayerPosition(): ' + spbMsg(e);
+    }
+    return out;
+}
+
 function spbApiValidateJob(args) {
     spbEnsureProject();
     var source = spbResolveSequence(args.sourceSequenceId);
@@ -1922,6 +1961,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'scanSequence') { data = spbApiScanSequence(args); }
         else if (command === 'validateJob') { data = spbApiValidateJob(args); }
         else if (command === 'buildCharacter') { data = spbApiBuildCharacter(args); }
+        else if (command === 'seekSequence') { data = spbApiSeekSequence(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }
         else if (command === 'selfTest') { data = spbApiSelfTest(args); }

@@ -199,6 +199,10 @@ function makeSequence(name, id, settings) {
     _refuseSetSettings: false,
     markers: makeMarkerStore(),
     end: { ticks: 0 },
+    _playerPosition: 0,
+    // Documented API: the Timeline playhead position, in ticks.
+    setPlayerPosition(ticks) { sequence._playerPosition = ticks; return true; },
+    getPlayerPosition() { return { ticks: sequence._playerPosition }; },
     getSettings() { return sequence._settings; },
     setSettings(next) {
       if (sequence._refuseSetSettings) throw new Error('setSettings is not supported for this sequence');
@@ -1166,6 +1170,39 @@ console.log('\nDocumented project/marker APIs');
     assert.strictEqual(res.ok, true, res.error);
     const marker = source.markers._list[source.markers._list.length - 1];
     assert.deepStrictEqual(Array.from(marker._colorArgs), [3, source.markers._list.length - 1]);
+  });
+}
+
+/* ── 17. playhead sync ──────────────────────────────────────────────── */
+console.log('\nPlayhead sync');
+{
+  const project = makeProject();
+  const source = buildSourceSequence(project);
+  const ctx = loadHost(project);
+  project.activeSequence = source;
+
+  const moved = invoke(ctx, 'seekSequence', { sequenceId: 'src', ticks: f(20) });
+  ok('moves the playhead of the active sequence', () => {
+    assert.strictEqual(moved.ok, true, moved.error);
+    assert.strictEqual(moved.data.moved, true);
+    assert.strictEqual(moved.data.active, true);
+    assert.strictEqual(moved.data.targetTicks, f(20));
+    assert.strictEqual(source._playerPosition, f(20));
+  });
+
+  project.activeSequence = null;
+  const inactive = invoke(ctx, 'seekSequence', { sequenceId: 'src', ticks: f(40) });
+  ok('does not pretend to move when another sequence is active', () => {
+    assert.strictEqual(inactive.data.moved, false);
+    assert.strictEqual(inactive.data.active, false);
+    assert.match(inactive.data.reason, /not the one open in the Timeline/);
+    assert.strictEqual(source._playerPosition, f(20));
+  });
+
+  ok('fails clearly for a sequence that no longer exists', () => {
+    const bad = invoke(ctx, 'seekSequence', { sequenceId: 'gone', ticks: 0 });
+    assert.strictEqual(bad.ok, false);
+    assert.match(bad.error, /No Main \(Cut\) sequence/);
   });
 }
 

@@ -76,6 +76,7 @@ function defaultEval(script) {
   let data = {};
   if (command === 'getSequences') { data = defaultSequences(); }
   else if (command === 'scanSequence') { data = scanPayload(); }
+  else if (command === 'seekSequence') { data = { moved: true, active: true, sequenceId: 'src', targetTicks: 0, reason: '' }; }
   else if (command === 'ping') { data = { version: '1.2.0', projectOpen: true }; }
   return JSON.stringify({ ok: true, data: data });
 }
@@ -118,6 +119,10 @@ async function boot(options) {
   await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }));
   await settle(window, 5);
   return { dom: dom, window: window, document: window.document, calls: calls };
+}
+
+function sleep(window, ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 function press(window, target, key, extra) {
@@ -367,6 +372,48 @@ async function main() {
       if (d.querySelectorAll('#cutTable .cut-row').length !== 3) { throw new Error('the table stayed filtered'); }
     });
 
+    app.window.close();
+  }
+
+  console.log('\nPlayhead sync');
+  {
+    const app = await boot();
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+
+    await ok('asking for a cut seeks the host playhead', async () => {
+      press(app.window, d.body, 'ArrowDown');
+      await sleep(app.window, 140);
+      if (!app.calls.some((s) => s.indexOf('seekSequence') >= 0)) {
+        throw new Error('the panel never asked the host to move the playhead');
+      }
+      if (d.getElementById('status').textContent.indexOf('not active') >= 0) {
+        throw new Error('the status wrongly reported an inactive sequence');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      onEval: (script) => (script.indexOf('seekSequence') >= 0
+        ? JSON.stringify({ ok: true, data: { moved: false, active: false, reason: 'The scanned sequence is not the one open in the Timeline.' } })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    press(app.window, d.body, 'ArrowDown');
+    await sleep(app.window, 140);
+    await ok('reports an inactive sequence instead of moving the wrong playhead', () => {
+      if (d.getElementById('logBody').textContent.indexOf('not the one open in the Timeline') < 0) {
+        throw new Error('the refusal was not logged: ' + d.getElementById('logBody').textContent);
+      }
+      if (d.getElementById('status').textContent.indexOf('not active') < 0) {
+        throw new Error('the status did not mention the inactive sequence');
+      }
+    });
     app.window.close();
   }
 

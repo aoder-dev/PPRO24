@@ -285,6 +285,7 @@
       updateHistoryButtons();
       state.selected = {};
       state.focused = null;
+      seekLastIndex = null;
       state.rowLimit = ROW_PAGE;
       settings.sourceSequenceId = sequenceId;
       S.save(settings);
@@ -407,6 +408,41 @@
     return $('cutTable').querySelector('.cut-row[data-index="' + index + '"]');
   }
 
+  function cutByIndex(index) {
+    var hit = null;
+    state.cuts.forEach(function (cut) { if (cut.index === index) { hit = cut; } });
+    return hit;
+  }
+
+  var seekTimer = null;
+  var seekLastIndex = null;
+
+  /**
+   * Drops the Timeline CTI on the cut being labelled. Host calls are
+   * serialised, so this is debounced and skipped while a build is running.
+   */
+  function syncPlayhead(index) {
+    var cut = cutByIndex(index);
+    if (!cut) { return; }
+    if (seekLastIndex === index) { return; }
+    seekLastIndex = index;
+    if (seekTimer) { clearTimeout(seekTimer); }
+    seekTimer = setTimeout(function () {
+      seekTimer = null;
+      if (state.busy || !state.cuts.length) { return; }
+      var sequenceId = $('seqSelect').value;
+      if (!sequenceId) { return; }
+      host.call('seekSequence', { sequenceId: sequenceId, ticks: cut.start }).then(function (res) {
+        if (!res.moved && res.reason) {
+          log(res.reason, 'warn');
+          setStatus('Playhead not moved: sequence is not active', 'warn');
+        }
+      }).catch(function (err) {
+        log('Playhead sync failed: ' + err.message, 'warn');
+      });
+    }, 80);
+  }
+
   function focusCut(index) {
     state.focused = (index === null || index === undefined) ? null : Number(index);
     renderTable();
@@ -414,6 +450,7 @@
     if (row && typeof row.scrollIntoView === 'function') {
       row.scrollIntoView({ block: 'nearest' });
     }
+    if (state.focused !== null) { syncPlayhead(state.focused); }
     return row;
   }
 
@@ -1366,6 +1403,7 @@
       if (ev.target.tagName === 'INPUT') { return; }
       state.focused = index;
       setSelected(index, !state.selected[index]);
+      syncPlayhead(index);
     });
 
     on($('cutTable'), 'change', function (ev) {
