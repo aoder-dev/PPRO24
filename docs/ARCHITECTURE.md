@@ -82,6 +82,33 @@ Nothing in the project is modified.
  "headClamps":1,"tailClamps":0,"unknownTail":0,"durationTicks":63000000000}
 ```
 
+### `writeMarkers` → args `{sequenceId, prefix, mode:"sync"|"add", clearUnassigned, colorIndex, cuts:[{index,start,end,clipName,characters:[…]}]}`
+Writes the assignment of every cut as a **sequence marker** on the Main (Cut),
+named `prefix + characters.join(', ')` at the cut start, so the labelling lives
+in the project and is visible on the timeline.
+
+```json
+{"sequenceId":"…","sequenceName":"STEPS_SDR","prefix":"Char: ","mode":"sync",
+ "written":12,"updated":2,"unchanged":28,"cleared":1,"requested":43,
+ "totalMarkers":15,"failures":[],"warnings":[]}
+```
+
+A marker belongs to the panel when its name starts with the prefix. `sync`
+renames the marker already at that position (matched within half a frame),
+`add` always creates a new one. A cut whose `characters` list is empty clears
+the marker it had, so the timeline always reflects the current assignment.
+Markers from Scene Edit Detection (`Scene 3`) or the editor are never touched.
+Declaration: `Sequence.markers.createMarker(seconds)` — sequence markers take
+**seconds**, not ticks. Deletion tries `Marker.remove()` then
+`MarkerCollection.deleteMarker()`; if neither exists on the build, the stale
+marker is renamed `prefix + "(unassigned)"` and a warning is returned (a later
+assignment reuses it, so duplicates still cannot pile up).
+
+### `clearMarkers` → args `{sequenceId, prefix}`
+Deletes only the markers whose name starts with the prefix, back to front so the
+collection is not renumbered mid-loop. Returns `found`, `removed`, `refused`,
+`totalMarkers`. `refused > 0` means the host exposes no marker delete API.
+
 ### `options`
 ```json
 {

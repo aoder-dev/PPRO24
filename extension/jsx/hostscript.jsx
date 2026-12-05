@@ -14,6 +14,8 @@
  *      scanSequence      -> cut list from V(n) clips, or from scene markers
  *      validateJob       -> dry-run of the build plan (no project changes)
  *      buildCharacter    -> one character: bin + sequence + contiguous inserts
+ *      writeMarkers      -> sync assignments to sequence markers on the Main (Cut)
+ *      clearMarkers      -> remove only the markers written under a prefix
  *
  *  Everything is deliberately stateless apart from two caches (media items and
  *  media durations); the panel may abort the job at any character boundary.
@@ -23,7 +25,7 @@
  * ============================================================================
  */
 
-var SPB_VERSION = '1.0.0';
+var SPB_VERSION = '1.1.0';
 var SPB_TPS = 254016000000;   // Premiere's ticks per second
 var SPB_MEDIA = {};           // nodeId -> ProjectItem (live references)
 var SPB_DURATIONS = {};       // nodeId -> media duration in ticks
@@ -1021,6 +1023,262 @@ function spbRestoreMarks(item, rec) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Marker write-back: assignments -> sequence markers on the Main (Cut)
+ * ---------------------------------------------------------------------------
+ * A marker is "ours" when its name starts with the prefix, so a re-run renames
+ * the marker that is already there instead of piling up duplicates. Markers
+ * from other tools (Scene Edit Detection writes "Scene N") are never touched.
+ */
+var SPB_MARKER_PREFIX = 'Char: ';
+
+function spbMarkerPrefix(raw) {
+    // Leading whitespace is trimmed, the trailing space is meaningful: it is
+    // what separates the prefix from the character list in the marker name.
+    var p = String(raw === null || raw === undefined ? '' : raw);
+    while (p.length && ' \t\r\n'.indexOf(p.charAt(0)) >= 0) { p = p.substring(1); }
+    return p ? p : SPB_MARKER_PREFIX;
+}
+
+/** HH:MM:SS:FF (non-drop, nominal rate) for marker comments. */
+function spbTc(ticks, fps) {
+    var frame = spbFrameTicks(fps);
+    var nominal = Math.round(spbNum(fps)) || 25;
+    var total = frame > 0 ? Math.round(spbNum(ticks) / frame) : 0;
+    if (total < 0) { total = 0; }
+    var secs = Math.floor(total / nominal);
+    return spbPad2(Math.floor(secs / 3600)) + ':' + spbPad2(Math.floor(secs / 60) % 60) + ':' +
+        spbPad2(secs % 60) + ':' + spbPad2(total % nominal);
+}
+
+/** MarkerCollection count: numMarkers (Premiere) or numItems/length (stubs). */
+function spbMarkerCount(markers) {
+    var n = 0;
+    if (!markers) { return 0; }
+    try { n = markers.numMarkers; } catch (e) { n = 0; }
+    if (n === undefined || n === null) {
+        try { n = markers.numItems; } catch (e2) { n = 0; }
+    }
+    if (!n) {
+        try { n = markers.length; } catch (e3) { n = 0; }
+    }
+    return spbNum(n);
+}
+
+function spbMarkerAt(markers, i) {
+    try { return markers[i]; } catch (e) { return null; }
+}
+
+function spbMarkerStart(marker) {
+    try { return spbTicks(marker.start); } catch (e) { return 0; }
+}
+
+function spbMarkerName(marker) {
+    try { return String(marker.name === null || marker.name === undefined ? '' : marker.name); } catch (e) { return ''; }
+}
+
+function spbStartsWith(text, prefix) {
+    var s = String(text);
+    return prefix.length > 0 && s.substring(0, prefix.length) === prefix;
+}
+
+/** Our marker nearest to the given tick, within tol (half a frame). */
+function spbFindOwnMarker(markers, ticks, tol, prefix) {
+    var n = spbMarkerCount(markers), i, marker;
+    for (i = 0; i < n; i++) {
+        marker = spbMarkerAt(markers, i);
+        if (!marker) { continue; }
+        if (!spbStartsWith(spbMarkerName(marker), prefix)) { continue; }
+        if (Math.abs(spbMarkerStart(marker) - ticks) <= tol) { return marker; }
+    }
+    return null;
+}
+
+/** Best effort: Marker.remove(), then MarkerCollection.deleteMarker(). */
+function spbDeleteMarker(markers, marker) {
+    try {
+        if (typeof marker.remove === 'function') { marker.remove(); return true; }
+    } catch (e) { /* fall through */ }
+    try {
+        if (markers && typeof markers.deleteMarker === 'function') { markers.deleteMarker(marker); return true; }
+    } catch (e2) { /* fall through */ }
+    return false;
+}
+
+function spbCreateMarker(markers, ticks, name, comments, colorIndex) {
+    var marker = null;
+    try {
+        // Sequence markers take seconds, not ticks.
+        marker = markers.createMarker(spbNum(ticks) / SPB_TPS);
+    } catch (e) {
+        throw new Error('This Premiere build refused createMarker(): ' + spbMsg(e));
+    }
+    if (!marker) { throw new Error('Premiere returned no marker object.'); }
+    try { marker.name = name; } catch (e2) { /* name is best effort */ }
+    try { marker.comments = comments; } catch (e3) { /* comments are best effort */ }
+    if (colorIndex >= 0) {
+        try { marker.setColorByIndex(colorIndex); } catch (e4) { /* colour is cosmetic */ }
+    }
+    return marker;
+}
+
+/**
+ * Writes the assignment of every cut supplied as a sequence marker on the
+ * Main (Cut). Cuts with no characters clear the marker they previously had
+ * (clearUnassigned), so the timeline always shows the current labelling.
+ */
+function spbApiWriteMarkers(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No Main (Cut) sequence: nothing is active and the saved sequence is gone. Pick one and refresh.');
+    }
+    var info = spbDescribeSequence(sequence);
+    var markers = null;
+    try { markers = sequence.markers; } catch (e0) { markers = null; }
+    if (!markers) {
+        throw new Error('The sequence "' + info.name + '" does not expose a marker collection.');
+    }
+
+    var prefix = spbMarkerPrefix(args.prefix);
+    var mode = args.mode === 'add' ? 'add' : 'sync';
+    var clearUnassigned = args.clearUnassigned !== false;
+    var colorIndex = (args.colorIndex === undefined || args.colorIndex === null)
+        ? -1 : Math.round(spbNum(args.colorIndex));
+    var cuts = args.cuts || [];
+    var frame = spbFrameTicks(info.fps);
+    var tol = Math.max(1, Math.round(frame / 2));
+
+    var written = 0, updated = 0, unchanged = 0, cleared = 0, renameFallback = 0;
+    var warnings = [], failures = [];
+    var i, j, cut, raw, chars, name, comment, existing, startTicks, seen, duplicate;
+
+    for (i = 0; i < cuts.length; i++) {
+        cut = cuts[i];
+        startTicks = spbTicks(cut.start);
+        raw = cut.characters || [];
+        chars = [];
+        for (j = 0; j < raw.length; j++) {
+            name = spbTrim(raw[j]);
+            if (!name) { continue; }
+            seen = false;
+            for (duplicate = 0; duplicate < chars.length; duplicate++) {
+                if (chars[duplicate] === name) { seen = true; }
+            }
+            if (!seen) { chars.push(name); }
+        }
+
+        existing = spbFindOwnMarker(markers, startTicks, tol, prefix);
+
+        if (!chars.length) {
+            if (existing && clearUnassigned) {
+                if (spbDeleteMarker(markers, existing)) {
+                    cleared++;
+                } else {
+                    // No delete API: rename it, so a later assignment re-uses it.
+                    try { existing.name = prefix + '(unassigned)'; } catch (e1) { /* give up */ }
+                    cleared++;
+                    renameFallback++;
+                }
+            }
+            continue;
+        }
+
+        name = prefix + chars.join(', ');
+        comment = 'Cut #' + cut.index + ' | ' + spbTc(startTicks, info.fps) + ' -> ' +
+            spbTc(spbTicks(cut.end), info.fps) +
+            (cut.clipName ? ' | ' + cut.clipName : '') +
+            '\nCharacters: ' + chars.join(', ');
+
+        if (existing && mode === 'sync') {
+            try {
+                if (spbMarkerName(existing) === name) { unchanged++; }
+                else { existing.name = name; updated++; }
+                existing.comments = comment;
+            } catch (e2) {
+                failures.push({ index: cut.index, reason: 'Marker could not be updated: ' + spbMsg(e2) });
+            }
+            continue;
+        }
+
+        try {
+            spbCreateMarker(markers, startTicks, name, comment, colorIndex);
+            written++;
+        } catch (e3) {
+            failures.push({ index: cut.index, reason: spbMsg(e3) });
+        }
+    }
+
+    if (renameFallback) {
+        warnings.push(renameFallback + ' stale marker(s) could not be deleted on this build; they were renamed to "' +
+            prefix + '(unassigned)".');
+    }
+    if (mode === 'add' && written) {
+        warnings.push('Add mode appends markers without matching existing ones; run Clear to remove them.');
+    }
+
+    return {
+        sequenceId: String(sequence.sequenceID),
+        sequenceName: info.name,
+        prefix: prefix,
+        mode: mode,
+        written: written,
+        updated: updated,
+        unchanged: unchanged,
+        cleared: cleared,
+        requested: cuts.length,
+        totalMarkers: spbMarkerCount(markers),
+        failures: failures,
+        warnings: warnings
+    };
+}
+
+/** Removes every marker whose name starts with the prefix; others are kept. */
+function spbApiClearMarkers(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No Main (Cut) sequence: nothing is active and the saved sequence is gone. Pick one and refresh.');
+    }
+    var info = spbDescribeSequence(sequence);
+    var markers = null;
+    try { markers = sequence.markers; } catch (e0) { markers = null; }
+    if (!markers) {
+        throw new Error('The sequence "' + info.name + '" does not expose a marker collection.');
+    }
+
+    var prefix = spbMarkerPrefix(args.prefix);
+    var targets = [], n = spbMarkerCount(markers), i, marker;
+    for (i = 0; i < n; i++) {
+        marker = spbMarkerAt(markers, i);
+        if (marker && spbStartsWith(spbMarkerName(marker), prefix)) { targets.push(marker); }
+    }
+
+    var removed = 0, refused = 0;
+    // Back to front, so deleting does not renumber the markers still to visit.
+    for (i = targets.length - 1; i >= 0; i--) {
+        if (spbDeleteMarker(markers, targets[i])) { removed++; }
+        else { refused++; }
+    }
+
+    var warnings = [];
+    if (refused) {
+        warnings.push(refused + ' marker(s) could not be deleted: this Premiere build exposes no marker delete API. ' +
+            'Writes still sync in place, so no duplicates build up.');
+    }
+
+    return {
+        sequenceId: String(sequence.sequenceID),
+        sequenceName: info.name,
+        prefix: prefix,
+        found: targets.length,
+        removed: removed,
+        refused: refused,
+        totalMarkers: spbMarkerCount(markers),
+        warnings: warnings
+    };
+}
+
+/* ---------------------------------------------------------------------------
  * API commands
  * ------------------------------------------------------------------------- */
 function spbApiPing() {
@@ -1270,6 +1528,8 @@ function spbInvoke(command, argsJson) {
         else if (command === 'scanSequence') { data = spbApiScanSequence(args); }
         else if (command === 'validateJob') { data = spbApiValidateJob(args); }
         else if (command === 'buildCharacter') { data = spbApiBuildCharacter(args); }
+        else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
+        else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }
         else { throw new Error('Unknown command "' + command + '".'); }
         return SPB_JSON.stringify({ ok: true, data: data });
     } catch (err) {

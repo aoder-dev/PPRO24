@@ -104,6 +104,29 @@ function makeSettings(width, height, fps, channels) {
   };
 }
 
+/** A MarkerCollection stub: numeric access + numItems + createMarker/remove. */
+function makeMarkerStore() {
+  const list = [];
+  const markers = collection(list);
+  markers._list = list;
+  markers.createMarker = function (seconds) {
+    const marker = {
+      start: { ticks: Math.round(Number(seconds) * TPS) },
+      name: '',
+      comments: '',
+      setColorByIndex(index) { marker._color = index; return true; },
+      remove() {
+        const at = list.indexOf(marker);
+        if (at >= 0) list.splice(at, 1);
+        return true;
+      }
+    };
+    list.push(marker);
+    return marker;
+  };
+  return markers;
+}
+
 function makeTrack(kind, sequence) {
   const clips = [];
   const track = {
@@ -145,9 +168,8 @@ function makeSequence(name, id, settings) {
     name,
     sequenceID: id,
     _settings: settings,
-    _markers: [],
     _refuseSetSettings: false,
-    markers: collection([]),
+    markers: makeMarkerStore(),
     end: { ticks: 0 },
     getSettings() { return sequence._settings; },
     setSettings(next) {
@@ -261,9 +283,9 @@ function buildSourceSequence(project, options) {
 
   // marker layout: one long clip and scene markers in sequence time
   (opts.markers || []).forEach((framesAt) => {
-    sequence._markers.push({ start: { ticks: f(framesAt) }, name: 'Scene ' + framesAt });
+    const marker = sequence.markers.createMarker(f(framesAt) / TPS);
+    marker.name = 'Scene ' + framesAt;
   });
-  sequence.markers = collection(sequence._markers);
   if (opts.markerClip) {
     sequence.videoTracks[0]._clips.push({
       start: { ticks: 0 },
@@ -356,7 +378,7 @@ console.log('\nHost helpers');
   ok('answers ping', () => {
     const res = invoke(ctx, 'ping');
     assert.strictEqual(res.ok, true);
-    assert.strictEqual(res.data.version, '1.0.0');
+    assert.strictEqual(res.data.version, '1.1.0');
     assert.strictEqual(res.data.projectOpen, true);
   });
 }
@@ -785,6 +807,93 @@ console.log('\nCEP shim');
   ok('turns CEP file URLs into OS paths for ExtendScript', () => {
     assert.strictEqual(cs.getSystemPath('win'), 'C:/Users/A B/extension');
     assert.strictEqual(cs.getSystemPath('mac'), '/Users/A B/extension');
+  });
+}
+
+/* ── 11. marker write-back ──────────────────────────────────────────── */
+console.log('\nMarker write-back');
+{
+  const project = makeProject();
+  const source = buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const payload = cuts.map((c) => ({
+    index: c.index,
+    start: c.start,
+    end: c.end,
+    clipName: c.clipName,
+    characters: c.index === 1 ? ['Lilith'] : c.index === 2 ? ['Lilith', 'Cinderella'] : []
+  }));
+
+  const first = invoke(ctx, 'writeMarkers', { sequenceId: 'src', cuts: payload });
+  ok('writes one marker per assigned cut, named after its characters', () => {
+    assert.strictEqual(first.ok, true, first.error);
+    assert.strictEqual(first.data.written, 2);
+    assert.strictEqual(first.data.totalMarkers, 2);
+    assert.deepStrictEqual(
+      Array.from(source.markers._list, (m) => m.name),
+      ['Char: Lilith', 'Char: Lilith, Cinderella']
+    );
+  });
+  ok('places markers at the cut starts and describes the range', () => {
+    const marker = source.markers._list[1];
+    assert.strictEqual(marker.start.ticks, f(20));
+    assert.match(marker.comments, /Cut #2 \| 00:00:00:20 -> 00:00:01:11 \| STEPS/);
+    assert.match(marker.comments, /Characters: Lilith, Cinderella/);
+  });
+  ok('re-running the sync changes nothing', () => {
+    const again = invoke(ctx, 'writeMarkers', { sequenceId: 'src', cuts: payload });
+    assert.strictEqual(again.data.written, 0);
+    assert.strictEqual(again.data.updated, 0);
+    assert.strictEqual(again.data.unchanged, 2);
+    assert.strictEqual(source.markers._list.length, 2);
+  });
+  ok('renames in place when a cut is reassigned', () => {
+    const next = payload.map((c) => (c.index === 1
+      ? Object.assign({}, c, { characters: ['Cinderella'] })
+      : c));
+    const res = invoke(ctx, 'writeMarkers', { sequenceId: 'src', cuts: next });
+    assert.strictEqual(res.data.written, 0);
+    assert.strictEqual(res.data.updated, 1);
+    assert.strictEqual(source.markers._list.length, 2);
+    assert.ok(Array.from(source.markers._list, (m) => m.name).indexOf('Char: Cinderella') >= 0);
+  });
+  ok('clears the marker of a cut that lost its characters', () => {
+    const next = payload.map((c) => Object.assign({}, c, { characters: [] }));
+    const res = invoke(ctx, 'writeMarkers', { sequenceId: 'src', cuts: next });
+    assert.strictEqual(res.data.cleared, 2);
+    assert.strictEqual(source.markers._list.length, 0);
+  });
+  ok('never touches markers written by other tools', () => {
+    source.markers.createMarker(f(40) / TPS).name = 'Scene 3';
+    const res = invoke(ctx, 'clearMarkers', { sequenceId: 'src' });
+    assert.strictEqual(res.data.found, 0);
+    assert.strictEqual(res.data.removed, 0);
+    assert.deepStrictEqual(Array.from(source.markers._list, (m) => m.name), ['Scene 3']);
+  });
+  ok('honours a custom prefix for write and clear', () => {
+    const res = invoke(ctx, 'writeMarkers', { sequenceId: 'src', prefix: 'SPB ', cuts: payload });
+    assert.strictEqual(res.data.written, 2);
+    assert.strictEqual(res.data.prefix, 'SPB ');
+    const cleared = invoke(ctx, 'clearMarkers', { sequenceId: 'src', prefix: 'SPB ' });
+    assert.strictEqual(cleared.data.removed, 2);
+    assert.deepStrictEqual(Array.from(source.markers._list, (m) => m.name), ['Scene 3']);
+  });
+  ok('add mode writes a second marker instead of syncing', () => {
+    const res = invoke(ctx, 'writeMarkers', {
+      sequenceId: 'src', mode: 'add', cuts: payload.slice(0, 1)
+    });
+    assert.strictEqual(res.data.written, 1);
+    const twice = invoke(ctx, 'writeMarkers', {
+      sequenceId: 'src', mode: 'add', cuts: payload.slice(0, 1)
+    });
+    assert.strictEqual(twice.data.written, 1);
+    assert.strictEqual(source.markers._list.length, 3);
+  });
+  ok('fails clearly without a sequence', () => {
+    const bad = invoke(ctx, 'writeMarkers', { sequenceId: 'nope', cuts: payload });
+    assert.strictEqual(bad.ok, false);
+    assert.match(bad.error, /No Main \(Cut\) sequence/);
   });
 }
 

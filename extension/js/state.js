@@ -23,6 +23,8 @@
       // Scanning
       detectMode: 'auto',
       videoTrackIndex: 0,
+      // Marker write-back
+      markerPrefix: 'Char: ',
       // Roster (characters with no assigned cuts yet)
       characters: []
     };

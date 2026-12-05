@@ -17,6 +17,7 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 │ ② CUTS & CHARACTERS                          148 cuts · … │
 │ [Filter by clip name or #index______]  [All cuts ▾]       │
 │ [Select all][Clear][Invert]      [Export JSON][CSV][Import]│
+│ [Char: ] [Write markers][Clear]   markers on Main (Cut)   │
 │ [Character name (bulk assign to selection) ▾] [Assign][–] │
 │ ┌───────────────────────────────────────────────────────┐ │
 │ │☐  #   In → Out            Clip          Characters    │ │ ← sticky head
@@ -58,6 +59,7 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 | Meta line | one line of chips | `name · WxH · fps (assumed) · PAR · channels · cuts · detected from clips|markers`. |
 | ② Cuts | filter, assignment filter, select all/clear/invert, import/export, bulk field, table | Table is a CSS grid, header row is `position: sticky`. |
 | Table row | checkbox, index, in→out TC, clip name, character chips | Click a row to select; chip `×` removes one character from that cut; `*` after the name means a marker segment was shortened to the clip. |
+| Markers row | prefix field, **Write markers**, **Clear** | `Write markers` syncs one sequence marker per assigned cut onto the Main (Cut) — `prefix + characters` — so the labelling survives in the project. `Clear` deletes only markers with that prefix; markers from other tools are untouched. |
 | ③ Naming | root bin, per-character bin, pattern, policy, preview, roster | Preview line renders the exact bin path + sequence name the host will create. Roster chips show how many cuts each character owns. |
 | ④ Assembly | placement radios, handles toggle + frames, audio mode | Handles input is disabled while handles are off; help text explains the clamp rule. |
 | Footer | progress bar, status, progress text, Validate, Build, log | Log keeps the last 300 lines, colour-coded `ok / warn / err`. |

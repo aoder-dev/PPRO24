@@ -68,7 +68,8 @@
   }
 
   var BUSY_IDS = ['btnScan', 'btnBuild', 'btnValidate', 'btnRefreshSeqs', 'btnUseActive',
-    'btnImport', 'btnExportJson', 'btnExportCsv', 'btnSelectAll', 'btnSelectNone', 'btnInvert'];
+    'btnImport', 'btnExportJson', 'btnExportCsv', 'btnSelectAll', 'btnSelectNone', 'btnInvert',
+    'btnWriteMarkers', 'btnClearMarkers'];
 
   function setBusy(busy) {
     state.busy = busy;
@@ -127,6 +128,7 @@
     $('handleFrames').value = String(settings.handleFrames == null ? 6 : settings.handleFrames);
     $('handleFrames').disabled = settings.handlesEnabled !== true;
     $('detectMode').value = settings.detectMode || 'auto';
+    $('markerPrefix').value = settings.markerPrefix || 'Char: ';
     (settings.placement === 'timecode' ? $('placementTimecode') : $('placementContiguous')).checked = true;
     $('handleNote').textContent = settings.handlesEnabled
       ? 'Handles are clamped to the source media bounds (head clamp at 0, tail clamp at the media end).'
@@ -157,6 +159,7 @@
     settings.handleFrames = opts.handles.frames;
     settings.detectMode = $('detectMode').value;
     settings.videoTrackIndex = Number($('videoTrackSelect').value || 0);
+    settings.markerPrefix = $('markerPrefix').value;
     S.save(settings);
   }
 
@@ -634,6 +637,79 @@
     });
   }
 
+  /* ── marker write-back ───────────────────────────────────────────────── */
+  function markerPayload() {
+    return state.cuts.map(function (cut) {
+      return {
+        index: cut.index,
+        start: cut.start,
+        end: cut.end,
+        clipName: cut.clipName,
+        characters: (state.assignments[cut.index] || []).slice()
+      };
+    });
+  }
+
+  function writeMarkers() {
+    if (!state.cuts.length) {
+      log('Scan the Main (Cut) first: there is nothing to mark yet.', 'err');
+      return;
+    }
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    if (!S.assignedCount(state.assignments)) {
+      log('Assign at least one character before writing markers.', 'err');
+      return;
+    }
+
+    setBusy(true);
+    setStatus('Writing markers…');
+    setProgress(0.4, 'Writing markers');
+    host.call('writeMarkers', {
+      sequenceId: sequenceId,
+      prefix: $('markerPrefix').value,
+      mode: 'sync',
+      clearUnassigned: true,
+      cuts: markerPayload()
+    }).then(function (res) {
+      log('Markers on "' + res.sequenceName + '": ' + res.written + ' written, ' + res.updated +
+        ' updated, ' + res.unchanged + ' already current, ' + res.cleared + ' cleared · ' +
+        res.totalMarkers + ' marker(s) on the sequence.', res.failures.length ? 'warn' : 'ok');
+      (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
+      (res.failures || []).forEach(function (f) { log('  cut #' + f.index + ': ' + f.reason, 'err'); });
+      setStatus('Markers written', 'ok');
+      setProgress(1, '');
+      return nextFrame();
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Marker write failed', 'err');
+      setProgress(0, '');
+    }).then(function () { setBusy(false); });
+  }
+
+  function clearMarkers() {
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    setBusy(true);
+    setStatus('Clearing markers…');
+    setProgress(0.4, 'Clearing markers');
+    host.call('clearMarkers', {
+      sequenceId: sequenceId,
+      prefix: $('markerPrefix').value
+    }).then(function (res) {
+      log('Removed ' + res.removed + ' of ' + res.found + ' marker(s) starting with "' + res.prefix +
+        '" · ' + res.totalMarkers + ' marker(s) left.', res.refused ? 'warn' : 'ok');
+      (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
+      setStatus(res.removed ? 'Markers cleared' : 'No markers matched', res.refused ? 'warn' : 'ok');
+      setProgress(1, '');
+      return nextFrame();
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Clear failed', 'err');
+      setProgress(0, '');
+    }).then(function () { setBusy(false); });
+  }
+
   /* ── import / export ─────────────────────────────────────────────────── */
   function cepFs() { return window.cep && window.cep.fs ? window.cep.fs : null; }
 
@@ -957,11 +1033,15 @@
       });
     });
 
+    on($('markerPrefix'), 'input', persist);
+
     on($('placementContiguous'), 'change', persist);
     on($('placementTimecode'), 'change', persist);
 
     on($('btnValidate'), 'click', function () { validate(); });
     on($('btnBuild'), 'click', build);
+    on($('btnWriteMarkers'), 'click', writeMarkers);
+    on($('btnClearMarkers'), 'click', clearMarkers);
     on($('btnExportJson'), 'click', exportJson);
     on($('btnExportCsv'), 'click', exportCsv);
     on($('btnImport'), 'click', importFile);

@@ -71,6 +71,12 @@
         <button class="btn xs" id="btnImport" title="Import assignments from JSON or CSV">Import</button>
       </div>
 
+      <div class="row wrap tight">
+        <input id="markerPrefix" class="grow" type="text" placeholder="Marker prefix (default: Char: )" title="Markers are named prefix + the cut's character list, at the cut start"/>
+        <button class="btn xs" id="btnWriteMarkers" title="Write the assignments as sequence markers on the Main (Cut)">Write markers</button>
+        <button class="btn xs ghost" id="btnClearMarkers" title="Delete only the markers that start with this prefix">Clear</button>
+      </div>
+
       <div class="row tight">
         <input id="bulkChar" class="grow" list="charOptions" placeholder="Character name (bulk assign to selection)"/>
         <datalist id="charOptions"></datalist>

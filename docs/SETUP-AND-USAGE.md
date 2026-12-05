@@ -47,7 +47,7 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
 
 1. Open a project and a sequence.
 2. **Window ▸ Extensions ▸ Character Scenepack Builder**.
-3. The header should read `Premiere Pro · hostscript v1.0.0`. If it says
+3. The header should read `Premiere Pro · hostscript v1.1.0`. If it says
    `Host not connected`, see §7.
 4. Remote debugging (optional): with the panel open, browse
    `http://localhost:8092` in Chrome/Edge. Console snippets:
@@ -82,6 +82,14 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
    Filters (*Assigned only*, *Unassigned only*, the text box) narrow the table;
    bulk actions apply to the selection, or to everything visible when nothing is
    selected.
+   - **Optional — mark the timeline.** Press **Write markers** (prefix field next
+     to it, default `Char: `): every assigned cut gets a sequence marker such as
+     `Char: Lilith, Cinderella` at its start, with the in→out range and source
+     clip in the marker comments. Re-running syncs in place (no duplicates), a
+     cut you unassign loses its marker, and **Clear** removes only markers that
+     start with the prefix — Scene Edit Detection's own `Scene N` markers stay.
+     The assignments are not read back from markers: JSON/CSV import remains the
+     way to restore a labelling session.
 3. **③ Bins & names** — set the root bin, decide on per-character sub-bins and
    the sequence pattern. The preview line shows the exact path:
    `Character Scenepacks / Lilith / Lilith`.

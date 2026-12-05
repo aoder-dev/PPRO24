@@ -39,6 +39,10 @@ and a clearly-marked adapter skeleton for the 25.x+ port; see
    Main (Cut) resolution / frame rate / PAR / audio layout, then insert the cuts
    **back-to-back with zero gaps** in Main (Cut) order, optionally with clamped
    frame handles, or at their **original Main (Cut) timecode**.
+5. **Mark back** — writes each cut's characters back onto the Main (Cut) as a
+   sequence marker (`Char: Lilith, Cinderella`) at the cut start, with the
+   in→out range and source clip in the comments. Re-running syncs the markers in
+   place instead of duplicating them, and a cut you unassign loses its marker.
 
 ## Repository layout
 
@@ -84,7 +88,8 @@ Character Scenepack Builder**. Full steps:
 - Verified in this repo (`tools/check.sh`): every panel file parses; the
   ExtendScript host runs against a stubbed Premiere DOM — JSON shim round-trips,
   clip and marker scanning, handle clamping, contiguous/timecode insert
-  positions, mark capture/restore, bin/sequence naming and reuse, and the
+  positions, mark capture/restore, bin/sequence naming and reuse, marker
+  write-back (create / rename in place / clear / prefix isolation) and the
   `ok/error` protocol.
 - **Not** verified: behaviour inside a real Premiere Pro 2024 session (no host
   available here). `Sequence.setSettings`, `createNewSequenceFromClips`,
@@ -105,3 +110,7 @@ Character Scenepack Builder**. Full steps:
   loop yields between characters and the progress bar stays honest.
 - **Never guess a media length.** Tail handles extend only when the media length
   is readable; otherwise they are skipped and reported.
+- **Markers are matched by prefix, not by position alone.** A marker counts as
+  the panel's only when its name starts with the configured prefix, so writing
+  is idempotent and Scene Edit Detection's own markers are never renamed or
+  deleted.
