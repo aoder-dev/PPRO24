@@ -15,6 +15,7 @@
  *      validateJob       -> dry-run of the build plan (no project changes)
  *      buildCharacter    -> one character: bin + sequence + contiguous inserts
  *      writeMarkers      -> sync assignments to sequence markers on the Main (Cut)
+ *      readMarkerMemory  -> previous names + undo snapshot stored on the sequence
  *      clearMarkers      -> remove only the markers written under a prefix
  *      selfTest          -> create a throwaway bin/sequence, verify the DOM, delete it
  *
@@ -1266,13 +1267,24 @@ function spbStartsWith(text, prefix) {
     return prefix.length > 0 && s.substring(0, prefix.length) === prefix;
 }
 
-/** Our marker nearest to the given tick, within tol (half a frame). */
+/**
+ * The panel's own record markers. They are matched by exact name, never by
+ * prefix, so a custom assignment prefix such as "SPB " cannot swallow the
+ * build manifest or the marker-memory record.
+ */
+function spbIsRecordMarker(name) {
+    var s = String(name == null ? '' : name);
+    return s === SPB_MANIFEST_MARKER || s === SPB_MARKER_MEMORY;
+}
+
+/** Our assignment marker nearest to the given tick, within tol (half a frame). */
 function spbFindOwnMarker(markers, ticks, tol, prefix) {
     var n = spbMarkerCount(markers), i, marker;
     for (i = 0; i < n; i++) {
         marker = spbMarkerAt(markers, i);
         if (!marker) { continue; }
         if (!spbStartsWith(spbMarkerName(marker), prefix)) { continue; }
+        if (spbIsRecordMarker(spbMarkerName(marker))) { continue; }
         if (Math.abs(spbMarkerStart(marker) - ticks) <= tol) { return marker; }
     }
     return null;
@@ -1360,6 +1372,7 @@ function spbAttachMarkerCharacters(sequence, cuts, prefix, fps) {
         marker = spbMarkerAt(markers, i);
         if (!marker) { continue; }
         if (!spbStartsWith(spbMarkerName(marker), prefix)) { continue; }
+        if (spbIsRecordMarker(spbMarkerName(marker))) { continue; }
         own.push({ ticks: spbMarkerStart(marker), name: spbMarkerName(marker) });
     }
     out.found = own.length;
@@ -1425,7 +1438,13 @@ function spbApiWriteMarkers(args) {
     var colorIndex = (args.colorIndex === undefined || args.colorIndex === null)
         ? -1 : Math.round(spbNum(args.colorIndex));
     var cuts = args.cuts || [];
-    var previous = args.previous || [];
+    // The last names this panel wrote live on the sequence itself, so a panel
+    // reload (or the project opened on another machine) can still tell a hand
+    // edit from the panel's own write. args.previous is only an override.
+    var stored = spbReadMarkerMemory(sequence, prefix);
+    var previous = (args.previous && args.previous.length)
+        ? args.previous
+        : ((stored && stored.previous) ? stored.previous : []);
     var frame = spbFrameTicks(info.fps);
     var tol = Math.max(1, Math.round(frame / 2));
 
@@ -1439,6 +1458,7 @@ function spbApiWriteMarkers(args) {
     for (m = 0; m < n; m++) {
         own = spbMarkerAt(markers, m);
         if (!own || !spbStartsWith(spbMarkerName(own), prefix)) { continue; }
+        if (spbIsRecordMarker(spbMarkerName(own))) { continue; }
         snapshot.push({
             start: spbMarkerStart(own),
             name: spbMarkerName(own),
@@ -1568,7 +1588,22 @@ function spbApiWriteMarkers(args) {
     for (a = 0; a < after; a++) {
         mk = spbMarkerAt(markers, a);
         if (!mk || !spbStartsWith(spbMarkerName(mk), prefix)) { continue; }
+        if (spbIsRecordMarker(spbMarkerName(mk))) { continue; }
         lastWritten.push({ start: spbMarkerStart(mk), name: spbMarkerName(mk) });
+    }
+
+    // Assignment markers only: the `SPB markers` record must not inflate the
+    // "N marker(s) on the sequence" the panel reports.
+    var totalMarkers = spbMarkerCount(markers);
+    var memorySaved = spbWriteMarkerMemory(sequence, prefix, {
+        prefix: prefix,
+        previous: lastWritten,
+        snapshot: snapshot,
+        savedAt: new Date().toISOString()
+    });
+    if (!memorySaved) {
+        warnings.push('The marker write could not be recorded on the sequence; ' +
+            'hand-edit detection and Undo marker write will not survive a panel reload.');
     }
 
     return {
@@ -1584,9 +1619,10 @@ function spbApiWriteMarkers(args) {
         kept: kept,
         conflicts: conflicts,
         requested: cuts.length,
-        totalMarkers: spbMarkerCount(markers),
+        totalMarkers: totalMarkers,
         snapshot: snapshot,
         previous: lastWritten,
+        memorySaved: memorySaved,
         failures: failures,
         warnings: warnings
     };
@@ -1615,7 +1651,9 @@ function spbApiRestoreMarkers(args) {
     var targets = [], n = spbMarkerCount(markers), i, marker;
     for (i = 0; i < n; i++) {
         marker = spbMarkerAt(markers, i);
-        if (marker && spbStartsWith(spbMarkerName(marker), prefix)) { targets.push(marker); }
+        if (marker && spbStartsWith(spbMarkerName(marker), prefix) && !spbIsRecordMarker(spbMarkerName(marker))) {
+            targets.push(marker);
+        }
     }
     var removed = 0, refused = 0;
     for (i = targets.length - 1; i >= 0; i--) {
@@ -1634,6 +1672,9 @@ function spbApiRestoreMarkers(args) {
             failures.push({ index: i + 1, reason: spbMsg(e1) });
         }
     }
+
+    // Undo is one step: the memory that pointed at this write is consumed.
+    spbClearMarkerMemory(sequence, prefix);
 
     var warnings = [];
     if (refused) {
@@ -1669,7 +1710,9 @@ function spbApiClearMarkers(args) {
     var targets = [], n = spbMarkerCount(markers), i, marker;
     for (i = 0; i < n; i++) {
         marker = spbMarkerAt(markers, i);
-        if (marker && spbStartsWith(spbMarkerName(marker), prefix)) { targets.push(marker); }
+        if (marker && spbStartsWith(spbMarkerName(marker), prefix) && !spbIsRecordMarker(spbMarkerName(marker))) {
+            targets.push(marker);
+        }
     }
 
     var removed = 0, refused = 0;
@@ -1745,16 +1788,20 @@ function spbOptionsKey(opts) {
     ].join('|'));
 }
 
-function spbFindManifestMarker(sequence) {
+function spbFindNamedMarker(sequence, name) {
     var markers = null, n, i, marker;
     try { markers = sequence.markers; } catch (e) { return null; }
     if (!markers) { return null; }
     n = spbMarkerCount(markers);
     for (i = 0; i < n; i++) {
         marker = spbMarkerAt(markers, i);
-        if (marker && spbMarkerName(marker) === SPB_MANIFEST_MARKER) { return marker; }
+        if (marker && spbMarkerName(marker) === name) { return marker; }
     }
     return null;
+}
+
+function spbFindManifestMarker(sequence) {
+    return spbFindNamedMarker(sequence, SPB_MANIFEST_MARKER);
 }
 
 function spbWriteManifest(sequence, manifest) {
@@ -1784,6 +1831,107 @@ function spbReadManifest(sequence) {
     var text = spbMarkerComments(marker);
     if (!text) { return null; }
     try { return SPB_JSON.parse(text); } catch (e) { return null; }
+}
+
+/* ---------------------------------------------------------------------------
+ * Marker memory: the previous names and undo snapshot, stored on the sequence
+ * -------------------------------------------------------------------------
+ * A write has to know what it wrote last time to tell a hand-edited marker
+ * from its own, and the undo snapshot has to outlive the panel. Both live in
+ * an `SPB markers` marker (JSON in its comments, keyed by assignment prefix),
+ * next to the build manifest and outside every assignment prefix, so
+ * writeMarkers/clearMarkers never touch it and it travels with the project.
+ */
+var SPB_MARKER_MEMORY = 'SPB markers';
+var SPB_MARKER_MEMORY_SCHEMA = 'character-scenepacks/markers';
+
+function spbEmptyMarkerMemory() {
+    return { schema: SPB_MARKER_MEMORY_SCHEMA, version: 1, entries: {} };
+}
+
+function spbHasEntries(entries) {
+    for (var k in entries) {
+        if (entries.hasOwnProperty(k)) { return true; }
+    }
+    return false;
+}
+
+function spbReadMarkerMemoryStore(sequence) {
+    var marker = spbFindNamedMarker(sequence, SPB_MARKER_MEMORY);
+    if (!marker) { return spbEmptyMarkerMemory(); }
+    var text = spbMarkerComments(marker);
+    if (!text) { return spbEmptyMarkerMemory(); }
+    var parsed = null;
+    try { parsed = SPB_JSON.parse(text); } catch (e) { return spbEmptyMarkerMemory(); }
+    if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
+        return spbEmptyMarkerMemory();
+    }
+    return { schema: SPB_MARKER_MEMORY_SCHEMA, version: 1, entries: parsed.entries };
+}
+
+/** Returns false when the host refused to store it on the sequence. */
+function spbWriteMarkerMemoryStore(sequence, store) {
+    var markers = null;
+    try { markers = sequence.markers; } catch (e) { return false; }
+    if (!markers) { return false; }
+    var marker = spbFindNamedMarker(sequence, SPB_MARKER_MEMORY);
+
+    if (!spbHasEntries(store.entries)) {
+        if (!marker) { return true; }
+        // Nothing left to remember; drop the marker when the host allows it.
+        if (spbDeleteMarker(markers, marker)) { return true; }
+    }
+    try {
+        if (!marker) {
+            marker = markers.createMarker(0);
+            if (!marker) { return false; }
+            marker.name = SPB_MARKER_MEMORY;
+        }
+        marker.comments = SPB_JSON.stringify(store);
+        return true;
+    } catch (e2) {
+        return false;
+    }
+}
+
+function spbReadMarkerMemory(sequence, prefix) {
+    var store = spbReadMarkerMemoryStore(sequence);
+    var entry = store.entries[prefix];
+    if (!entry || typeof entry !== 'object') { return null; }
+    return {
+        prefix: prefix,
+        previous: entry.previous || [],
+        snapshot: entry.snapshot || [],
+        savedAt: entry.savedAt || ''
+    };
+}
+
+function spbWriteMarkerMemory(sequence, prefix, entry) {
+    var store = spbReadMarkerMemoryStore(sequence);
+    store.entries[prefix] = entry;
+    return spbWriteMarkerMemoryStore(sequence, store);
+}
+
+function spbClearMarkerMemory(sequence, prefix) {
+    var store = spbReadMarkerMemoryStore(sequence);
+    if (!store.entries[prefix]) { return true; }
+    delete store.entries[prefix];
+    return spbWriteMarkerMemoryStore(sequence, store);
+}
+
+/** Read-only: the panel uses it to enable Undo marker write after a reload. */
+function spbApiReadMarkerMemory(args) {
+    var prefix = spbMarkerPrefix(args.prefix);
+    var sequence = null;
+    if (args.sequenceId) {
+        try { sequence = spbResolveSequence(args.sequenceId); } catch (e) { sequence = null; }
+    }
+    if (!sequence) { return { sequenceId: '', prefix: prefix, memory: null }; }
+    return {
+        sequenceId: String(sequence.sequenceID),
+        prefix: prefix,
+        memory: spbReadMarkerMemory(sequence, prefix)
+    };
 }
 
 /**
@@ -2682,6 +2830,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'getSelection') { data = spbApiGetSelection(args); }
         else if (command === 'auditSource') { data = spbApiAuditSource(args); }
         else if (command === 'readManifest') { data = spbApiReadManifest(args); }
+        else if (command === 'readMarkerMemory') { data = spbApiReadMarkerMemory(args); }
         else if (command === 'exportXml') { data = spbApiExportXml(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }

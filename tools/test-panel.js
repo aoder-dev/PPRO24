@@ -676,6 +676,49 @@ async function main() {
     app.window.close();
   }
 
+  console.log('\nMarker memory after a reload');
+  {
+    const snapshot = [{ start: 0, name: 'Char: Old', comments: 'kept by hand' }];
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => {
+        if (commandOf(script) === 'readMarkerMemory') {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              sequenceId: 'src', prefix: 'Char: ',
+              memory: { prefix: 'Char: ', previous: [], snapshot: snapshot, savedAt: '2026-12-05T00:00:00.000Z' }
+            }
+          });
+        }
+        if (script.indexOf('restoreMarkers') >= 0) {
+          return JSON.stringify({ ok: true, data: { restored: 1, removed: 0, refused: 0, failures: [], warnings: [], totalMarkers: 1 } });
+        }
+        return defaultEval(script);
+      }
+    });
+    const d = app.document;
+    await settle(app.window, 6);
+
+    await ok('offers undo from the memory stored on the sequence after a reload', () => {
+      if (d.getElementById('btnUndoMarkers').disabled) {
+        throw new Error('undo stayed disabled although the sequence carries a snapshot');
+      }
+    });
+
+    await ok('restores the stored snapshot without a fresh write', async () => {
+      d.getElementById('btnUndoMarkers').click();
+      await settle(app.window, 8);
+      const restore = app.calls.find((s) => s.indexOf('restoreMarkers') >= 0);
+      if (!restore) { throw new Error('restoreMarkers was never called'); }
+      if (restore.indexOf('kept by hand') < 0) { throw new Error('the stored snapshot was not sent: ' + restore); }
+      if (d.getElementById('logBody').textContent.indexOf('Restored 1 marker(s)') < 0) {
+        throw new Error('the restore result was not logged');
+      }
+    });
+    app.window.close();
+  }
+
   console.log('\nIncremental rebuild');
   {
     const rowFor = (character, unchanged) => ({

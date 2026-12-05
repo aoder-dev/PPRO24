@@ -67,9 +67,14 @@ selected; pick one and run it again.
    renamed), and the count appears in the `kept` line. Rename it back or continue.
 7. **Undo marker write** → every `Char:` marker returns to the names and comments
    it had before the last write (including the one you edited by hand). The button
-   then disables itself: it undoes one write, not the whole history.
-8. **Close and reopen the panel** (Window ▸ Extensions) → press **Scan cuts** →
-   the chip is back, logged as restored from the panel session.
+   then disables itself: it undoes one write, not the whole history. The snapshot
+   is kept in an `SPB markers` marker at `00:00:00:00` (JSON in its comment),
+   separate from the `Char:` namespace and the `SPB manifest` record.
+8. **Close and reopen the panel** (Window ▸ Extensions), then write markers again
+   after renaming one by hand → the hand edit is still reported as `kept`, and
+   **Undo marker write** is enabled again without a new write. This is the check
+   that the `SPB markers` memory, not the browser, is what the panel reads.
+   Press **Scan cuts** → the chip is back, logged as restored from the panel session.
 9. **Keep a copy of the previous build**: turn it on, rebuild a character →
    `<root>/_Previous builds/<name> YYYY-MM-DD HH:mm` holds a clone of the old
    sequence, and the log names the path.

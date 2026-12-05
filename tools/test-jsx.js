@@ -437,6 +437,15 @@ function invoke(ctx, command, args) {
   return JSON.parse(ctx.$._scenepack.invoke(command, JSON.stringify(args || {})));
 }
 
+/** The assignment markers, without the panel's own `SPB markers` record. */
+function ownMarkerNames(sequence) {
+  return Array.from(sequence.markers._list, (m) => m.name).filter((n) => n !== 'SPB markers');
+}
+
+function ownMarkerCount(sequence) {
+  return ownMarkerNames(sequence).length;
+}
+
 function mediaFromBin(bin, name) {
   let found = null;
   const walk = (item) => {
@@ -993,10 +1002,7 @@ console.log('\nMarker write-back');
     assert.strictEqual(first.ok, true, first.error);
     assert.strictEqual(first.data.written, 2);
     assert.strictEqual(first.data.totalMarkers, 2);
-    assert.deepStrictEqual(
-      Array.from(source.markers._list, (m) => m.name),
-      ['Char: Lilith', 'Char: Lilith, Cinderella']
-    );
+    assert.deepStrictEqual(ownMarkerNames(source), ['Char: Lilith', 'Char: Lilith, Cinderella']);
   });
   ok('places markers at the cut starts and describes the range', () => {
     const marker = source.markers._list[1];
@@ -1009,7 +1015,7 @@ console.log('\nMarker write-back');
     assert.strictEqual(again.data.written, 0);
     assert.strictEqual(again.data.updated, 0);
     assert.strictEqual(again.data.unchanged, 2);
-    assert.strictEqual(source.markers._list.length, 2);
+    assert.strictEqual(ownMarkerCount(source), 2);
   });
   ok('renames in place when a cut is reassigned', () => {
     const next = payload.map((c) => (c.index === 1
@@ -1018,21 +1024,21 @@ console.log('\nMarker write-back');
     const res = invoke(ctx, 'writeMarkers', { sequenceId: 'src', cuts: next, markUnlabelled: false });
     assert.strictEqual(res.data.written, 0);
     assert.strictEqual(res.data.updated, 1);
-    assert.strictEqual(source.markers._list.length, 2);
-    assert.ok(Array.from(source.markers._list, (m) => m.name).indexOf('Char: Cinderella') >= 0);
+    assert.strictEqual(ownMarkerCount(source), 2);
+    assert.ok(ownMarkerNames(source).indexOf('Char: Cinderella') >= 0);
   });
   ok('clears the marker of a cut that lost its characters', () => {
     const next = payload.map((c) => Object.assign({}, c, { characters: [] }));
     const res = invoke(ctx, 'writeMarkers', { sequenceId: 'src', cuts: next, markUnlabelled: false });
     assert.strictEqual(res.data.cleared, 2);
-    assert.strictEqual(source.markers._list.length, 0);
+    assert.strictEqual(ownMarkerCount(source), 0);
   });
   ok('never touches markers written by other tools', () => {
     source.markers.createMarker(f(40) / TPS).name = 'Scene 3';
     const res = invoke(ctx, 'clearMarkers', { sequenceId: 'src' });
     assert.strictEqual(res.data.found, 0);
     assert.strictEqual(res.data.removed, 0);
-    assert.deepStrictEqual(Array.from(source.markers._list, (m) => m.name), ['Scene 3']);
+    assert.deepStrictEqual(ownMarkerNames(source), ['Scene 3']);
   });
   ok('honours a custom prefix for write and clear', () => {
     const res = invoke(ctx, 'writeMarkers', { sequenceId: 'src', prefix: 'SPB ', cuts: payload, markUnlabelled: false });
@@ -1040,7 +1046,7 @@ console.log('\nMarker write-back');
     assert.strictEqual(res.data.prefix, 'SPB ');
     const cleared = invoke(ctx, 'clearMarkers', { sequenceId: 'src', prefix: 'SPB ' });
     assert.strictEqual(cleared.data.removed, 2);
-    assert.deepStrictEqual(Array.from(source.markers._list, (m) => m.name), ['Scene 3']);
+    assert.deepStrictEqual(ownMarkerNames(source), ['Scene 3']);
   });
   ok('add mode writes a second marker instead of syncing', () => {
     const res = invoke(ctx, 'writeMarkers', {
@@ -1051,7 +1057,7 @@ console.log('\nMarker write-back');
       sequenceId: 'src', mode: 'add', markUnlabelled: false, cuts: payload.slice(0, 1)
     });
     assert.strictEqual(twice.data.written, 1);
-    assert.strictEqual(source.markers._list.length, 3);
+    assert.strictEqual(ownMarkerCount(source), 3);
   });
   ok('fails clearly without a sequence', () => {
     const bad = invoke(ctx, 'writeMarkers', { sequenceId: 'nope', cuts: payload });
@@ -1239,8 +1245,9 @@ console.log('\nDocumented project/marker APIs');
     const payload = [{ index: 1, start: cuts[0].start, end: cuts[0].end, clipName: cuts[0].clipName, characters: ['Lilith'] }];
     const res = invoke(ctx, 'writeMarkers', { sequenceId: 'src', colorIndex: 3, mode: 'add', cuts: payload });
     assert.strictEqual(res.ok, true, res.error);
-    const marker = source.markers._list[source.markers._list.length - 1];
-    assert.deepStrictEqual(Array.from(marker._colorArgs), [3, source.markers._list.length - 1]);
+    const marker = source.markers._list.find((m) => m.name === 'Char: Lilith');
+    const at = source.markers._list.indexOf(marker);
+    assert.deepStrictEqual(Array.from(marker._colorArgs), [3, at]);
   });
 }
 
@@ -1532,7 +1539,7 @@ console.log('\nMarker states and undo');
     assert.strictEqual(w1.data.written, 3);
     assert.strictEqual(w1.data.unlabelled, 2);
     assert.deepStrictEqual(
-      Array.from(source.markers._list, (m) => m.name),
+      Array.from(source.markers._list, (m) => m.name).filter((n) => n !== 'SPB markers'),
       ['Char: Lilith', 'Char: (unlabelled)', 'Char: (unlabelled)']
     );
   });
@@ -1553,7 +1560,7 @@ console.log('\nMarker states and undo');
   });
   ok('reuses the unlabelled marker when the cut is labelled', () => {
     assert.strictEqual(w2.data.updated, 1);
-    assert.strictEqual(source.markers._list.length, 3);
+    assert.strictEqual(ownMarkerCount(source), 3);
     const at = Array.from(source.markers._list).find((m) => m.start.ticks === f(20));
     assert.strictEqual(at.name, 'Char: Cinderella');
   });
@@ -1615,10 +1622,7 @@ console.log('\nMarker states and undo');
   ok('restores the snapshot for a one-step undo', () => {
     assert.strictEqual(back.ok, true, back.error);
     assert.strictEqual(back.data.restored, 3);
-    assert.deepStrictEqual(
-      Array.from(source.markers._list, (m) => m.name),
-      Array.from(w5.data.snapshot, (m) => m.name)
-    );
+    assert.deepStrictEqual(ownMarkerNames(source), Array.from(w5.data.snapshot, (m) => m.name));
   });
 
   ok('leaves foreign markers alone when restoring', () => {
@@ -1626,6 +1630,71 @@ console.log('\nMarker states and undo');
     const again = invoke(ctx, 'restoreMarkers', { sequenceId: 'src', markers: [] });
     assert.strictEqual(again.data.removed, 3);
     assert.deepStrictEqual(Array.from(source.markers._list, (m) => m.name), ['Scene 9']);
+  });
+}
+
+/* ── 22b. marker memory on the sequence ─────────────────────────────── */
+console.log('\nMarker memory on the sequence');
+{
+  const project = makeProject();
+  const source = buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const row = (cut, characters) => ({
+    index: cut.index, start: cut.start, end: cut.end, clipName: cut.clipName, characters: characters
+  });
+  const markerNames = () => Array.from(source.markers._list, (m) => m.name);
+
+  const w1 = invoke(ctx, 'writeMarkers', {
+    sequenceId: 'src',
+    cuts: [row(cuts[0], ['Lilith']), row(cuts[1], []), row(cuts[2], ['Cinderella'])]
+  });
+  ok('records the last written names and undo snapshot on the sequence', () => {
+    assert.strictEqual(w1.ok, true, w1.error);
+    assert.strictEqual(w1.data.memorySaved, true);
+    assert.ok(markerNames().indexOf('SPB markers') >= 0,
+      'no SPB markers record: ' + markerNames().join(', '));
+    const mem = invoke(ctx, 'readMarkerMemory', { sequenceId: 'src', prefix: 'Char: ' });
+    assert.strictEqual(mem.ok, true, mem.error);
+    assert.strictEqual(mem.data.memory.previous.length, 3);
+    assert.deepStrictEqual(Array.from(mem.data.memory.snapshot), []);
+  });
+
+  // Rename a marker behind the panel's back, then throw the host context away:
+  // that is what a panel reload (or another machine) looks like.
+  const manual = Array.from(source.markers._list).find((m) => m.start.ticks === f(20));
+  manual.name = 'Char: Manual';
+  const reloaded = loadHost(project);
+  const w2 = invoke(reloaded, 'writeMarkers', {
+    sequenceId: 'src',
+    cuts: [row(cuts[0], ['Lilith']), row(cuts[1], ['Lilith']), row(cuts[2], ['Cinderella'])]
+  });
+  ok('keeps a hand edit detected from the sequence after a host reload', () => {
+    assert.strictEqual(w2.ok, true, w2.error);
+    assert.strictEqual(w2.data.kept, 1);
+    assert.strictEqual(w2.data.conflicts[0].currentName, 'Char: Manual');
+    assert.strictEqual(manual.name, 'Char: Manual');
+  });
+
+  const reloaded2 = loadHost(project);
+  const before = invoke(reloaded2, 'readMarkerMemory', { sequenceId: 'src', prefix: 'Char: ' }).data.memory;
+  ok('returns the undo snapshot stored on the sequence to a fresh host', () => {
+    assert.strictEqual(before.snapshot.length, 3);
+    const names = Array.from(before.snapshot, (m) => m.name);
+    assert.ok(names.indexOf('Char: Manual') >= 0, 'the snapshot lost the manual name: ' + names.join(', '));
+    assert.strictEqual(names.indexOf('SPB markers'), -1);
+  });
+
+  const undo = invoke(reloaded2, 'restoreMarkers', { sequenceId: 'src', prefix: 'Char: ', markers: before.snapshot });
+  ok('undoes a write from the stored snapshot and consumes the memory', () => {
+    assert.strictEqual(undo.ok, true, undo.error);
+    assert.strictEqual(undo.data.restored, 3);
+    assert.deepStrictEqual(
+      Array.from(source.markers._list, (m) => m.name).filter((n) => n !== 'SPB markers'),
+      Array.from(before.snapshot, (m) => m.name)
+    );
+    assert.strictEqual(invoke(reloaded2, 'readMarkerMemory', { sequenceId: 'src', prefix: 'Char: ' }).data.memory, null);
+    assert.strictEqual(markerNames().indexOf('SPB markers'), -1);
   });
 }
 

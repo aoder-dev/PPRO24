@@ -53,7 +53,10 @@ and a clearly-marked adapter skeleton for the 25.x+ port; see
    cuts** restores the labelling with no JSON import (cuts already labelled in
    the panel are never overwritten). **Undo marker write** puts the markers back
    exactly as they were before the last write, and a marker renamed by hand is
-   preserved and reported instead of overwritten.
+   preserved and reported instead of overwritten. Both the undo snapshot and
+   the names written last time live in an `SPB markers` marker on the sequence
+   (JSON in its comments), so they survive a panel reload and a project opened
+   on another machine.
 7. **Audit, then verify** — before anything is built the source track is checked
    for gaps, overlaps, duplicate media ranges, very short cuts, offline media,
    nested sequences and duration/media mismatches. After every build the new
@@ -114,14 +117,16 @@ Character Scenepack Builder**. Full steps:
 
 ## Verified vs. not verified
 
-- Verified in this repo (`tools/check.sh`): **127 host assertions + 38 panel
+- Verified in this repo (`tools/check.sh`): **131 host assertions + 40 panel
   assertions**, jsdom booting the real `index.html`. Every panel file parses.
   The ExtendScript host runs against a stubbed Premiere DOM — JSON shim
   round-trips, clip and marker scanning, handle clamping, contiguous/timecode
   insert positions, mark capture/restore, bin/sequence naming and reuse,
   previous-build clones, marker write-back and read-back (create / rename in
   place / clear / placeholders / prefix isolation / manual-edit conflicts /
-  snapshot undo / parse back onto cuts / orphan reporting), marker states,
+  snapshot undo / parse back onto cuts / orphan reporting), marker states, the
+  `SPB markers` memory record (write/read after a host reload, conflict
+  detection from it, undo from it and its removal when consumed),
   scene-safe handle clamping, the rebuild preview (`exists` / `existingClips`),
   source audit, post-build verification, build manifests and incremental
   skipping, XML export (including the file-written check), the self-test's full

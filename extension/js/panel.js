@@ -218,6 +218,9 @@
     if (previous && ids.indexOf(previous) >= 0) { select.value = previous; }
     else if (state.activeSequenceId && ids.indexOf(state.activeSequenceId) >= 0) { select.value = state.activeSequenceId; }
     renderTrackSelect();
+    // Undo marker write is per sequence and stored on it, so pick it back up
+    // whenever the selected sequence changes.
+    loadMarkerMemory(select.value, $('markerPrefix').value);
   }
 
   function renderTrackSelect() {
@@ -1204,48 +1207,50 @@
   }
 
   /* ── marker write-back ───────────────────────────────────────────────── */
-  var MARKER_MEMORY_KEY = 'scenepack.builder.markers.v1';
+  /* The previous names and the undo snapshot live on the Main (Cut) as an
+     `SPB markers` marker (JSON in its comments), so they survive a panel
+     reload and a project opened on another machine. This cache only saves a
+     host round-trip when the button is repainted. */
+  var markerMemoryCache = {};
 
   function markerMemoryKey(sequenceId, prefix) {
     return String(sequenceId || '') + '|' + String(prefix == null ? '' : prefix);
   }
 
-  function readMarkerStore() {
-    try {
-      var raw = window.localStorage && window.localStorage.getItem(MARKER_MEMORY_KEY);
-      if (!raw) { return {}; }
-      var parsed = JSON.parse(raw);
-      return (parsed && typeof parsed === 'object') ? parsed : {};
-    } catch (e) { return {}; }
+  function cachedMarkerMemory(sequenceId, prefix) {
+    if (!sequenceId) { return null; }
+    return markerMemoryCache[markerMemoryKey(sequenceId, prefix)] || null;
   }
 
-  function readMarkerMemory(sequenceId, prefix) {
-    var store = readMarkerStore();
-    var row = store[markerMemoryKey(sequenceId, prefix)];
-    return (row && typeof row === 'object') ? row : null;
+  function setCachedMarkerMemory(sequenceId, prefix, memory) {
+    var key = markerMemoryKey(sequenceId, prefix);
+    if (memory) { markerMemoryCache[key] = memory; }
+    else { delete markerMemoryCache[key]; }
   }
 
-  function saveMarkerMemory(sequenceId, prefix, memory) {
-    try {
-      var store = readMarkerStore();
-      store[markerMemoryKey(sequenceId, prefix)] = memory;
-      window.localStorage.setItem(MARKER_MEMORY_KEY, JSON.stringify(store));
-    } catch (e) { /* storage disabled: undo is simply unavailable next reload */ }
-  }
-
-  function clearMarkerMemory(sequenceId, prefix) {
-    try {
-      var store = readMarkerStore();
-      delete store[markerMemoryKey(sequenceId, prefix)];
-      window.localStorage.setItem(MARKER_MEMORY_KEY, JSON.stringify(store));
-    } catch (e) { /* storage disabled */ }
+  function loadMarkerMemory(sequenceId, prefix) {
+    if (!sequenceId) {
+      updateMarkerUndoButton();
+      return Promise.resolve(null);
+    }
+    return host.call('readMarkerMemory', { sequenceId: sequenceId, prefix: prefix })
+      .then(function (res) {
+        setCachedMarkerMemory(sequenceId, prefix, (res && res.memory) ? res.memory : null);
+        updateMarkerUndoButton();
+        return (res && res.memory) ? res.memory : null;
+      })
+      .catch(function () {
+        // Undo being unavailable must never block a write.
+        updateMarkerUndoButton();
+        return null;
+      });
   }
 
   function updateMarkerUndoButton() {
     var button = $('btnUndoMarkers');
     if (!button) { return; }
     var sequenceId = $('seqSelect').value;
-    var memory = sequenceId ? readMarkerMemory(sequenceId, $('markerPrefix').value) : null;
+    var memory = cachedMarkerMemory(sequenceId, $('markerPrefix').value);
     var ready = !!(memory && memory.snapshot && memory.snapshot.length);
     button.disabled = state.busy || !ready;
     button.title = ready
@@ -1281,15 +1286,19 @@
     setStatus('Writing markers…');
     setProgress(0.4, 'Writing markers');
     var prefix = $('markerPrefix').value;
-    var memory = readMarkerMemory(sequenceId, prefix);
-    host.call('writeMarkers', {
-      sequenceId: sequenceId,
-      prefix: prefix,
-      mode: 'sync',
-      clearUnassigned: true,
-      markUnlabelled: true,
-      previous: (memory && memory.previous) ? memory.previous : [],
-      cuts: markerPayload()
+    // Refresh the stored memory first: the round-trip is cheap and it is what
+    // tells this write whether a marker was renamed by hand since the last one.
+    loadMarkerMemory(sequenceId, prefix).then(function () {
+      var memory = cachedMarkerMemory(sequenceId, prefix);
+      return host.call('writeMarkers', {
+        sequenceId: sequenceId,
+        prefix: prefix,
+        mode: 'sync',
+        clearUnassigned: true,
+        markUnlabelled: true,
+        previous: (memory && memory.previous) ? memory.previous : [],
+        cuts: markerPayload()
+      });
     }).then(function (res) {
       log('Markers on "' + res.sequenceName + '": ' + res.written + ' written, ' + res.updated +
         ' updated, ' + res.unchanged + ' already current, ' + res.cleared + ' cleared, ' +
@@ -1301,12 +1310,16 @@
       (res.conflicts || []).forEach(function (c) {
         log('  cut #' + c.index + ': kept "' + c.currentName + '" instead of "' + c.wanted + '".', 'warn');
       });
-      saveMarkerMemory(sequenceId, prefix, {
+      setCachedMarkerMemory(sequenceId, prefix, {
         previous: res.previous || [],
         snapshot: res.snapshot || [],
         savedAt: new Date().toISOString()
       });
       updateMarkerUndoButton();
+      if (res.memorySaved === false) {
+        log('  The write could not be recorded on the sequence: Undo marker write and hand-edit detection ' +
+          'will be gone after a panel reload.', 'warn');
+      }
       (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
       (res.failures || []).forEach(function (f) { log('  cut #' + f.index + ': ' + f.reason, 'err'); });
       setStatus('Markers written', 'ok');
@@ -1323,7 +1336,7 @@
     var sequenceId = $('seqSelect').value;
     var prefix = $('markerPrefix').value;
     if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
-    var memory = readMarkerMemory(sequenceId, prefix);
+    var memory = cachedMarkerMemory(sequenceId, prefix);
     if (!memory || !memory.snapshot) {
       log('There is no marker write to undo for this sequence and prefix.', 'warn');
       return;
@@ -1338,7 +1351,7 @@
       log('Restored ' + res.restored + ' marker(s); ' + res.removed + ' newer marker(s) were removed.',
         res.failures.length ? 'warn' : 'ok');
       (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
-      clearMarkerMemory(sequenceId, prefix);
+      setCachedMarkerMemory(sequenceId, prefix, null);
       setStatus('Markers restored', 'ok');
       setProgress(1, '');
     }).catch(function (err) {
@@ -1811,8 +1824,12 @@
     on($('btnWriteMarkers'), 'click', writeMarkers);
     on($('btnClearMarkers'), 'click', clearMarkers);
     on($('btnUndoMarkers'), 'click', undoMarkerWrite);
-    on($('markerPrefix'), 'change', updateMarkerUndoButton);
-    on($('seqSelect'), 'change', updateMarkerUndoButton);
+    on($('markerPrefix'), 'change', function () {
+      loadMarkerMemory($('seqSelect').value, $('markerPrefix').value);
+    });
+    on($('seqSelect'), 'change', function () {
+      loadMarkerMemory($('seqSelect').value, $('markerPrefix').value);
+    });
     on($('btnExportJson'), 'click', exportJson);
     on($('btnExportCsv'), 'click', exportCsv);
     on($('btnExportXml'), 'click', exportXml);

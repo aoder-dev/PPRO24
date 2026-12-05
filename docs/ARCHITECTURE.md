@@ -156,15 +156,31 @@ distinguishable on the timeline. With `markUnlabelled: false` the legacy
 behaviour applies: the marker is deleted (or renamed `(unassigned)` when delete
 is unavailable).
 
-Manual edits: `previous` is the name list the panel wrote last time (kept in
-`localStorage`, keyed by sequence + prefix). If a marker's current name is
-neither the wanted name nor the last written one, a human changed it; with the
-default `onConflict: "preserve"` it is kept, counted in `kept` and listed in
-`conflicts` (first 20). `onConflict: "replace"` lets the panel win.
+Manual edits: `previous` is the name list the panel wrote last time, read from
+the `SPB markers` record stored on the sequence (an `args.previous` array is
+treated as an override). If a marker's current name is neither the wanted name
+nor the last written one, a human changed it; with the default
+`onConflict: "preserve"` it is kept, counted in `kept` and listed in `conflicts`
+(first 20). `onConflict: "replace"` lets the panel win.
 
 Undo: `snapshot` is every prefixed marker as it was *before* this write
 (position, name, comments), and `previous` is the same list as it is afterwards.
-The panel keeps `snapshot` and hands it to `restoreMarkers`.
+The host stores both in the `SPB markers` record, returns them, and
+`restoreMarkers` consumes the snapshot. `memorySaved: false` means the host could
+not write that record (and the write says so in `warnings`).
+
+### `readMarkerMemory` → args `{sequenceId, prefix}`
+```json
+{"sequenceId":"…","prefix":"Char: ",
+ "memory":{"prefix":"Char: ","savedAt":"2026-12-05T02:14:11.009Z",
+           "previous":[{"start":0,"name":"Char: Lilith"}],
+           "snapshot":[{"start":0,"name":"Char: Lilith","comments":"…"}]}}
+```
+Read-only: what the panel needs to enable **Undo marker write** and to detect
+hand edits after a reload. `memory` is `null` when the sequence carries no write
+for that prefix (or no sequence is selected). Stored in an `SPB markers` marker
+at tick 0 whose comments are JSON, keyed by prefix — see
+[3.10](#310-marker-states-conflicts-and-undo).
 Declaration: `Sequence.markers.createMarker(seconds)` — sequence markers take
 **seconds**, not ticks. Deletion tries `Marker.remove()` then
 `MarkerCollection.deleteMarker()`; if neither exists on the build, the stale
@@ -175,8 +191,8 @@ assignment reuses it, so duplicates still cannot pile up).
 Deletes only the markers whose name starts with the prefix, back to front so the
 collection is not renumbered mid-loop. Returns `found`, `removed`, `refused`,
 `totalMarkers`. `refused > 0` means the host exposes no marker delete API. The
-`SPB manifest` marker does not share the prefix, so clearing assignments never
-destroys the build record.
+`SPB manifest` and `SPB markers` records do not share the prefix, so clearing
+assignments never destroys the build record or the undo memory.
 
 ### `restoreMarkers` → args `{sequenceId, prefix, markers:[{start,name,comments}]}`
 One-step undo of a marker write: removes every prefixed marker and recreates the
@@ -491,19 +507,23 @@ Markers are the project-side copy of the labelling, so their states are explicit
 All placeholders parse back as an empty character list, so a scan never invents
 assignments, but a human can still tell "untouched" from "deliberately empty".
 
-Each write returns a `snapshot` (every prefixed marker before the write: position,
-name, comments) and the panel stores it in `localStorage` under
-`scenepack.builder.markers.v1`, keyed by sequence id + prefix. **Undo marker
-write** sends that snapshot to `restoreMarkers`, which deletes every prefixed
-marker and recreates the snapshot exactly; the stored memory is then cleared, so
+Each write records a `snapshot` (every prefixed marker before the write:
+position, name, comments) and the names it just wrote (`previous`) in an
+`SPB markers` marker at tick 0 whose **comments** are JSON, keyed by assignment
+prefix. Like the build manifest it is outside the prefix namespace, so
+`writeMarkers`/`clearMarkers` never touch it, it travels with the project, and it
+survives a panel reload, a reinstall and a project opened on another machine.
+**Undo marker write** sends the snapshot to `restoreMarkers`, which deletes every
+prefixed marker and recreates the snapshot exactly; the host then consumes the
+memory (deleting the `SPB markers` marker when nothing is left to remember), so
 the button offers one step, not an unbounded history.
 
-The same memory holds the names the panel wrote last time (`previous`). On the
-next write, a marker whose current name is neither the wanted name nor the last
+The same record holds the names the panel wrote last time (`previous`), so on the
+next write a marker whose current name is neither the wanted name nor the last
 written one was edited by hand; the default `onConflict: "preserve"` keeps it and
-reports it, and the host also supports `replace`. Caveat: `previous` lives in
-`localStorage`, so the first write after a panel reload cannot tell a hand edit
-from a stale marker and will overwrite it.
+reports it, and the host also supports `replace`. This still holds on the first
+write after a reload, because the panel reads `previous` back off the sequence
+(`readMarkerMemory`) instead of keeping it in the browser.
 
 ### 3.11 Final Cut Pro XML export
 

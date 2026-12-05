@@ -144,12 +144,13 @@ characters", and cuts already labelled in the panel keep the panel's version.
 
 A marker renamed by hand is treated as an edit and preserved (reported as
 `kept`, with the conflicts listed), unless the write is explicitly sent with
-`onConflict: "replace"`. The panel remembers the names it wrote last time in
-`localStorage`, so the very first write after a panel reload cannot tell a hand
-edit from a stale marker — do hand edits after a write, not before one.
-**Undo marker write** restores every `Char:` marker to the name and comments it
-had before the last write (one step), which is the fastest way back from a
-wrong sync.
+`onConflict: "replace"`. The names the panel wrote last time are stored on the
+sequence itself, in an `SPB markers` marker at `00:00:00:00` (JSON in its
+comment, keyed by prefix), so the first write after a panel reload or on another
+machine still recognises a hand edit. **Undo marker write** restores every
+`Char:` marker to the name and comments it had before the last write (one step),
+which is the fastest way back from a wrong sync; the same `SPB markers` record
+carries that snapshot until it is used.
 
 These markers are not the JSON/CSV format above: they are a project-side cache
 for the same information, not a file you edit by hand.
