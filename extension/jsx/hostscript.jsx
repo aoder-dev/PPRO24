@@ -1592,7 +1592,6 @@ function spbApiWriteMarkers(args) {
     };
 }
 
-/** Removes every marker whose name starts with the prefix; others are kept. */
 /**
  * Puts back the marker snapshot a previous write returned. Used by the panel's
  * one-step "Undo marker write": the snapshot is captured before the write, so
@@ -1787,7 +1786,21 @@ function spbReadManifest(sequence) {
     try { return SPB_JSON.parse(text); } catch (e) { return null; }
 }
 
-/** Reads the manifest off a sequence resolved from an id. */
+/**
+ * Best-effort check that Premiere actually wrote the file it was asked for.
+ * exportAsFinalCutProXML() returns nothing, so without this a refused write
+ * would be reported as a success. null means the host cannot tell.
+ */
+function spbFileInfo(path) {
+    try {
+        if (typeof File === 'undefined') { return null; }
+        var f = new File(String(path));
+        return f.exists === true ? { exists: true, bytes: spbNum(f.length) } : { exists: false, bytes: 0 };
+    } catch (e) {
+        return null;
+    }
+}
+
 /**
  * Writes a Final Cut Pro 7 XML of a built sequence (or of the whole project)
  * so the timeline can be opened in Resolve/FCP without a manual rebuild.
@@ -1805,7 +1818,7 @@ function spbApiExportXml(args) {
         try { app.project.exportFinalCutProXML(path, 1); } catch (e) {
             throw new Error('Premiere refused the project XML export: ' + spbMsg(e));
         }
-        return { mode: 'project', path: path, exported: true };
+        return { mode: 'project', path: path, exported: true, file: spbFileInfo(path) };
     }
 
     var sequence = spbResolveSequence(args.sequenceId);
@@ -1823,7 +1836,8 @@ function spbApiExportXml(args) {
         sequenceId: String(sequence.sequenceID),
         sequenceName: spbDescribeSequence(sequence).name,
         path: path,
-        exported: true
+        exported: true,
+        file: spbFileInfo(path)
     };
 }
 
@@ -2208,10 +2222,13 @@ function spbApiValidateJob(args) {
         existingSeq = targetBin ? spbFindChildSequence(targetBin, seqName) : null;
         var signature = spbSignatureOf(chars[i].cuts || []);
         var manifest = existingSeq ? spbReadManifest(existingSeq) : null;
-        // Unchanged means the same cuts, settings and source as the last build.
+        // Unchanged means the same cuts, settings and source as the last build
+        // AND that build actually finished: a sequence left short by failed
+        // inserts or a failed read-back must be rebuilt, never skipped.
         var unchanged = !!(manifest && manifest.signature === signature &&
             manifest.optionsKey === optionsKey &&
-            manifest.sourceFingerprint === sourceFingerprint);
+            manifest.sourceFingerprint === sourceFingerprint &&
+            manifest.verified !== false && manifest.complete !== false);
 
         // Version mode creates a sibling bin per build, so a bin that differs
         // only in case would split the same character across two bins.
@@ -2271,6 +2288,10 @@ function spbApiValidateJob(args) {
  */
 function spbVerifyBuild(sequence, steps, info) {
     var frame = spbFrameTicks(info.fps);
+    // Clips are read back sorted by start, so compare against steps in the same
+    // order: "original Main (Cut) timecode" keeps the cut order, which is not
+    // always the insertion order once cuts are re-imported or edited.
+    var expected = (steps || []).slice().sort(function (a, b) { return a.insertAt - b.insertAt; });
     var clips = [], list = null, i, clip, start, end, inP, outP;
     try {
         list = sequence.videoTracks[0].clips;
@@ -2278,7 +2299,7 @@ function spbVerifyBuild(sequence, steps, info) {
     var out = {
         ok: false,
         clipCount: 0,
-        expectedClips: steps.length,
+        expectedClips: expected.length,
         durationTicks: 0,
         expectedDurationTicks: 0,
         issues: []
@@ -2299,34 +2320,34 @@ function spbVerifyBuild(sequence, steps, info) {
     out.clipCount = clips.length;
 
     var expectedDuration = 0;
-    for (i = 0; i < steps.length; i++) { expectedDuration += steps[i].duration; }
+    for (i = 0; i < expected.length; i++) { expectedDuration += expected[i].duration; }
     out.expectedDurationTicks = expectedDuration;
     for (i = 0; i < clips.length; i++) { out.durationTicks += clips[i].end - clips[i].start; }
 
-    if (clips.length !== steps.length) {
+    if (clips.length !== expected.length) {
         out.issues.push({
             index: 0,
             type: 'count',
-            detail: 'V1 holds ' + clips.length + ' clip(s); the plan inserted ' + steps.length + '.'
+            detail: 'V1 holds ' + clips.length + ' clip(s); the plan inserted ' + expected.length + '.'
         });
     }
 
-    var limit = Math.min(clips.length, steps.length);
+    var limit = Math.min(clips.length, expected.length);
     for (i = 0; i < limit; i++) {
-        if (Math.abs(clips[i].start - steps[i].insertAt) > frame) {
+        if (Math.abs(clips[i].start - expected[i].insertAt) > frame) {
             out.issues.push({
-                index: steps[i].index, type: 'position',
-                detail: 'Cut #' + steps[i].index + ' starts at ' + spbTc(clips[i].start, info.fps) +
-                    ', the plan put it at ' + spbTc(steps[i].insertAt, info.fps) + '.'
+                index: expected[i].index, type: 'position',
+                detail: 'Cut #' + expected[i].index + ' starts at ' + spbTc(clips[i].start, info.fps) +
+                    ', the plan put it at ' + spbTc(expected[i].insertAt, info.fps) + '.'
             });
         }
-        if (Math.abs(clips[i].inPoint - steps[i].inPoint) > frame ||
-            Math.abs(clips[i].outPoint - steps[i].outPoint) > frame) {
+        if (Math.abs(clips[i].inPoint - expected[i].inPoint) > frame ||
+            Math.abs(clips[i].outPoint - expected[i].outPoint) > frame) {
             out.issues.push({
-                index: steps[i].index, type: 'range',
-                detail: 'Cut #' + steps[i].index + ' landed with a different media range (in ' +
+                index: expected[i].index, type: 'range',
+                detail: 'Cut #' + expected[i].index + ' landed with a different media range (in ' +
                     Math.round(clips[i].inPoint / frame) + '/out ' + Math.round(clips[i].outPoint / frame) +
-                    ' instead of in ' + Math.round(steps[i].inPoint / frame) + '/out ' + Math.round(steps[i].outPoint / frame) + ').'
+                    ' instead of in ' + Math.round(expected[i].inPoint / frame) + '/out ' + Math.round(expected[i].outPoint / frame) + ').'
             });
         }
     }
@@ -2438,7 +2459,9 @@ function spbApiBuildCharacter(args) {
         optionsKey: spbOptionsKey(opts),
         signature: spbSignatureOf(args.cuts || []),
         cutCount: plan.steps.length,
-        durationTicks: sequenceEnd
+        durationTicks: sequenceEnd,
+        verified: verification.ok,
+        complete: verification.ok && failures.length === 0 && inserted === plan.steps.length
     };
     spbWriteManifest(sequence, manifest);
 

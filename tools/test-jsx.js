@@ -421,13 +421,13 @@ function buildSourceSequence(project, options) {
   return sequence;
 }
 
-function loadHost(project) {
+function loadHost(project, extra) {
   const source = fs.readFileSync(path.join(ROOT, 'extension/jsx/hostscript.jsx'), 'utf8');
-  const sandbox = {
+  const sandbox = Object.assign({
     $: {},
     app: { version: '24.6.0', project },
     console
-  };
+  }, extra || {});
   const context = vm.createContext(sandbox);
   vm.runInContext(source, context, { filename: 'hostscript.jsx' });
   return context;
@@ -1755,6 +1755,77 @@ console.log('\nIncremental rebuild');
     assert.strictEqual(fresh.data.characters[0].unchanged, false);
     assert.strictEqual(fresh.data.characters[0].manifest, null);
   });
+
+  // A build that could not insert every cut is not "up to date": the skipped
+  // shot has to be retried on the next run instead of being skipped forever.
+  const partial = cuts.slice(0, 2).concat([{
+    index: 99, start: f(50), end: f(60), inPoint: f(60), outPoint: f(70),
+    clipName: 'GONE', mediaId: 'missing-media', mediaName: 'GONE.mov'
+  }]);
+  const built = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Priscilla', cuts: partial, options
+  });
+  ok('records a partially built sequence as incomplete', () => {
+    assert.strictEqual(built.ok, true, built.error);
+    assert.strictEqual(built.data.inserted, 2);
+    assert.strictEqual(built.data.skipped, 1);
+    assert.strictEqual(built.data.manifest.complete, false);
+    assert.strictEqual(built.data.manifest.verified, true);
+  });
+  ok('does not treat an incomplete build as unchanged', () => {
+    const again = validate([{ character: 'Priscilla', cuts: partial }]);
+    assert.strictEqual(again.data.characters[0].unchanged, false);
+  });
+}
+
+/* ── 24b. verification order and up-to-date on failure ──────────────── */
+console.log('\nVerification order and rebuild safety');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'timecode', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+
+  // Out of order on purpose: timecode placement keeps the payload order, while
+  // the read-back is sorted by start.
+  const shuffled = [cuts[2], cuts[0], cuts[1]];
+  const built = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Lilith', cuts: shuffled, options
+  });
+  ok('verifies timecode builds whose cuts arrive out of order', () => {
+    assert.strictEqual(built.ok, true, built.error);
+    assert.strictEqual(built.data.inserted, 3);
+    assert.deepStrictEqual(built.data.verification.issues, []);
+    assert.strictEqual(built.data.verified, true);
+  });
+
+  // Break the built sequence, then rebuild the same cuts so the read-back fails.
+  const target = project.sequences.find((s) => s.sequenceID === built.data.sequenceId);
+  target.videoTracks[0]._silent = true;
+  const broken = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Lilith', cuts: shuffled, options
+  });
+  target.videoTracks[0]._silent = false;
+  ok('stores the failed verification on the manifest', () => {
+    assert.strictEqual(broken.data.verified, false);
+    assert.strictEqual(broken.data.manifest.verified, false);
+    assert.strictEqual(broken.data.manifest.complete, false);
+  });
+  ok('never reports a failed build as unchanged', () => {
+    const again = invoke(ctx, 'validateJob', {
+      sourceSequenceId: 'src',
+      characters: [{ character: 'Lilith', cuts: shuffled }],
+      options,
+      videoTrackIndex: 0
+    });
+    assert.strictEqual(again.ok, true, again.error);
+    assert.strictEqual(again.data.characters[0].unchanged, false);
+  });
 }
 
 /* ── 25. Final Cut Pro XML export ───────────────────────────────────── */
@@ -1771,6 +1842,24 @@ console.log('\nXML export');
     assert.strictEqual(res.data.path, '/tmp/STEPS.xml');
     assert.strictEqual(res.data.sequenceName, 'STEPS_SDR');
     assert.strictEqual(source._xmlExport, '/tmp/STEPS.xml');
+    // No File object in this sandbox: the host says it cannot tell.
+    assert.strictEqual(res.data.file, null);
+  });
+
+  ok('reports whether the file was actually written', () => {
+    const fileProject = makeProject();
+    buildSourceSequence(fileProject);
+    function FakeFile(p) {
+      var path = String(p);
+      this.exists = path.indexOf('STEPS') >= 0;
+      this.length = this.exists ? 2048 : 0;
+    }
+    const host2 = loadHost(fileProject, { File: FakeFile });
+    const wrote = invoke(host2, 'exportXml', { sequenceId: 'src', path: '/tmp/STEPS.xml' });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(wrote.data.file)), { exists: true, bytes: 2048 });
+    const missing = invoke(host2, 'exportXml', { sequenceId: 'src', path: '/tmp/refused.xml' });
+    assert.strictEqual(missing.data.file.exists, false);
+    assert.strictEqual(missing.data.file.bytes, 0);
   });
 
   const wide = invoke(ctx, 'exportXml', { path: '/tmp/project.xml', projectWide: true });

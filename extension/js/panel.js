@@ -245,10 +245,12 @@
     var frame = Math.max(1, TC.frameTicks(newFps || 25));
     var byStart = {};
     oldCuts.forEach(function (cut) { byStart[Math.round(cut.start / frame)] = cut.index; });
+    // Only a cut that still starts at the same frame keeps its labels. Falling
+    // back to the old row number would silently label a different shot after a
+    // re-cut; markers and the saved session are the proper restore paths.
     newCuts.forEach(function (cut) {
-      var key = Math.round(cut.start / frame);
-      var oldIndex = byStart[key];
-      var names = (oldIndex !== undefined) ? oldAssignments[oldIndex] : oldAssignments[cut.index];
+      var oldIndex = byStart[Math.round(cut.start / frame)];
+      var names = (oldIndex === undefined) ? null : oldAssignments[oldIndex];
       if (names && names.length) { out[cut.index] = names.slice(); }
     });
     return out;
@@ -414,6 +416,13 @@
     return target.isContentEditable === true;
   }
 
+  /** Buttons, links and <summary> already use Space to activate themselves. */
+  function usesSpace(target) {
+    if (!target) { return false; }
+    var tag = String(target.tagName || '').toUpperCase();
+    return tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY';
+  }
+
   function rowEl(index) {
     return $('cutTable').querySelector('.cut-row[data-index="' + index + '"]');
   }
@@ -538,7 +547,12 @@
 
     if (key === 'ArrowDown' || key === 'j' || key === 'J') { focusStep(1); ev.preventDefault(); return true; }
     if (key === 'ArrowUp' || key === 'k' || key === 'K') { focusStep(-1); ev.preventDefault(); return true; }
-    if (key === ' ' || key === 'Spacebar') { nextUnlabelled(); ev.preventDefault(); return true; }
+    if (key === ' ' || key === 'Spacebar') {
+      if (usesSpace(ev.target)) { return false; }
+      nextUnlabelled();
+      ev.preventDefault();
+      return true;
+    }
     if (key === 'Escape') { clearFocusAndSelection(); ev.preventDefault(); return true; }
     if (/^[1-9]$/.test(key)) {
       var names = roster();
@@ -568,7 +582,12 @@
   function setSelected(index, value) {
     if (value) { state.selected[index] = true; }
     else { delete state.selected[index]; }
+    // Repainting the whole table would otherwise throw away the scroll
+    // position, so a click on cut 200 of 250 jumped back to the top.
+    var scroller = $('cutTable').parentNode;
+    var keepTop = scroller ? scroller.scrollTop : 0;
     renderTable();
+    if (scroller) { scroller.scrollTop = keepTop; }
   }
 
   function selectedIndexes() {
@@ -1061,8 +1080,13 @@
       if (opts.incrementalRebuild) {
         payload = payload.filter(function (entry) {
           var row = null;
+          // The host sanitises the character name before building, so compare
+          // the same sanitised form instead of the raw field.
+          var wanted = S.sanitizeName(entry.character) || 'Character';
           validation.characters.forEach(function (c) {
-            if (!row && sameName(c.character, entry.character)) { row = c; }
+            if (!row && (sameName(c.character, wanted) || sameName(c.character, entry.character))) {
+              row = c;
+            }
           });
           if (row && row.unchanged) {
             skippedUnchanged++;
@@ -1444,6 +1468,18 @@
     setStatus('Exporting Final Cut Pro XML…');
     host.call('exportXml', { sequenceId: sequenceId, path: dialog.data }).then(function (res) {
       log('Exported "' + (res.sequenceName || base) + '" to ' + res.path, 'ok');
+      // The export call itself reports nothing, so say so when the file is
+      // missing or empty instead of claiming a success we did not see.
+      if (res.file && res.file.exists === false) {
+        log('Premiere reported the export but no file was written to ' + res.path + '.', 'err');
+        setStatus('XML export wrote no file', 'err');
+        return;
+      }
+      if (res.file && res.file.bytes === 0) {
+        log('The exported file is empty: ' + res.path, 'warn');
+        setStatus('XML export is empty', 'warn');
+        return;
+      }
       setStatus('XML exported', 'ok');
     }).catch(function (err) {
       log(err.message, 'err');
@@ -1534,11 +1570,17 @@
     }
 
     pushHistory('import');
-    var imported = {};
+    // Rows in the file win for the cuts they name; cuts the file does not
+    // mention keep their labels, so importing a single-character sheet no
+    // longer wipes everyone else's work.
+    var imported = cloneAssignments(state.assignments);
     var applied = 0;
+    var clearedRows = 0;
     var unmatched = 0;
 
     rows.forEach(function (row) {
+      var hasCharactersField = row.characters !== undefined || row.character !== undefined ||
+        row.characters_list !== undefined;
       var names = splitCharacters(row.characters !== undefined ? row.characters
         : (row.character !== undefined ? row.character : row.characters_list))
         .map(function (n) { return S.sanitizeName(n); })
@@ -1558,7 +1600,17 @@
       var target = hasTicks ? cutNear(ticks) : null;
       if (!target) { target = byIndex[Number(row.index || row.cut_index || 0)] || null; }
       if (!target) { unmatched++; return; }
-      if (!names.length) { return; }
+      if (!names.length) {
+        // An export writes an empty list for an unassigned cut, so importing
+        // that row back clears it. A row without any character field at all
+        // says nothing about the cut and is left as it is.
+        if (hasCharactersField) {
+          delete imported[target.index];
+          clearedRows++;
+          applied++;
+        }
+        return;
+      }
       imported[target.index] = names;
       applied++;
     });
@@ -1575,6 +1627,7 @@
     S.save(settings);
     renderAll();
     log('Imported assignments for ' + applied + ' cut(s) from ' + sourcePath +
+      (clearedRows ? ' \u00b7 ' + clearedRows + ' cut(s) cleared by an empty row' : '') +
       (unmatched ? ' \u00b7 ' + unmatched + ' row(s) matched no scanned cut' : ''), 'ok');
   }
 

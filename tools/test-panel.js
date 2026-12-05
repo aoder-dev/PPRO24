@@ -132,9 +132,11 @@ async function boot(options) {
     window.cep = {
       fs: {
         showSaveDialog(title, name, types) { return { err: 0, data: '/tmp/' + name }; },
-        showOpenDialog() { return { err: 0, data: [] }; },
+        showOpenDialog() {
+          return opts.openFile ? { err: 0, data: [opts.openFile.path] } : { err: 0, data: [] };
+        },
         writeFile() { return { err: 0 }; },
-        readFile() { return { err: 0, data: '' }; }
+        readFile() { return { err: 0, data: opts.openFile ? opts.openFile.data : '' }; }
       }
     };
   }
@@ -753,12 +755,124 @@ async function main() {
     stale.window.close();
   }
 
+  console.log('\nImport merge, scrolling and shortcut targets');
+  {
+    const csv = [
+      'index,start_tc,end_tc,start_ticks,clip_name,characters',
+      '2,00:00:00:20,00:00:01:11,' + f(20) + ',STEPS,',
+      '3,00:00:01:16,00:00:03:16,' + f(40) + ',STEPS,Lilith'
+    ].join('\n');
+    const app = await boot({
+      files: true,
+      openFile: { path: '/tmp/partial.csv', data: csv },
+      settings: { characters: ['Lilith', 'Cinderella'] }
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    // Cut 1 -> Cinderella, cut 2 -> Lilith (roster is alphabetical).
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '2');
+
+    d.getElementById('btnImport').click();
+    await settle(app.window, 6);
+
+    await ok('a partial import keeps the cuts it does not mention', () => {
+      const first = d.querySelector('.cut-row[data-index="1"]').textContent;
+      if (first.indexOf('Cinderella') < 0) {
+        throw new Error('cut 1 lost its character to an unrelated import: ' + first);
+      }
+      const third = d.querySelector('.cut-row[data-index="3"]').textContent;
+      if (third.indexOf('Lilith') < 0) { throw new Error('the imported row was not applied: ' + third); }
+    });
+
+    await ok('an empty character field clears only that cut', () => {
+      const second = d.querySelector('.cut-row[data-index="2"]');
+      if (second.textContent.indexOf('Lilith') >= 0) {
+        throw new Error('cut 2 kept the character its row said was empty: ' + second.textContent);
+      }
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('Imported assignments for 2 cut(s)') < 0) {
+        throw new Error('the import was not reported: ' + text);
+      }
+      if (text.indexOf('1 cut(s) cleared by an empty row') < 0) {
+        throw new Error('the cleared row was not reported: ' + text);
+      }
+    });
+
+    await ok('selecting a row keeps the table scroll position', () => {
+      const scroller = d.querySelector('.cuts');
+      scroller.scrollTop = 120;
+      d.querySelector('.cut-row[data-index="3"]').click();
+      if (!d.querySelector('.cut-row[data-index="3"]').classList.contains('sel')) {
+        throw new Error('the click did not select the row');
+      }
+      if (scroller.scrollTop !== 120) {
+        throw new Error('the table jumped to ' + scroller.scrollTop + ' after a click');
+      }
+    });
+
+    await ok('Space on a focused button is left to the button', () => {
+      press(app.window, d.body, 'Escape');
+      const button = d.getElementById('btnScan');
+      button.focus();
+      press(app.window, button, ' ');
+      if (d.querySelector('#cutTable .cut-row.focus')) {
+        throw new Error('Space moved the cut cursor while a button had focus');
+      }
+      press(app.window, d.body, ' ');
+      if (!d.querySelector('#cutTable .cut-row.focus')) {
+        throw new Error('Space stopped jumping to the next unlabelled cut');
+      }
+    });
+
+    app.window.close();
+  }
+
+  console.log('\nRe-scanning a re-cut sequence');
+  {
+    let scanCount = 0;
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => {
+        if (commandOf(script) !== 'scanSequence') { return defaultEval(script); }
+        scanCount += 1;
+        if (scanCount === 1) { return defaultEval(script); }
+        // The edit changed: every cut now starts one frame later, and the
+        // first cut moved far enough that old row 1 is a different shot.
+        const payload = JSON.parse(defaultEval(script));
+        payload.data.cuts = payload.data.cuts.map((cut) => Object.assign({}, cut, {
+          start: cut.start + f(1),
+          end: cut.end + f(1)
+        }));
+        return JSON.stringify(payload);
+      }
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+
+    d.getElementById('btnScan').click();
+    await settle(app.window, 8);
+    await ok('does not carry a label over to a cut that moved', () => {
+      const first = d.querySelector('.cut-row[data-index="1"]');
+      if (first.textContent.indexOf('Lilith') >= 0) {
+        throw new Error('a stale label followed the row number onto a different shot');
+      }
+    });
+    app.window.close();
+  }
+
   console.log('\nXML export');
   {
     const app = await boot({
       files: true,
       onEval: (script) => (script.indexOf('exportXml') >= 0
-        ? JSON.stringify({ ok: true, data: { exported: true, path: '/tmp/STEPS_SDR.xml', sequenceName: 'STEPS_SDR', sequenceId: 'src' } })
+        ? JSON.stringify({ ok: true, data: { exported: true, path: '/tmp/STEPS_SDR.xml', sequenceName: 'STEPS_SDR', sequenceId: 'src', file: { exists: true, bytes: 1024 } } })
         : defaultEval(script))
     });
     const d = app.document;
@@ -776,6 +890,30 @@ async function main() {
       }
       if (d.getElementById('status').textContent.indexOf('XML exported') < 0) {
         throw new Error('the status did not confirm the export');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      files: true,
+      onEval: (script) => (script.indexOf('exportXml') >= 0
+        ? JSON.stringify({ ok: true, data: { exported: true, path: '/tmp/refused.xml', sequenceName: 'STEPS_SDR', sequenceId: 'src', file: { exists: false, bytes: 0 } } })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    d.getElementById('btnExportXml').click();
+    await settle(app.window, 8);
+    await ok('does not claim a success when no file was written', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('no file was written') < 0) {
+        throw new Error('the missing file was not reported: ' + text);
+      }
+      if (d.getElementById('status').textContent.indexOf('XML export wrote no file') < 0) {
+        throw new Error('the status still claims success: ' + d.getElementById('status').textContent);
       }
     });
     app.window.close();
