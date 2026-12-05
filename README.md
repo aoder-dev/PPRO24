@@ -46,10 +46,28 @@ and a clearly-marked adapter skeleton for the 25.x+ port; see
 6. **Mark back, read back** — writes each cut's characters back onto the Main
    (Cut) as a sequence marker (`Char: Lilith, Cinderella`) at the cut start, with
    the in→out range and source clip in the comments. Re-running syncs the markers
-   in place instead of duplicating them, and a cut you unassign loses its marker.
+   in place instead of duplicating them; a cut you empty becomes
+   `Char: (cleared)`, a cut that was never labelled stays `Char: (unlabelled)`,
+   so "never touched" stays distinguishable from "deliberately cleared".
    Scanning reads those markers back, so reopening a project and pressing **Scan
    cuts** restores the labelling with no JSON import (cuts already labelled in
-   the panel are never overwritten).
+   the panel are never overwritten). **Undo marker write** puts the markers back
+   exactly as they were before the last write, and a marker renamed by hand is
+   preserved and reported instead of overwritten.
+7. **Audit, then verify** — before anything is built the source track is checked
+   for gaps, overlaps, duplicate media ranges, very short cuts, offline media,
+   nested sequences and duration/media mismatches. After every build the new
+   sequence is re-read and compared with the plan: clip count, clip positions,
+   per-clip in/out and total duration.
+8. **Remember what it built** — each built sequence carries an `SPB manifest`
+   marker (JSON in the marker comments) recording the cut signature, the build
+   settings, the source fingerprint, and whether that build verified and
+   completed. With **Rebuild only changed characters** on, a character whose
+   cuts, settings and source are unchanged is skipped and reported instead of
+   being torn down and rebuilt.
+9. **Hand off** — export the Main (Cut) as **Final Cut Pro XML**
+   (`Sequence.exportAsFinalCutProXML`) so the same edit opens in Resolve or FCP
+   without a manual rebuild, next to the existing JSON/CSV assignment exports.
 
 ## Repository layout
 
@@ -74,17 +92,20 @@ docs/
   SETUP-AND-USAGE.md             install, run, walkthrough, troubleshooting
   SMOKE-TEST.md                  self-test runbook for a real Premiere session
   ASSIGNMENTS-FORMAT.md          JSON / CSV schemas for pre-labelling
+package.json                     npm scripts + jsdom (dev only; the panel has no runtime deps)
 tools/
   install-cep.sh                 link/copy the panel into the CEP extensions folder
   check.sh                       syntax + unit checks for the repo
   test-jsx.js                    runs hostscript.jsx against a stubbed Premiere DOM
+  test-panel.js                  boots index.html in jsdom and drives the panel
 ```
 
 ## Quick start
 
 ```bash
-tools/install-cep.sh              # symlink into the CEP extensions folder, prints the PlayerDebugMode commands
-tools/check.sh                    # node --check on all panel JS + JSX logic tests
+npm ci                            # jsdom, for the headless panel tests only
+bash tools/install-cep.sh         # symlink into the CEP extensions folder, prints the PlayerDebugMode commands
+bash tools/check.sh               # syntax, wiring, host logic tests and the jsdom panel suite
 ```
 
 Then: enable `PlayerDebugMode`, restart Premiere Pro, **Window ▸ Extensions ▸
@@ -93,15 +114,21 @@ Character Scenepack Builder**. Full steps:
 
 ## Verified vs. not verified
 
-- Verified in this repo (`tools/check.sh`): 73 assertions. Every panel file
-  parses; the
-  ExtendScript host runs against a stubbed Premiere DOM — JSON shim round-trips,
-  clip and marker scanning, handle clamping, contiguous/timecode insert
-  positions, mark capture/restore, bin/sequence naming and reuse, marker
-  write-back and read-back (create / rename in place / clear / prefix isolation /
-  parse back onto cuts / orphan reporting), scene-safe handle clamping, the
-  rebuild preview (`exists` / `existingClips`), the self-test's full create →
-  verify → delete cycle, session persistence and the `ok/error` protocol.
+- Verified in this repo (`tools/check.sh`): **127 host assertions + 38 panel
+  assertions**, jsdom booting the real `index.html`. Every panel file parses.
+  The ExtendScript host runs against a stubbed Premiere DOM — JSON shim
+  round-trips, clip and marker scanning, handle clamping, contiguous/timecode
+  insert positions, mark capture/restore, bin/sequence naming and reuse,
+  previous-build clones, marker write-back and read-back (create / rename in
+  place / clear / placeholders / prefix isolation / manual-edit conflicts /
+  snapshot undo / parse back onto cuts / orphan reporting), marker states,
+  scene-safe handle clamping, the rebuild preview (`exists` / `existingClips`),
+  source audit, post-build verification, build manifests and incremental
+  skipping, XML export (including the file-written check), the self-test's full
+  create → verify → delete cycle, session persistence and the `ok/error`
+  protocol. The panel suite covers boot/settings, scan and cut table, keyboard
+  labelling, review queue, Timeline selection, playhead sync, marker undo,
+  incremental skipping, import merging, XML export and shortcut targets.
 - **Not** verified: behaviour inside a real Premiere Pro 2024 session (no host
   available here). Instead of guessing, the panel ships a **Self-test** button
   that creates a throwaway bin + sequence, exercises `setSettings`,
@@ -127,3 +154,10 @@ Character Scenepack Builder**. Full steps:
   the panel's only when its name starts with the configured prefix, so writing
   is idempotent and Scene Edit Detection's own markers are never renamed or
   deleted.
+- **The build record is a marker, not a side file.** Premiere exposes no API for
+  a text project item, so the manifest lives as an `SPB manifest` marker at 0
+  with JSON in its comments. It travels with the project, is deleted with the
+  sequence, and is never confused with an assignment marker (different name).
+- **"Unchanged" means verified and complete, not merely built.** A sequence that
+  failed read-back or landed short of its plan is rebuilt on the next run; only
+  a clean, fully inserted build can be skipped.

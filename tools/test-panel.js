@@ -69,7 +69,7 @@ function scanPayload() {
 }
 
 function defaultEval(script) {
-  if (script.indexOf('$._scenepack.version') >= 0) { return '1.2.0'; }
+  if (script.indexOf('$._scenepack.version') >= 0) { return '1.3.0'; }
   const match = /invoke\("([^"]+)"/.exec(script);
   if (!match) { return 'undefined'; }
   const command = match[1];
@@ -92,7 +92,7 @@ function defaultEval(script) {
       ]
     };
   }
-  else if (command === 'ping') { data = { version: '1.2.0', projectOpen: true }; }
+  else if (command === 'ping') { data = { version: '1.3.0', projectOpen: true }; }
   return JSON.stringify({ ok: true, data: data });
 }
 
@@ -194,7 +194,7 @@ async function main() {
     await ok('boots, connects to the host and lists sequences', () => {
       const options = Array.from(d.querySelectorAll('#seqSelect option'), (o) => o.value);
       if (options.indexOf('src') < 0) { throw new Error('sequence select was not populated: ' + options.join(', ')); }
-      if (d.getElementById('hostBadge').textContent.indexOf('1.2.0') < 0) {
+      if (d.getElementById('hostBadge').textContent.indexOf('1.3.0') < 0) {
         throw new Error('host badge did not report the host version: ' + d.getElementById('hostBadge').textContent);
       }
     });

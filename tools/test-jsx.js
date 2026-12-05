@@ -497,7 +497,7 @@ console.log('\nHost helpers');
   ok('answers ping', () => {
     const res = invoke(ctx, 'ping');
     assert.strictEqual(res.ok, true);
-    assert.strictEqual(res.data.version, '1.2.0');
+    assert.strictEqual(res.data.version, '1.3.0');
     assert.strictEqual(res.data.projectOpen, true);
   });
 }

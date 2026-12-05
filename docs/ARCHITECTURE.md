@@ -36,7 +36,7 @@ the CEP DevTools console (`SPBHost.evalScript('$._scenepack.invoke("ping","{}")'
 
 ### `ping`
 ```json
-{"version":"1.0.0","app":"24.6.0","project":"STEPS.prproj","projectOpen":true}
+{"version":"1.3.0","app":"24.6.0","project":"STEPS.prproj","projectOpen":true}
 ```
 
 ### `getSequences`
@@ -90,33 +90,81 @@ the target bin and how many clips it holds, which is what the panel's
 "this will empty …" confirmation is built from. Nothing in the project is
 modified (bin lookup uses `spbFindBin`, never `spbEnsureBin`).
 
+The response also carries the incremental-rebuild verdict, computed from the
+manifest on the existing sequence (see [3.8](#38-build-manifests-and-incremental-rebuild)):
+
+```json
+{"sequence":{…},"characters":[{"character":"Lilith","requested":18,"valid":18,"failed":0,
+                              "sequenceName":"Lilith","exists":true,"existingClips":18,
+                              "signature":"1f3k9","manifest":{…},"unchanged":true}],
+ "totalDurationTicks":…,"options":{…},
+ "sourceFingerprint":"8bf2c","optionsKey":"1x0q7"}
+```
+
+`unchanged` is true only when the stored `signature`, `optionsKey` and
+`sourceFingerprint` all match **and** the stored build was `verified` and
+`complete`; a sequence that failed read-back or landed short is always rebuilt.
+
 ### `buildCharacter` → args `{sourceSequenceId, character, cuts:[…], options, videoTrackIndex}`
 ```json
 {"character":"Lilith","sequenceName":"Lilith","sequenceId":"…",
  "binPath":"Character Scenepacks / Lilith","created":true,"reused":false,
+ "backup":{"name":"Lilith 2026-12-05 02:14","path":"Character Scenepacks / _Previous builds / Lilith 2026-12-05 02:14"},
  "settings":{"width":{"want":1920,"got":1920},"fps":{"want":23.976,"got":23.976},
              "mismatches":[]},
  "placement":"contiguous","audioMode":"none","handleFrames":6,
  "requestedCuts":18,"inserted":18,"skipped":0,"failures":[],"warnings":[],
+ "verified":true,
+ "verification":{"ok":true,"clipCount":18,"expectedClips":18,
+                 "durationTicks":…,"expectedDurationTicks":…,"issues":[]},
+ "manifest":{"schema":"character-scenepacks/manifest","signature":"1f3k9",
+             "optionsKey":"1x0q7","sourceFingerprint":"8bf2c",
+             "verified":true,"complete":true},
  "headClamps":1,"tailClamps":0,"unknownTail":0,"durationTicks":63000000000}
 ```
 
-### `writeMarkers` → args `{sequenceId, prefix, mode:"sync"|"add", clearUnassigned, colorIndex, cuts:[{index,start,end,clipName,characters:[…]}]}`
+`backup` is `null` unless **Keep a copy of the previous build** is on and an
+existing sequence was cloned first. `verification` is the read-back comparison
+described in [3.9](#39-post-build-verification), and `manifest` is what was
+written onto the new sequence ([3.8](#38-build-manifests-and-incremental-rebuild)).
+`complete` is false when any cut failed to plan or insert, so a partial build is
+never mistaken for a finished one.
+
+### `writeMarkers` → args `{sequenceId, prefix, mode:"sync"|"add", clearUnassigned, markUnlabelled, onConflict:"preserve"|"replace", colorIndex, previous:[{start,name}], cuts:[{index,start,end,clipName,characters:[…]}]}`
 Writes the assignment of every cut as a **sequence marker** on the Main (Cut),
 named `prefix + characters.join(', ')` at the cut start, so the labelling lives
 in the project and is visible on the timeline.
 
 ```json
 {"sequenceId":"…","sequenceName":"STEPS_SDR","prefix":"Char: ","mode":"sync",
- "written":12,"updated":2,"unchanged":28,"cleared":1,"requested":43,
- "totalMarkers":15,"failures":[],"warnings":[]}
+ "written":2,"updated":2,"unchanged":28,"cleared":1,"unlabelled":10,"kept":1,
+ "requested":43,"totalMarkers":15,"failures":[],"warnings":[],
+ "snapshot":[{"start":0,"name":"Char: Lilith","comments":"Cut #1 | 00:00:00:00 -> …"}],
+ "previous":[{"start":0,"name":"Char: Lilith"}],
+ "conflicts":[{"index":7,"currentName":"Char: Priscilla","wanted":"Char: Lilith"}]}
 ```
 
 A marker belongs to the panel when its name starts with the prefix. `sync`
 renames the marker already at that position (matched within half a frame),
-`add` always creates a new one. A cut whose `characters` list is empty clears
-the marker it had, so the timeline always reflects the current assignment.
-Markers from Scene Edit Detection (`Scene 3`) or the editor are never touched.
+`add` always creates a new one. Markers from Scene Edit Detection (`Scene 3`) or
+the editor are never touched.
+
+Empty cuts: with `markUnlabelled` on (the panel's default) a cut that never had
+a character gets `prefix + "(unlabelled)"`, and a cut that *had* one gets
+`prefix + "(cleared)"`. Both placeholders parse back as "no characters" but stay
+distinguishable on the timeline. With `markUnlabelled: false` the legacy
+behaviour applies: the marker is deleted (or renamed `(unassigned)` when delete
+is unavailable).
+
+Manual edits: `previous` is the name list the panel wrote last time (kept in
+`localStorage`, keyed by sequence + prefix). If a marker's current name is
+neither the wanted name nor the last written one, a human changed it; with the
+default `onConflict: "preserve"` it is kept, counted in `kept` and listed in
+`conflicts` (first 20). `onConflict: "replace"` lets the panel win.
+
+Undo: `snapshot` is every prefixed marker as it was *before* this write
+(position, name, comments), and `previous` is the same list as it is afterwards.
+The panel keeps `snapshot` and hands it to `restoreMarkers`.
 Declaration: `Sequence.markers.createMarker(seconds)` — sequence markers take
 **seconds**, not ticks. Deletion tries `Marker.remove()` then
 `MarkerCollection.deleteMarker()`; if neither exists on the build, the stale
@@ -126,15 +174,76 @@ assignment reuses it, so duplicates still cannot pile up).
 ### `clearMarkers` → args `{sequenceId, prefix}`
 Deletes only the markers whose name starts with the prefix, back to front so the
 collection is not renumbered mid-loop. Returns `found`, `removed`, `refused`,
-`totalMarkers`. `refused > 0` means the host exposes no marker delete API.
+`totalMarkers`. `refused > 0` means the host exposes no marker delete API. The
+`SPB manifest` marker does not share the prefix, so clearing assignments never
+destroys the build record.
+
+### `restoreMarkers` → args `{sequenceId, prefix, markers:[{start,name,comments}]}`
+One-step undo of a marker write: removes every prefixed marker and recreates the
+snapshot verbatim (`createMarker(seconds)`, then name/comments), so a hand edit
+made since the write is undone too. Returns `restored`, `removed`, `failures[]`,
+`warnings[]`. Markers under other prefixes are untouched.
+
+### `readManifest` → args `{sequenceId}`
+```json
+{"sequenceId":"…","sequenceName":"Lilith",
+ "manifest":{"schema":"character-scenepacks/manifest","version":1,
+             "builtAt":"2026-12-05T02:14:11.009Z","character":"Lilith",
+             "sourceSequenceId":"…","sourceName":"STEPS_SDR",
+             "sourceFingerprint":"8bf2c","optionsKey":"1x0q7","signature":"1f3k9",
+             "cutCount":18,"durationTicks":63000000000,
+             "verified":true,"complete":true}}
+```
+`manifest` is `null` for a sequence that was never built or whose marker was
+deleted. See [3.8](#38-build-manifests-and-incremental-rebuild).
+
+### `exportXml` → args `{sequenceId, path, projectWide?}`
+Calls `Sequence.exportAsFinalCutProXML(path)`; with `projectWide: true` it calls
+`app.project.exportFinalCutProXML(path, 1)` instead. Neither returns a value, so
+the host probes the path afterwards (`new File(path)` when the engine exposes
+`File`) and reports `file: {exists, bytes}` — `null` when the host cannot tell.
+```json
+{"mode":"sequence","sequenceId":"…","sequenceName":"STEPS_SDR",
+ "path":"/tmp/STEPS.xml","exported":true,"file":{"exists":true,"bytes":184320}}
+```
+The panel turns `exists: false` into a failure and `bytes: 0` into a warning
+instead of claiming a successful export.
+
+### `seekSequence` → args `{sequenceId, ticks}`
+Moves the Timeline playhead with `Sequence.setPlayerPosition(ticks)`. Premiere
+only has a CTI for the sequence that is open, so an inactive sequence returns
+`moved:false` with a `reason` rather than moving something else. The panel
+debounces this at 80 ms and skips it during a build.
+
+### `getSelection` → args `{sequenceId}`
+Resolves `Sequence.getSelection()` (an array of `TrackItem`s) against the
+sequence's video tracks so the panel gets positions, not handles:
+```json
+{"sequenceId":"…","active":true,"count":2,"fps":23.976,
+ "selected":[{"track":"V1","trackIndex":0,"start":0,"end":5040000000,
+              "inPoint":0,"outPoint":5040000000,"mediaId":"node-1","clipName":"STEPS"}],
+ "reason":""}
+```
+An inactive sequence returns `active:false`, `count:0` and the reason. The panel
+matches each selection to a scanned cut by start **and** end within one frame.
+
+### `auditSource` → args `{sequenceId, videoTrackIndex, minFrames}`
+Reads the track *without* the out-point substitution the build uses, so speed
+remaps, stills and nested sequences stay visible, and reports `gap`, `overlap`,
+`duplicate`, `short` (below `minFrames`), `offline`, `nested` and `mismatch`
+(timeline duration vs media range) issues with a `counts` summary and `clean`.
+It is advisory: `validateJob` and `buildCharacter` still run afterwards and the
+panel only logs the findings.
 
 ### `selfTest` → args `{sequenceId, videoTrackIndex}`
 Creates a throwaway bin and sequence from the first clip of the given (or
 active) sequence, then exercises every DOM call this panel depends on:
 `createBin`, `createNewSequenceFromClips`, `TrackItem.remove` (via
 `spbClearSequence`), `Sequence.setSettings` + verification, `overwriteClip`,
-marker create/name/find/delete, and `ProjectItem.delete`. Finally it deletes both
-items and re-opens the source sequence.
+marker create/name/find/delete, `Project.deleteSequence()` and
+`ProjectItem.deleteBin()`. Finally it removes both items and re-opens the source
+sequence. It deliberately does not call `ProjectItem.delete()`, which Premiere
+does not expose.
 
 ```json
 {"checks":[{"name":"Main (Cut) settings can be applied (Sequence.setSettings)",
@@ -231,7 +340,8 @@ Results are cached per `nodeId` for the session.
 
 ```
 if bin/name already exists:
-    policy "reuse"   → clear every track, reuse it (reported as reused:true)
+    policy "reuse"   → keepPreviousBuild? clone into <root>/_Previous builds first
+                       clear every track, reuse it (reported as reused:true)
     policy "version" → find the next free "Name (n)"
 create:
     createNewSequenceFromClips(name, [firstSourceItem], bin)   ← media-derived settings
@@ -244,6 +354,14 @@ verify: compareSettings(want, got) → mismatches surfaced as warnings
 `Sequence.setSettings` is not honoured by every build/media pair, so the result
 is always verified and the panel reports e.g.
 `width is 3840, Main (Cut) is 1920` instead of silently producing a mismatched pack.
+
+**Previous build copy.** "Reuse & rebuild" is the only destructive path in the
+panel, so `keepPreviousBuild` clones the sequence before clearing it:
+`spbBackupSequence` calls `Sequence.clone()`, renames the clone
+`<name> YYYY-MM-DD HH:mm` and moves its `projectItem` into
+`<root>/_Previous builds`. If the clone or the move fails, that is a warning on
+an otherwise successful build — the clear still happens, exactly as before, and
+the user is told the copy was not made.
 
 Sequence settings are read through the shapes Premiere actually returns:
 `videoFrameRate` and `audioSampleRate` are `Time` objects describing **one
@@ -294,8 +412,108 @@ capped at six sequences (oldest pruned by `savedAt`).
 The fingerprint is frame rate + cut count + a hash of every cut start, so a
 re-cut sequence is never restored onto the wrong edit. On scan the merge order
 is: the panel's previous in-memory remap (lowest) → markers → saved session
-(highest). Undo/redo is a 40-step stack of assignment snapshots held in the
-panel; roster edits (`Add`/`remove character`) are not part of it.
+(highest). The remap only carries a label across a re-scan when the cut still
+starts on the same frame; falling back to the old row number would label a
+different shot after a re-cut. Undo/redo is a 40-step stack of assignment
+snapshots held in the panel; roster edits (`Add`/`remove character`) are not part
+of it. Marker writes keep their own one-step snapshot (see 3.10).
+
+### 3.8 Build manifests and incremental rebuild
+
+Premiere has no API for a text project item, so each build records itself on the
+sequence it produced: a marker named `SPB manifest` at tick 0 whose **comments**
+are JSON. The name is deliberately outside the assignment prefix, so
+`writeMarkers`/`clearMarkers` never touch it.
+
+```
+signature         = hash( for each cut: start : inPoint : outPoint : mediaId )
+optionsKey        = hash( placement | audioMode | handles.enabled | handles.frames |
+                          handles.sceneSafe | namePattern | perCharBin | rootBinName )
+sourceFingerprint = hash( fps | trackIndex | cutCount | start:in:out of every cut )
+```
+
+`spbApiBuildCharacter` writes `signature`, `optionsKey`, `sourceFingerprint`,
+`verified`, `complete`, `builtAt`, `character`, the sequence ids and the cut
+count. `spbApiValidateJob` reads that marker off the sequence the build would
+target and sets `unchanged` only when all three hashes match **and** the stored
+build was `verified` and `complete`.
+
+Consequences worth keeping in mind:
+
+- A failed read-back or a cut that could not be inserted sets `verified`/
+  `complete` false, so the next run rebuilds instead of skipping a broken
+  sequence.
+- Deleting the built sequence deletes its manifest, so the character is rebuilt
+  (not skipped) on the next run.
+- Re-cutting the Main (Cut) changes `sourceFingerprint`; changing only one
+  character's labels changes only that character's `signature`.
+- The signature follows the payload order, so an unusual re-ordered payload
+  forces a rebuild — the safe direction to be wrong in.
+
+The panel drives this through **Rebuild only changed characters**: it filters
+`unchanged` entries out of the build payload, logs each skip, and reports
+`Nothing to rebuild` when every character is up to date. Without the option the
+manifest is still written (it is the build record); it just is not consulted.
+
+### 3.9 Post-build verification
+
+`overwriteClip`'s return value can be optimistic — a clip can land at the wrong
+range, or not at all, and the call still reports success. After the inserts and
+before the manifest is written, `spbVerifyBuild` re-reads V1 and compares it with
+the plan:
+
+```
+clips = V1 clips, sorted by start
+steps = plan steps, sorted by insertAt        ← read-back order, not cut order
+tolerance = 1 frame
+ issues: count (clips ≠ steps)
+         position (|clip.start − step.insertAt| > 1 frame)
+         range    (in/out differ by > 1 frame)
+         duration (total differs by > 1 frame)
+```
+
+Sorting the plan by `insertAt` matters for "original Main (Cut) timecode"
+placement, where cut order and timeline order are not the same thing. Any issue
+is added to the result's `warnings`, `verified` becomes false and
+`verification.issues` is logged by the panel with the offending cut number.
+
+### 3.10 Marker states, conflicts and undo
+
+Markers are the project-side copy of the labelling, so their states are explicit:
+
+| Marker name | Meaning | Written when |
+|---|---|---|
+| `Char: Lilith, Cinderella` | labelled | cuts have characters |
+| `Char: (unlabelled)` | never labelled | live cut with no characters |
+| `Char: (cleared)` | labelled, then emptied | marker existed with characters |
+| `Char: (unassigned)` | legacy fallback | delete API unavailable |
+
+All placeholders parse back as an empty character list, so a scan never invents
+assignments, but a human can still tell "untouched" from "deliberately empty".
+
+Each write returns a `snapshot` (every prefixed marker before the write: position,
+name, comments) and the panel stores it in `localStorage` under
+`scenepack.builder.markers.v1`, keyed by sequence id + prefix. **Undo marker
+write** sends that snapshot to `restoreMarkers`, which deletes every prefixed
+marker and recreates the snapshot exactly; the stored memory is then cleared, so
+the button offers one step, not an unbounded history.
+
+The same memory holds the names the panel wrote last time (`previous`). On the
+next write, a marker whose current name is neither the wanted name nor the last
+written one was edited by hand; the default `onConflict: "preserve"` keeps it and
+reports it, and the host also supports `replace`. Caveat: `previous` lives in
+`localStorage`, so the first write after a panel reload cannot tell a hand edit
+from a stale marker and will overwrite it.
+
+### 3.11 Final Cut Pro XML export
+
+For handing the edit to Resolve/FCP the panel calls `Sequence.exportAsFinalCutProXML(path)`
+(project-wide: `app.project.exportFinalCutProXML(path, 1)`). The call returns
+nothing on any documented build, so the host probes the path with `new File(path)`
+and returns `{exists, bytes}` (or `null` when `File` is unavailable). The panel
+treats `exists: false` as a failure and `bytes: 0` as a warning — an export that
+silently wrote nothing must not look like a success. Premiere writes the whole
+sequence, so the XML contains every track of the Main (Cut), not just V1.
 
 ## 4. Why one host call per character
 
@@ -325,6 +543,9 @@ which is also useful feedback).
 | Audio requested but no audio track | video-only insert + warning |
 | Locked source track | clips still read; if `overwriteClip` is refused the cut is reported as a failure (Premiere does not expose a reliable track-lock flag through ExtendScript) |
 | Unassigned cuts | never inserted; the panel shows `assigned / total` and validates only what is assigned |
+| Post-build verification mismatch | the build is kept but `verified:false` is reported and stored, so the next incremental run rebuilds it |
+| Source audit finds gaps/overlaps/offline media | advisory warnings only; validation and the build still run |
+| XML export refused or writes nothing | `ok:false` from the call, or `file.exists:false` from the probe; the panel never reports success in that case |
 
 ## 6. Performance
 
@@ -341,8 +562,10 @@ which is also useful feedback).
   (e.g. `markers: "sceneName"` to derive characters from marker names).
 - `spbFormatName` implements the naming tokens; add tokens there and to
   `js/state.js#formatSequenceName` so the preview matches the host.
-- To write assignments back onto the timeline (markers per character), add a
-  command that uses `sequence.markers.createMarker(ticks)`.
+- Marker colour per character: `writeMarkers` already accepts `colorIndex`; add
+a palette in `state.js` and pass the index through `markerPayload()`.
+- Another hand-off format (OTIO, AAF): add a command next to `exportXml` and
+  reuse `spbFileInfo` for the "did it actually write" check.
 - A "Preview plan as CSV" command is pure JSX: reuse `spbPlan` and serialise.
 
 ## The UXP question

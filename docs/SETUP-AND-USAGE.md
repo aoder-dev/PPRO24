@@ -47,7 +47,7 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
 
 1. Open a project and a sequence.
 2. **Window ▸ Extensions ▸ Character Scenepack Builder**.
-3. The header should read `Premiere Pro · hostscript v1.2.0`. If it says
+3. The header should read `Premiere Pro · hostscript v1.3.0`. If it says
    `Host not connected`, see §7.
 4. Remote debugging (optional): with the panel open, browse
    `http://localhost:8092` in Chrome/Edge. Console snippets:
