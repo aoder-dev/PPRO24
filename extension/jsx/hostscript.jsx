@@ -1239,6 +1239,28 @@ function spbMarkerName(marker) {
     try { return String(marker.name === null || marker.name === undefined ? '' : marker.name); } catch (e) { return ''; }
 }
 
+function spbMarkerComments(marker) {
+    try { return String(marker.comments === null || marker.comments === undefined ? '' : marker.comments); } catch (e) { return ''; }
+}
+
+/** The part of a marker name after the prefix (trimmed). */
+function spbMarkerRest(name, prefix) {
+    var s = String(name == null ? '' : name);
+    if (!spbStartsWith(s, prefix)) { return ''; }
+    return spbTrim(s.substring(prefix.length));
+}
+
+/** The name the panel last wrote at this position, when it was recorded. */
+function spbPreviousName(previous, ticks, tol) {
+    var i, row;
+    for (i = 0; i < previous.length; i++) {
+        row = previous[i];
+        if (!row) { continue; }
+        if (Math.abs(spbTicks(row.start) - ticks) <= tol) { return String(row.name == null ? '' : row.name); }
+    }
+    return null;
+}
+
 function spbStartsWith(text, prefix) {
     var s = String(text);
     return prefix.length > 0 && s.substring(0, prefix.length) === prefix;
@@ -1309,7 +1331,9 @@ function spbMarkerCharacters(name, prefix) {
     var out = [], parts, i, part;
     if (!spbStartsWith(String(name), prefix)) { return out; }
     var rest = spbTrim(String(name).substring(prefix.length));
-    if (!rest || rest.indexOf('(unassigned)') === 0) { return out; }
+    // Every parenthesised placeholder — (unassigned), (unlabelled), (cleared) —
+    // means "no characters", but the marker itself is still meaningful.
+    if (!rest || rest.charAt(0) === '(') { return out; }
     parts = rest.split(',');
     for (i = 0; i < parts.length; i++) {
         part = spbTrim(parts[i]);
@@ -1324,7 +1348,7 @@ function spbMarkerCharacters(name, prefix) {
  * labelling when a project is reopened (no JSON export needed).
  */
 function spbAttachMarkerCharacters(sequence, cuts, prefix, fps) {
-    var out = { prefix: prefix, found: 0, applied: 0, orphaned: 0 };
+    var out = { prefix: prefix, found: 0, applied: 0, orphaned: 0, unlabelled: 0, cleared: 0 };
     var markers = null;
     try { markers = sequence.markers; } catch (e) { markers = null; }
     if (!markers) { return out; }
@@ -1341,7 +1365,10 @@ function spbAttachMarkerCharacters(sequence, cuts, prefix, fps) {
     out.found = own.length;
     if (!own.length) { return out; }
 
-    for (i = 0; i < cuts.length; i++) { cuts[i].markerCharacters = []; }
+    for (i = 0; i < cuts.length; i++) {
+        cuts[i].markerCharacters = [];
+        cuts[i].markerState = 'none';
+    }
 
     for (j = 0; j < own.length; j++) {
         hit = -1;
@@ -1355,10 +1382,19 @@ function spbAttachMarkerCharacters(sequence, cuts, prefix, fps) {
                 cuts[hit].markerCharacters.push(chars[k]);
             }
         }
+        var rest = spbMarkerRest(own[j].name, prefix);
+        var state = chars.length ? 'assigned'
+            : (rest.indexOf('(unlabelled)') === 0 ? 'unlabelled'
+                : ((rest.indexOf('(cleared)') === 0 || rest.indexOf('(unassigned)') === 0) ? 'cleared' : 'none'));
+        if (state === 'assigned' || cuts[hit].markerState === 'none') {
+            cuts[hit].markerState = state;
+        }
     }
 
     for (i = 0; i < cuts.length; i++) {
         if (cuts[i].markerCharacters.length) { out.applied++; }
+        if (cuts[i].markerState === 'unlabelled') { out.unlabelled++; }
+        if (cuts[i].markerState === 'cleared') { out.cleared++; }
     }
     return out;
 }
@@ -1384,15 +1420,31 @@ function spbApiWriteMarkers(args) {
     var prefix = spbMarkerPrefix(args.prefix);
     var mode = args.mode === 'add' ? 'add' : 'sync';
     var clearUnassigned = args.clearUnassigned !== false;
+    var markUnlabelled = args.markUnlabelled !== false;
+    var onConflict = args.onConflict === 'replace' ? 'replace' : 'preserve';
     var colorIndex = (args.colorIndex === undefined || args.colorIndex === null)
         ? -1 : Math.round(spbNum(args.colorIndex));
     var cuts = args.cuts || [];
+    var previous = args.previous || [];
     var frame = spbFrameTicks(info.fps);
     var tol = Math.max(1, Math.round(frame / 2));
 
-    var written = 0, updated = 0, unchanged = 0, cleared = 0, renameFallback = 0;
+    var written = 0, updated = 0, unchanged = 0, cleared = 0, unlabelled = 0;
+    var kept = 0, renameFallback = 0, conflicts = [], snapshot = [];
     var warnings = [], failures = [];
     var i, j, cut, raw, chars, name, comment, existing, startTicks, seen, duplicate;
+    var n = spbMarkerCount(markers), m, own, was, currentName, manual;
+
+    // What the markers looked like before this write, for one-step undo.
+    for (m = 0; m < n; m++) {
+        own = spbMarkerAt(markers, m);
+        if (!own || !spbStartsWith(spbMarkerName(own), prefix)) { continue; }
+        snapshot.push({
+            start: spbMarkerStart(own),
+            name: spbMarkerName(own),
+            comments: spbMarkerComments(own)
+        });
+    }
 
     for (i = 0; i < cuts.length; i++) {
         cut = cuts[i];
@@ -1412,15 +1464,51 @@ function spbApiWriteMarkers(args) {
         existing = spbFindOwnMarker(markers, startTicks, tol, prefix);
 
         if (!chars.length) {
-            if (existing && clearUnassigned) {
-                if (spbDeleteMarker(markers, existing)) {
-                    cleared++;
-                } else {
-                    // No delete API: rename it, so a later assignment re-uses it.
-                    try { existing.name = prefix + '(unassigned)'; } catch (e1) { /* give up */ }
-                    cleared++;
-                    renameFallback++;
+            if (!markUnlabelled) {
+                // Legacy behaviour: empty cuts lose their marker entirely.
+                if (existing && clearUnassigned) {
+                    if (spbDeleteMarker(markers, existing)) {
+                        cleared++;
+                    } else {
+                        try { existing.name = prefix + '(unassigned)'; } catch (e1) { /* give up */ }
+                        cleared++;
+                        renameFallback++;
+                    }
                 }
+                continue;
+            }
+            if (existing) {
+                var rest = spbMarkerRest(spbMarkerName(existing), prefix);
+                try {
+                    if (rest.indexOf('(unlabelled)') === 0) {
+                        unchanged++;
+                        unlabelled++;
+                    } else if (rest.indexOf('(cleared)') === 0) {
+                        unchanged++;
+                        cleared++;
+                    } else {
+                        // It had characters (or an old-style placeholder): the
+                        // cut was labelled and then emptied, which is a
+                        // deliberate state worth keeping visible.
+                        existing.name = prefix + '(cleared)';
+                        existing.comments = 'Cut #' + cut.index + ' | ' + spbTc(startTicks, info.fps) +
+                            ' | characters were cleared in the panel';
+                        cleared++;
+                    }
+                } catch (e2) {
+                    failures.push({ index: cut.index, reason: 'Marker could not be updated: ' + spbMsg(e2) });
+                }
+                continue;
+            }
+            // Nothing was ever labelled here: leave an explicit placeholder so
+            // "untouched" and "cleared" stay distinguishable on the timeline.
+            try {
+                spbCreateMarker(markers, startTicks, prefix + '(unlabelled)',
+                    'Cut #' + cut.index + ' | ' + spbTc(startTicks, info.fps) + ' | not labelled yet', colorIndex);
+                written++;
+                unlabelled++;
+            } catch (e3) {
+                failures.push({ index: cut.index, reason: spbMsg(e3) });
             }
             continue;
         }
@@ -1432,8 +1520,20 @@ function spbApiWriteMarkers(args) {
             '\nCharacters: ' + chars.join(', ');
 
         if (existing && mode === 'sync') {
+            currentName = spbMarkerName(existing);
+            was = spbPreviousName(previous, startTicks, tol);
+            // A different name than the one this panel last wrote means someone
+            // edited the marker by hand. Preserve it instead of clobbering it.
+            manual = (was !== null && currentName !== name && currentName !== was);
+            if (manual && onConflict === 'preserve') {
+                kept++;
+                if (conflicts.length < 20) {
+                    conflicts.push({ index: cut.index, currentName: currentName, wanted: name });
+                }
+                continue;
+            }
             try {
-                if (spbMarkerName(existing) === name) { unchanged++; }
+                if (currentName === name) { unchanged++; }
                 else { existing.name = name; updated++; }
                 existing.comments = comment;
             } catch (e2) {
@@ -1454,8 +1554,21 @@ function spbApiWriteMarkers(args) {
         warnings.push(renameFallback + ' stale marker(s) could not be deleted on this build; they were renamed to "' +
             prefix + '(unassigned)".');
     }
+    if (kept) {
+        warnings.push(kept + ' marker(s) had been edited by hand since the last write and were kept. ' +
+            'Run the write again with "Replace manual edits" if the panel should win.');
+    }
     if (mode === 'add' && written) {
         warnings.push('Add mode appends markers without matching existing ones; run Clear to remove them.');
+    }
+
+    // What was just written, so the next write can tell a manual edit apart
+    // from the panel's own last name.
+    var lastWritten = [], after = spbMarkerCount(markers), a, mk;
+    for (a = 0; a < after; a++) {
+        mk = spbMarkerAt(markers, a);
+        if (!mk || !spbStartsWith(spbMarkerName(mk), prefix)) { continue; }
+        lastWritten.push({ start: spbMarkerStart(mk), name: spbMarkerName(mk) });
     }
 
     return {
@@ -1467,14 +1580,79 @@ function spbApiWriteMarkers(args) {
         updated: updated,
         unchanged: unchanged,
         cleared: cleared,
+        unlabelled: unlabelled,
+        kept: kept,
+        conflicts: conflicts,
         requested: cuts.length,
         totalMarkers: spbMarkerCount(markers),
+        snapshot: snapshot,
+        previous: lastWritten,
         failures: failures,
         warnings: warnings
     };
 }
 
 /** Removes every marker whose name starts with the prefix; others are kept. */
+/**
+ * Puts back the marker snapshot a previous write returned. Used by the panel's
+ * one-step "Undo marker write": the snapshot is captured before the write, so
+ * restoring it is exact rather than a re-sync from the current assignments.
+ */
+function spbApiRestoreMarkers(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No Main (Cut) sequence: nothing is active and the saved sequence is gone. Pick one and refresh.');
+    }
+    var info = spbDescribeSequence(sequence);
+    var markers = null;
+    try { markers = sequence.markers; } catch (e0) { markers = null; }
+    if (!markers) {
+        throw new Error('The sequence "' + info.name + '" does not expose a marker collection.');
+    }
+    var prefix = spbMarkerPrefix(args.prefix);
+    var list = args.markers || [];
+
+    var targets = [], n = spbMarkerCount(markers), i, marker;
+    for (i = 0; i < n; i++) {
+        marker = spbMarkerAt(markers, i);
+        if (marker && spbStartsWith(spbMarkerName(marker), prefix)) { targets.push(marker); }
+    }
+    var removed = 0, refused = 0;
+    for (i = targets.length - 1; i >= 0; i--) {
+        if (spbDeleteMarker(markers, targets[i])) { removed++; }
+        else { refused++; }
+    }
+
+    var restored = 0, failures = [];
+    for (i = 0; i < list.length; i++) {
+        try {
+            spbCreateMarker(markers, spbTicks(list[i].start),
+                String(list[i].name == null ? prefix + '(unlabelled)' : list[i].name),
+                String(list[i].comments == null ? '' : list[i].comments), -1);
+            restored++;
+        } catch (e1) {
+            failures.push({ index: i + 1, reason: spbMsg(e1) });
+        }
+    }
+
+    var warnings = [];
+    if (refused) {
+        warnings.push(refused + ' marker(s) could not be removed before restoring; the snapshot was applied on top.');
+    }
+    return {
+        sequenceId: String(sequence.sequenceID),
+        sequenceName: info.name,
+        prefix: prefix,
+        removed: removed,
+        restored: restored,
+        refused: refused,
+        failures: failures,
+        totalMarkers: spbMarkerCount(markers),
+        warnings: warnings
+    };
+}
+
 function spbApiClearMarkers(args) {
     spbEnsureProject();
     var sequence = spbResolveSequence(args.sequenceId);
@@ -2310,6 +2488,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'auditSource') { data = spbApiAuditSource(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }
+        else if (command === 'restoreMarkers') { data = spbApiRestoreMarkers(args); }
         else if (command === 'selfTest') { data = spbApiSelfTest(args); }
         else { throw new Error('Unknown command "' + command + '".'); }
         return SPB_JSON.stringify({ ok: true, data: data });

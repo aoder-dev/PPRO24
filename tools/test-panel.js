@@ -596,6 +596,60 @@ async function main() {
     app.window.close();
   }
 
+  console.log('\nMarker safety');
+  {
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => {
+        if (script.indexOf('writeMarkers') >= 0) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              sequenceName: 'STEPS_SDR', written: 1, updated: 0, unchanged: 0, cleared: 0,
+              unlabelled: 2, kept: 1, totalMarkers: 3, failures: [], warnings: [],
+              conflicts: [{ index: 2, currentName: 'Char: Manual', wanted: 'Char: Lilith' }],
+              snapshot: [{ start: 0, name: 'Char: Old', comments: '' }],
+              previous: [{ start: 0, name: 'Char: Lilith' }]
+            }
+          });
+        }
+        if (script.indexOf('restoreMarkers') >= 0) {
+          return JSON.stringify({ ok: true, data: { restored: 1, removed: 2, refused: 0, failures: [], warnings: [], totalMarkers: 1 } });
+        }
+        return defaultEval(script);
+      }
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+    d.getElementById('btnWriteMarkers').click();
+    await settle(app.window, 8);
+
+    await ok('logs a preserved manual edit and remembers the write', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('edited by hand') < 0) { throw new Error('the conflict summary was not logged: ' + text); }
+      if (text.indexOf('kept "Char: Manual" instead of "Char: Lilith"') < 0) {
+        throw new Error('the conflicted marker was not named');
+      }
+      if (d.getElementById('btnUndoMarkers').disabled) { throw new Error('undo stayed disabled after a write'); }
+    });
+
+    await ok('undoes the last marker write from the stored snapshot', async () => {
+      d.getElementById('btnUndoMarkers').click();
+      await settle(app.window, 8);
+      if (!app.calls.some((s) => s.indexOf('restoreMarkers') >= 0)) {
+        throw new Error('restoreMarkers was never called');
+      }
+      if (d.getElementById('logBody').textContent.indexOf('Restored 1 marker(s)') < 0) {
+        throw new Error('the restore result was not logged');
+      }
+      if (!d.getElementById('btnUndoMarkers').disabled) { throw new Error('undo stayed available after restoring'); }
+    });
+    app.window.close();
+  }
+
   console.log('\n' + checks + ' panel checks passed.');
 }
 

@@ -74,7 +74,7 @@
   var BUSY_IDS = ['btnScan', 'btnBuild', 'btnValidate', 'btnRefreshSeqs', 'btnUseActive',
     'btnImport', 'btnExportJson', 'btnExportCsv', 'btnSelectAll', 'btnSelectNone', 'btnInvert',
     'btnWriteMarkers', 'btnClearMarkers', 'btnSelfTest', 'btnUndo', 'btnRedo',
-    'btnAssignSelection', 'btnReviewPrev', 'btnReviewNext'];
+    'btnAssignSelection', 'btnReviewPrev', 'btnReviewNext', 'btnUndoMarkers'];
 
   function setBusy(busy) {
     state.busy = busy;
@@ -83,6 +83,7 @@
       if (el) { el.disabled = busy; }
     });
     updateHistoryButtons();
+    updateMarkerUndoButton();
   }
 
   /* ── theme ───────────────────────────────────────────────────────────── */
@@ -302,7 +303,9 @@
       if (res.markers && res.markers.found) {
         log('Read ' + res.markers.found + ' marker(s) with prefix "' + res.markers.prefix +
           '" back off the Main (Cut)' +
-          (restored.restored ? '; characters restored on ' + restored.restored + ' cut(s).' : '.'),
+          (restored.restored ? '; characters restored on ' + restored.restored + ' cut(s)' : '') +
+          (res.markers.unlabelled ? '; ' + res.markers.unlabelled + ' marked unlabelled' : '') +
+          (res.markers.cleared ? '; ' + res.markers.cleared + ' marked cleared' : '') + '.',
           res.markers.orphaned ? 'warn' : 'ok');
       } else if (restored.restored) {
         log('Characters restored on ' + restored.restored + ' cut(s) from markers.', 'ok');
@@ -1143,6 +1146,55 @@
   }
 
   /* ── marker write-back ───────────────────────────────────────────────── */
+  var MARKER_MEMORY_KEY = 'scenepack.builder.markers.v1';
+
+  function markerMemoryKey(sequenceId, prefix) {
+    return String(sequenceId || '') + '|' + String(prefix == null ? '' : prefix);
+  }
+
+  function readMarkerStore() {
+    try {
+      var raw = window.localStorage && window.localStorage.getItem(MARKER_MEMORY_KEY);
+      if (!raw) { return {}; }
+      var parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (e) { return {}; }
+  }
+
+  function readMarkerMemory(sequenceId, prefix) {
+    var store = readMarkerStore();
+    var row = store[markerMemoryKey(sequenceId, prefix)];
+    return (row && typeof row === 'object') ? row : null;
+  }
+
+  function saveMarkerMemory(sequenceId, prefix, memory) {
+    try {
+      var store = readMarkerStore();
+      store[markerMemoryKey(sequenceId, prefix)] = memory;
+      window.localStorage.setItem(MARKER_MEMORY_KEY, JSON.stringify(store));
+    } catch (e) { /* storage disabled: undo is simply unavailable next reload */ }
+  }
+
+  function clearMarkerMemory(sequenceId, prefix) {
+    try {
+      var store = readMarkerStore();
+      delete store[markerMemoryKey(sequenceId, prefix)];
+      window.localStorage.setItem(MARKER_MEMORY_KEY, JSON.stringify(store));
+    } catch (e) { /* storage disabled */ }
+  }
+
+  function updateMarkerUndoButton() {
+    var button = $('btnUndoMarkers');
+    if (!button) { return; }
+    var sequenceId = $('seqSelect').value;
+    var memory = sequenceId ? readMarkerMemory(sequenceId, $('markerPrefix').value) : null;
+    var ready = !!(memory && memory.snapshot && memory.snapshot.length);
+    button.disabled = state.busy || !ready;
+    button.title = ready
+      ? 'Restore ' + memory.snapshot.length + ' marker(s) as they were before the last write'
+      : 'Nothing to undo yet: write markers first';
+  }
+
   function markerPayload() {
     return state.cuts.map(function (cut) {
       return {
@@ -1170,16 +1222,33 @@
     setBusy(true);
     setStatus('Writing markers…');
     setProgress(0.4, 'Writing markers');
+    var prefix = $('markerPrefix').value;
+    var memory = readMarkerMemory(sequenceId, prefix);
     host.call('writeMarkers', {
       sequenceId: sequenceId,
-      prefix: $('markerPrefix').value,
+      prefix: prefix,
       mode: 'sync',
       clearUnassigned: true,
+      markUnlabelled: true,
+      previous: (memory && memory.previous) ? memory.previous : [],
       cuts: markerPayload()
     }).then(function (res) {
       log('Markers on "' + res.sequenceName + '": ' + res.written + ' written, ' + res.updated +
-        ' updated, ' + res.unchanged + ' already current, ' + res.cleared + ' cleared · ' +
-        res.totalMarkers + ' marker(s) on the sequence.', res.failures.length ? 'warn' : 'ok');
+        ' updated, ' + res.unchanged + ' already current, ' + res.cleared + ' cleared, ' +
+        (res.unlabelled || 0) + ' unlabelled · ' + res.totalMarkers + ' marker(s) on the sequence.',
+        res.failures.length ? 'warn' : 'ok');
+      if (res.kept) {
+        log('  ' + res.kept + ' marker(s) were edited by hand since the last write and were left alone.', 'warn');
+      }
+      (res.conflicts || []).forEach(function (c) {
+        log('  cut #' + c.index + ': kept "' + c.currentName + '" instead of "' + c.wanted + '".', 'warn');
+      });
+      saveMarkerMemory(sequenceId, prefix, {
+        previous: res.previous || [],
+        snapshot: res.snapshot || [],
+        savedAt: new Date().toISOString()
+      });
+      updateMarkerUndoButton();
       (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
       (res.failures || []).forEach(function (f) { log('  cut #' + f.index + ': ' + f.reason, 'err'); });
       setStatus('Markers written', 'ok');
@@ -1190,6 +1259,37 @@
       setStatus('Marker write failed', 'err');
       setProgress(0, '');
     }).then(function () { setBusy(false); });
+  }
+
+  function undoMarkerWrite() {
+    var sequenceId = $('seqSelect').value;
+    var prefix = $('markerPrefix').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    var memory = readMarkerMemory(sequenceId, prefix);
+    if (!memory || !memory.snapshot) {
+      log('There is no marker write to undo for this sequence and prefix.', 'warn');
+      return;
+    }
+    setBusy(true);
+    setStatus('Restoring markers…');
+    host.call('restoreMarkers', {
+      sequenceId: sequenceId,
+      prefix: prefix,
+      markers: memory.snapshot
+    }).then(function (res) {
+      log('Restored ' + res.restored + ' marker(s); ' + res.removed + ' newer marker(s) were removed.',
+        res.failures.length ? 'warn' : 'ok');
+      (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
+      clearMarkerMemory(sequenceId, prefix);
+      setStatus('Markers restored', 'ok');
+      setProgress(1, '');
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Marker undo failed', 'err');
+    }).then(function () {
+      setBusy(false);
+      updateMarkerUndoButton();
+    });
   }
 
   function clearMarkers() {
@@ -1592,6 +1692,9 @@
     });
     on($('btnWriteMarkers'), 'click', writeMarkers);
     on($('btnClearMarkers'), 'click', clearMarkers);
+    on($('btnUndoMarkers'), 'click', undoMarkerWrite);
+    on($('markerPrefix'), 'change', updateMarkerUndoButton);
+    on($('seqSelect'), 'change', updateMarkerUndoButton);
     on($('btnExportJson'), 'click', exportJson);
     on($('btnExportCsv'), 'click', exportCsv);
     on($('btnImport'), 'click', importFile);
@@ -1608,6 +1711,7 @@
     wireEvents();
     renderAll();
     updateHistoryButtons();
+    updateMarkerUndoButton();
     setStatus('Ready');
     setProgress(0, '');
 
