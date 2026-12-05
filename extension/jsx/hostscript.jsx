@@ -1699,6 +1699,109 @@ function spbApiClearMarkers(args) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Build manifest: what produced this sequence, stored on the sequence itself
+ * -------------------------------------------------------------------------
+ * A dedicated marker (never under the assignment prefix) carries JSON in its
+ * comments, so a later scan can tell whether the cuts or the build settings
+ * changed. Premiere has no API for creating a text project item.
+ */
+var SPB_MANIFEST_MARKER = 'SPB manifest';
+
+/** Small deterministic string hash (djb2, base 36). */
+function spbHash(text) {
+    var s = String(text == null ? '' : text), h = 5381, i;
+    for (i = 0; i < s.length; i++) { h = ((h * 33) ^ s.charCodeAt(i)) >>> 0; }
+    return h.toString(36);
+}
+
+/** Identifies the cut content of one character: position, range and media. */
+function spbSignatureOf(cuts) {
+    var parts = [], i, cut;
+    for (i = 0; i < (cuts || []).length; i++) {
+        cut = cuts[i];
+        parts.push(spbTicks(cut.start) + ':' + spbTicks(cut.inPoint) + ':' +
+            spbTicks(cut.outPoint) + ':' + String(cut.mediaId || ''));
+    }
+    return spbHash(parts.join('|'));
+}
+
+/** Identifies the scanned source so a re-cut sequence invalidates a build. */
+function spbSourceFingerprint(sequence, trackIndex, info) {
+    var track = null, cuts = [], i, parts = [];
+    try { track = sequence.videoTracks[trackIndex]; } catch (e) { track = null; }
+    if (track) { cuts = spbReadClipCuts(sequence, track, info, trackIndex); }
+    for (i = 0; i < cuts.length; i++) {
+        parts.push(spbTicks(cuts[i].start) + ':' + spbTicks(cuts[i].inPoint) + ':' + spbTicks(cuts[i].outPoint));
+    }
+    return spbHash(String(info.fps) + '|' + trackIndex + '|' + cuts.length + '|' + parts.join(','));
+}
+
+/** Identifies the build settings that change the output. */
+function spbOptionsKey(opts) {
+    return spbHash([
+        opts.placement, opts.audioMode,
+        opts.handles.enabled ? '1' : '0', opts.handles.frames,
+        opts.handles.sceneSafe ? '1' : '0',
+        opts.namePattern, opts.perCharBin ? '1' : '0', opts.rootBinName
+    ].join('|'));
+}
+
+function spbFindManifestMarker(sequence) {
+    var markers = null, n, i, marker;
+    try { markers = sequence.markers; } catch (e) { return null; }
+    if (!markers) { return null; }
+    n = spbMarkerCount(markers);
+    for (i = 0; i < n; i++) {
+        marker = spbMarkerAt(markers, i);
+        if (marker && spbMarkerName(marker) === SPB_MANIFEST_MARKER) { return marker; }
+    }
+    return null;
+}
+
+function spbWriteManifest(sequence, manifest) {
+    var markers = null;
+    try { markers = sequence.markers; } catch (e) { return null; }
+    if (!markers) { return null; }
+    var text = SPB_JSON.stringify(manifest);
+    var existing = spbFindManifestMarker(sequence);
+    try {
+        if (existing) {
+            existing.comments = text;
+            return manifest;
+        }
+        var marker = markers.createMarker(0);
+        if (!marker) { return null; }
+        marker.name = SPB_MANIFEST_MARKER;
+        marker.comments = text;
+        return manifest;
+    } catch (e2) {
+        return null;
+    }
+}
+
+function spbReadManifest(sequence) {
+    var marker = spbFindManifestMarker(sequence);
+    if (!marker) { return null; }
+    var text = spbMarkerComments(marker);
+    if (!text) { return null; }
+    try { return SPB_JSON.parse(text); } catch (e) { return null; }
+}
+
+/** Reads the manifest off a sequence resolved from an id. */
+function spbApiReadManifest(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No Main (Cut) sequence: nothing is active and the saved sequence is gone. Pick one and refresh.');
+    }
+    return {
+        sequenceId: String(sequence.sequenceID),
+        sequenceName: spbItemName(sequence.projectItem),
+        manifest: spbReadManifest(sequence)
+    };
+}
+
+/* ---------------------------------------------------------------------------
  * API commands
  * ------------------------------------------------------------------------- */
 function spbApiPing() {
@@ -2271,6 +2374,22 @@ function spbApiBuildCharacter(args) {
             ' problem(s): ' + verification.issues[0].detail);
     }
 
+    var manifest = {
+        schema: 'character-scenepacks/manifest',
+        version: 1,
+        builtAt: new Date().toISOString(),
+        character: character,
+        sequenceId: String(sequence.sequenceID),
+        sourceSequenceId: String(source.sequenceID),
+        sourceName: info.name,
+        sourceFingerprint: spbSourceFingerprint(source, trackIndex, info),
+        optionsKey: spbOptionsKey(opts),
+        signature: spbSignatureOf(args.cuts || []),
+        cutCount: plan.steps.length,
+        durationTicks: sequenceEnd
+    };
+    spbWriteManifest(sequence, manifest);
+
     return {
         character: character,
         sequenceName: obtained.name,
@@ -2289,6 +2408,7 @@ function spbApiBuildCharacter(args) {
         failures: failures,
         verified: verification.ok,
         verification: verification,
+        manifest: manifest,
         warnings: plan.warnings,
         headClamps: plan.headClamps,
         tailClamps: plan.tailClamps,
@@ -2486,6 +2606,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'seekSequence') { data = spbApiSeekSequence(args); }
         else if (command === 'getSelection') { data = spbApiGetSelection(args); }
         else if (command === 'auditSource') { data = spbApiAuditSource(args); }
+        else if (command === 'readManifest') { data = spbApiReadManifest(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }
         else if (command === 'restoreMarkers') { data = spbApiRestoreMarkers(args); }

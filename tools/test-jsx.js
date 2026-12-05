@@ -1621,4 +1621,76 @@ console.log('\nMarker states and undo');
   });
 }
 
+/* ── 23. build manifest ─────────────────────────────────────────────── */
+console.log('\nBuild manifest');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+
+  const built = invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts, options });
+  ok('records source, options and a deterministic cut signature', () => {
+    assert.strictEqual(built.ok, true, built.error);
+    const m = built.data.manifest;
+    assert.ok(m, 'no manifest in the build result');
+    assert.strictEqual(m.schema, 'character-scenepacks/manifest');
+    assert.strictEqual(m.character, 'Lilith');
+    assert.strictEqual(m.cutCount, 3);
+    assert.strictEqual(m.sourceSequenceId, 'src');
+    assert.strictEqual(m.signature, ctx.spbSignatureOf(cuts));
+    assert.ok(m.sourceFingerprint.length > 0);
+    assert.ok(m.optionsKey.length > 0);
+    assert.match(m.builtAt, /^\d{4}-\d{2}-\d{2}T/);
+  });
+
+  const back = invoke(ctx, 'readManifest', { sequenceId: built.data.sequenceId });
+  ok('reads the manifest back off the built sequence', () => {
+    assert.strictEqual(back.ok, true, back.error);
+    assert.strictEqual(back.data.manifest.signature, built.data.manifest.signature);
+    assert.strictEqual(back.data.manifest.cutCount, 3);
+  });
+
+  const sameAgain = invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts, options });
+  ok('produces the same signature for an unchanged rebuild', () => {
+    assert.strictEqual(sameAgain.data.manifest.signature, built.data.manifest.signature);
+  });
+
+  const subset = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Lilith', cuts: cuts.slice(0, 2), options
+  });
+  ok('changes the signature when the cut list changes', () => {
+    assert.notStrictEqual(subset.data.manifest.signature, built.data.manifest.signature);
+    assert.strictEqual(subset.data.manifest.cutCount, 2);
+  });
+
+  const other = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Cinderella', cuts,
+    options: Object.assign({}, options, { handles: { enabled: true, frames: 4 } })
+  });
+  ok('changes the options key when the build settings change', () => {
+    assert.notStrictEqual(other.data.manifest.optionsKey, built.data.manifest.optionsKey);
+    assert.strictEqual(other.data.manifest.sourceFingerprint, built.data.manifest.sourceFingerprint);
+  });
+
+  // The sequence id was reused by the subset rebuild, so compare against the
+  // manifest as it stands now, not the first build's.
+  const latest = invoke(ctx, 'readManifest', { sequenceId: built.data.sequenceId }).data.manifest;
+  const cleared = invoke(ctx, 'clearMarkers', { sequenceId: built.data.sequenceId });
+  ok('survives a marker clear, which only touches the assignment prefix', () => {
+    assert.strictEqual(cleared.data.removed, 0);
+    assert.strictEqual(invoke(ctx, 'readManifest', { sequenceId: built.data.sequenceId }).data.manifest.signature,
+      latest.signature);
+  });
+
+  ok('returns no manifest for a sequence that was never built', () => {
+    assert.strictEqual(invoke(ctx, 'readManifest', { sequenceId: 'src' }).data.manifest, null);
+  });
+}
+
 console.log('\n' + checks + ' checks passed.');
