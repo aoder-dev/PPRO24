@@ -206,11 +206,3 @@ The tag starts `.github/workflows/release.yml`, which re-runs the checks, refuse
 a tag that disagrees with `package.json`, and attaches the ZIP to the GitHub
 release. Bumping without a tag still ships nothing; tagging without bumping fails
 the workflow instead of publishing a mislabelled ZIP.
-
-If the tag already exists but the release has no ZIP (a tag created from the
-GitHub web UI fires no `push` event, or the upload step failed), run the same
-workflow by hand with that tag instead of re-tagging:
-
-```bash
-gh workflow run release.yml -f tag=v1.6.0     # or Actions ▸ Release ▸ Run workflow
-```

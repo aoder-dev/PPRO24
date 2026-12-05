@@ -3,20 +3,9 @@ name: Release
 # Pushing a tag such as v1.4.0 runs the checks, verifies that the tag matches
 # package.json, builds dist/com.scenepack.builder-<version>.zip and attaches it
 # to the GitHub release, so installing no longer means cloning the source.
-#
-# A manual dispatch rebuilds the asset for a tag that already exists. That is the
-# repair path when the tag was made from the GitHub UI (which creates the tag
-# without firing a push event) or when the upload step failed: nothing is
-# re-tagged, the release for that tag just gets its ZIP.
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Existing tag to build the release asset for (e.g. v1.5.0)'
-        required: true
-        type: string
 
 permissions:
   contents: write
@@ -25,22 +14,7 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      # A dispatch starts from a branch, so resolve the tag first and check that
-      # out instead of whatever the branch happens to point at now.
-      - name: Resolve target tag
-        id: target
-        run: |
-          set -euo pipefail
-          tag='${{ inputs.tag }}'
-          if [ -z "$tag" ]; then
-            tag="${GITHUB_REF_NAME}"
-          fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "building the release asset for ${tag}"
-
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.target.outputs.tag }}
 
       - uses: actions/setup-node@v4
         with:
@@ -58,23 +32,19 @@ jobs:
       - name: Tag matches package.json version
         run: |
           set -euo pipefail
-          tag='${{ steps.target.outputs.tag }}'
           version="$(node -e "process.stdout.write(String(require('./package.json').version))")"
           expected="v${version}"
-          if [ "${tag}" != "${expected}" ]; then
-            echo "::error::tag ${tag} does not match package.json (${version}); expected ${expected}. Bump every version first, or tag the right commit."
+          if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json (${version}); expected ${expected}. Bump every version first, or re-tag."
             exit 1
           fi
-          echo "tag ${tag} matches package.json ${version}"
+          echo "tag ${GITHUB_REF_NAME} matches package.json ${version}"
 
       - name: Package
         run: bash tools/package.sh
 
-      # generate_release_notes only on a fresh tag push: a dispatched rebuild
-      # must not overwrite the release notes that were written for it.
       - name: Publish release asset
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.target.outputs.tag }}
           files: dist/*.zip
-          generate_release_notes: ${{ github.event_name == 'push' }}
+          generate_release_notes: true
