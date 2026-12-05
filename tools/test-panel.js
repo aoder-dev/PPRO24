@@ -1,0 +1,238 @@
+#!/usr/bin/env node
+/*
+ * test-panel.js — headless DOM tests for extension/js/panel.js.
+ *
+ * panel.js is otherwise only syntax-checked and id-wired, so wiring and
+ * persisted-settings regressions (the scene-safe checkbox that was never
+ * saved, for example) could not be caught by tools/check.sh. jsdom gives the
+ * panel a real document and localStorage; window.__adobe_cep__ is stubbed with
+ * the same evalScript protocol the bridge uses, so host calls can be answered
+ * deterministically without Premiere Pro.
+ */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { JSDOM } = require('jsdom');
+
+const ROOT = path.resolve(__dirname, '..');
+const SETTINGS_KEY = 'scenepack.builder.settings.v1';
+const TPS = 254016000000;
+const FPS = 24;
+const FRAME = TPS / FPS;
+const f = (frames) => Math.round(frames * FRAME);
+
+let checks = 0;
+function ok(name, fn) {
+  return Promise.resolve()
+    .then(fn)
+    .then(() => {
+      checks += 1;
+      console.log('  ok   ' + name);
+    });
+}
+
+/* ── stub host ───────────────────────────────────────────────────────── */
+
+function defaultCuts() {
+  return [
+    { index: 1, start: 0, end: f(17), inPoint: f(3), outPoint: f(20), duration: f(17), clipName: 'STEPS', mediaId: 'm1', mediaName: 'STEPS.mov', mediaPath: '/media/STEPS.mov', mediaDuration: f(100), track: 'V1', truncated: false, hasAudio: false },
+    { index: 2, start: f(20), end: f(35), inPoint: f(30), outPoint: f(45), duration: f(15), clipName: 'STEPS', mediaId: 'm1', mediaName: 'STEPS.mov', mediaPath: '/media/STEPS.mov', mediaDuration: f(100), track: 'V1', truncated: false, hasAudio: true },
+    { index: 3, start: f(40), end: f(88), inPoint: f(50), outPoint: f(98), duration: f(48), clipName: 'STEPS', mediaId: 'm1', mediaName: 'STEPS.mov', mediaPath: '/media/STEPS.mov', mediaDuration: f(100), track: 'V1', truncated: false, hasAudio: false }
+  ];
+}
+
+function defaultSequences() {
+  return {
+    sequences: [
+      { sequenceId: 'src', name: 'STEPS_SDR', videoTracks: 1, audioTracks: 1, durationTicks: f(90), isActive: true },
+      { sequenceId: 'other', name: 'Other', videoTracks: 1, audioTracks: 1, durationTicks: 0, isActive: false }
+    ],
+    activeSequenceId: 'src',
+    projectName: 'Test.prproj'
+  };
+}
+
+function scanPayload() {
+  return {
+    sequence: {
+      sequenceId: 'src', name: 'STEPS_SDR', fps: FPS, width: 1920, height: 1080,
+      par: 1, audioChannels: 2, audioSampleRate: 48000, durationTicks: f(90),
+      videoTracks: 1, audioTracks: 1, fpsSource: 'sequence'
+    },
+    mode: 'clips',
+    videoTrackIndex: 0,
+    cuts: defaultCuts(),
+    markers: { prefix: 'Char: ', found: 0, applied: 0, orphaned: 0 },
+    warnings: []
+  };
+}
+
+function defaultEval(script) {
+  if (script.indexOf('$._scenepack.version') >= 0) { return '1.2.0'; }
+  const match = /invoke\("([^"]+)"/.exec(script);
+  if (!match) { return 'undefined'; }
+  const command = match[1];
+  let data = {};
+  if (command === 'getSequences') { data = defaultSequences(); }
+  else if (command === 'scanSequence') { data = scanPayload(); }
+  else if (command === 'ping') { data = { version: '1.2.0', projectOpen: true }; }
+  return JSON.stringify({ ok: true, data: data });
+}
+
+async function settle(window, rounds) {
+  const n = rounds == null ? 4 : rounds;
+  for (let i = 0; i < n; i++) {
+    await new Promise((resolve) => window.setTimeout(resolve, 5));
+  }
+}
+
+/** Boots the panel in jsdom and returns its window, DOM and the host calls. */
+async function boot(options) {
+  const opts = options || {};
+  const html = fs.readFileSync(path.join(ROOT, 'extension/index.html'), 'utf8');
+  const dom = new JSDOM(html, { url: 'http://localhost/', runScripts: 'outside-only', pretendToBeVisual: true });
+  const window = dom.window;
+  if (opts.settings) { window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(opts.settings)); }
+  const calls = [];
+  window.__adobe_cep__ = {
+    evalScript(script, callback) {
+      window.setTimeout(() => {
+        calls.push(script);
+        try { callback(opts.onEval ? opts.onEval(script, calls) : defaultEval(script)); }
+        catch (err) { callback('EvalScript error: ' + err.message); }
+      }, 0);
+    },
+    getSystemPath() { return 'file:///C:/extension'; },
+    getHostEnvironment() {
+      return JSON.stringify({ appSkinInfo: { panelBackgroundColor: { color: { red: 35, green: 35, blue: 35 } } } });
+    },
+    addEventListener() {},
+    getExtensionId() { return 'com.scenepack.builder.panel'; }
+  };
+  window.confirm = () => true;
+  window.alert = () => {};
+  ['lib/csinterface-lite.js', 'js/timecode.js', 'js/state.js', 'js/bridge.js', 'js/panel.js'].forEach((file) => {
+    window.eval(fs.readFileSync(path.join(ROOT, 'extension', file), 'utf8'));
+  });
+  await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }));
+  await settle(window, 5);
+  return { dom: dom, window: window, document: window.document, calls: calls };
+}
+
+function press(window, target, key, extra) {
+  const ev = new window.KeyboardEvent('keydown', Object.assign({ key: key, bubbles: true, cancelable: true }, extra || {}));
+  target.dispatchEvent(ev);
+  return ev;
+}
+
+function toggle(window, el, checked) {
+  el.checked = checked;
+  // A real browser fires input and change for a checkbox; the panel listens
+  // for input on some controls and change on others.
+  el.dispatchEvent(new window.Event('input', { bubbles: true }));
+  el.dispatchEvent(new window.Event('change', { bubbles: true }));
+  return el;
+}
+
+function typeInto(document, id, value) {
+  const el = document.getElementById(id);
+  el.value = value;
+  el.dispatchEvent(new document.defaultView.Event('input', { bubbles: true }));
+  return el;
+}
+
+function storedSettings(window) {
+  return JSON.parse(window.localStorage.getItem(SETTINGS_KEY) || '{}');
+}
+
+/* ── tests ───────────────────────────────────────────────────────────── */
+
+async function main() {
+  console.log('\nPanel boot and settings');
+
+  {
+    const app = await boot();
+    const d = app.document;
+    await ok('boots, connects to the host and lists sequences', () => {
+      const options = Array.from(d.querySelectorAll('#seqSelect option'), (o) => o.value);
+      if (options.indexOf('src') < 0) { throw new Error('sequence select was not populated: ' + options.join(', ')); }
+      if (d.getElementById('hostBadge').textContent.indexOf('1.2.0') < 0) {
+        throw new Error('host badge did not report the host version: ' + d.getElementById('hostBadge').textContent);
+      }
+    });
+
+    await ok('reflects the default settings in the controls', () => {
+      if (d.getElementById('handlesSceneSafe').checked !== true) { throw new Error('scene-safe should default to on'); }
+      if (d.getElementById('handlesEnabled').checked !== false) { throw new Error('handles should default to off'); }
+      if (d.getElementById('handleFrames').disabled !== true) { throw new Error('the frame count should be disabled while handles are off'); }
+      if (d.getElementById('perCharBin').checked !== true) { throw new Error('per-character bin should default to on'); }
+      if (d.getElementById('namePattern').value !== '{character}') { throw new Error('unexpected name pattern'); }
+    });
+
+    await ok('persists the scene-safe checkbox when it is toggled', () => {
+      toggle(app.window, d.getElementById('handlesEnabled'), true);
+      toggle(app.window, d.getElementById('handlesSceneSafe'), false);
+      const saved = storedSettings(app.window);
+      if (saved.handlesSceneSafe !== false) {
+        throw new Error('handlesSceneSafe was not saved: ' + JSON.stringify(saved));
+      }
+      if (saved.handlesEnabled !== true) { throw new Error('handlesEnabled was not saved'); }
+    });
+
+    app.window.close();
+  }
+
+  {
+    const app = await boot({ settings: { handlesEnabled: true, handlesSceneSafe: false, handleFrames: 9 } });
+    const d = app.document;
+    await ok('restores a saved scene-safe=false instead of the markup default', () => {
+      if (d.getElementById('handlesSceneSafe').checked !== false) {
+        throw new Error('a saved false was overwritten by the HTML checked attribute');
+      }
+      if (d.getElementById('handleFrames').value !== '9') { throw new Error('frame count not restored'); }
+      if (d.getElementById('handleFrames').disabled !== false) { throw new Error('frame count should be enabled'); }
+      if (d.getElementById('handleNote').textContent.indexOf('neighbouring shot') < 0) {
+        throw new Error('the handle note does not describe the unsafe setting: ' + d.getElementById('handleNote').textContent);
+      }
+    });
+
+    await ok('disabling handles disables both handle inputs', () => {
+      toggle(app.window, d.getElementById('handlesEnabled'), false);
+      if (!d.getElementById('handleFrames').disabled || !d.getElementById('handlesSceneSafe').disabled) {
+        throw new Error('handle inputs stayed enabled');
+      }
+      if (storedSettings(app.window).handlesEnabled !== false) { throw new Error('the change was not persisted'); }
+    });
+    app.window.close();
+  }
+
+  console.log('\nScanning and the cut table');
+  {
+    const app = await boot();
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    await ok('scans the sequence and renders one row per cut', () => {
+      const rows = d.querySelectorAll('#cutTable .cut-row');
+      if (rows.length !== 3) { throw new Error('expected 3 rows, got ' + rows.length); }
+      if (rows[0].getAttribute('data-index') !== '1') { throw new Error('rows are not indexed by cut'); }
+      if (d.getElementById('cutCount').textContent.indexOf('3 cuts') < 0) {
+        throw new Error('count line was not updated: ' + d.getElementById('cutCount').textContent);
+      }
+    });
+    await ok('shows the timecodes and clip name for each cut', () => {
+      const first = d.querySelector('#cutTable .cut-row');
+      if (first.textContent.indexOf('00:00:00:00') < 0) { throw new Error('start timecode missing: ' + first.textContent); }
+      if (first.textContent.indexOf('STEPS') < 0) { throw new Error('clip name missing'); }
+    });
+    app.window.close();
+  }
+
+  console.log('\n' + checks + ' panel checks passed.');
+}
+
+main().catch((err) => {
+  console.error('\nFAIL: ' + (err && err.stack ? err.stack : err));
+  process.exit(1);
+});

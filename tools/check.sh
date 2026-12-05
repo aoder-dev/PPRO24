@@ -80,6 +80,18 @@ else
   fail "tools/test-jsx.js"
 fi
 
+step "Panel DOM tests (jsdom)"
+if ! node -e "require.resolve('jsdom')" >/dev/null 2>&1; then
+  printf '  jsdom is not installed: run "npm ci" (or "npm install") once.\n'
+  fail "jsdom missing"
+else
+  if node tools/test-panel.js; then
+    printf '  ok   tools/test-panel.js\n'
+  else
+    fail "tools/test-panel.js"
+  fi
+fi
+
 step "Result"
 if [ "$STATUS" -eq 0 ]; then
   echo "All checks passed."
