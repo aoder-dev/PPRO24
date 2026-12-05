@@ -229,6 +229,78 @@ async function main() {
     app.window.close();
   }
 
+  console.log('\nKeyboard labelling');
+  {
+    const app = await boot({ settings: { characters: ['Lilith', 'Cinderella'] } });
+    const d = app.document;
+    const body = d.body;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+
+    await ok('arrow keys and J/K move the keyboard cursor', () => {
+      press(app.window, body, 'ArrowDown');
+      let focused = d.querySelector('#cutTable .cut-row.focus');
+      if (!focused || focused.getAttribute('data-index') !== '1') { throw new Error('ArrowDown did not focus cut 1'); }
+      press(app.window, body, 'j');
+      focused = d.querySelector('#cutTable .cut-row.focus');
+      if (!focused || focused.getAttribute('data-index') !== '2') { throw new Error('J did not focus cut 2'); }
+      press(app.window, body, 'ArrowUp');
+      focused = d.querySelector('#cutTable .cut-row.focus');
+      if (!focused || focused.getAttribute('data-index') !== '1') { throw new Error('ArrowUp did not return to cut 1'); }
+    });
+
+    await ok('number keys assign the matching roster character', () => {
+      // effectiveCharacters() sorts: 1 = Cinderella, 2 = Lilith.
+      press(app.window, body, '1');
+      const row = d.querySelector('.cut-row[data-index="1"]');
+      if (row.textContent.indexOf('Cinderella') < 0) { throw new Error('cut 1 was not assigned: ' + row.textContent); }
+      if (d.getElementById('btnUndo').disabled) { throw new Error('the assignment did not reach the undo history'); }
+      const sessions = JSON.parse(app.window.localStorage.getItem('scenepack.builder.session.v1') || '{}');
+      const saved = sessions.sessions && sessions.sessions.src;
+      if (!saved || !saved.assignments['1'] || saved.assignments['1'][0] !== 'Cinderella') {
+        throw new Error('the assignment was not persisted in the session: ' + JSON.stringify(saved));
+      }
+    });
+
+    await ok('digits typed into an input are left alone', () => {
+      const input = d.getElementById('cutFilter');
+      input.focus();
+      press(app.window, input, '2');
+      const row = d.querySelector('.cut-row[data-index="1"]');
+      if (row.textContent.indexOf('Lilith') >= 0) { throw new Error('a shortcut fired while typing in an input'); }
+    });
+
+    await ok('Space jumps to the next unlabelled cut', () => {
+      press(app.window, body, ' ');
+      const focused = d.querySelector('#cutTable .cut-row.focus');
+      if (!focused || focused.getAttribute('data-index') !== '2') {
+        throw new Error('Space focused ' + (focused && focused.getAttribute('data-index')) + ' instead of cut 2');
+      }
+      if (d.getElementById('status').textContent.indexOf('Next unlabelled') < 0) {
+        throw new Error('the status line did not report the jump');
+      }
+    });
+
+    await ok('Escape clears the keyboard cursor and the selection', () => {
+      press(app.window, body, 'Escape');
+      if (d.querySelector('#cutTable .cut-row.focus')) { throw new Error('the cursor stayed on a row'); }
+      if (d.querySelector('#cutTable .cut-row.sel')) { throw new Error('rows stayed selected'); }
+    });
+
+    await ok('a number past the end of the roster changes nothing', () => {
+      const before = d.querySelector('.cut-row[data-index="3"]').textContent;
+      press(app.window, body, 'ArrowDown');
+      press(app.window, body, '9');
+      const after = d.querySelector('.cut-row[data-index="3"]').textContent;
+      if (before !== after) { throw new Error('a non-existent roster slot assigned something'); }
+      if (d.getElementById('logBody').textContent.indexOf('nothing to assign') < 0) {
+        throw new Error('the panel did not explain the empty roster slot');
+      }
+    });
+
+    app.window.close();
+  }
+
   console.log('\n' + checks + ' panel checks passed.');
 }
 

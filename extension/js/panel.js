@@ -29,6 +29,7 @@
     cancelRequested: false,
     assignments: {},       // cutIndex -> [character, ...]
     selected: {},          // cutIndex -> true
+    focused: null,         // cutIndex of the keyboard cursor
     rowLimit: ROW_PAGE,
     busy: false
   };
@@ -282,6 +283,7 @@
       }
       updateHistoryButtons();
       state.selected = {};
+      state.focused = null;
       state.rowLimit = ROW_PAGE;
       settings.sourceSequenceId = sequenceId;
       S.save(settings);
@@ -330,8 +332,10 @@
     var frag = document.createDocumentFragment();
 
     rows.slice(0, state.rowLimit).forEach(function (cut) {
-      var row = mk('div', 'cut-row' + (state.selected[cut.index] ? ' sel' : ''));
+      var row = mk('div', 'cut-row' + (state.selected[cut.index] ? ' sel' : '') +
+        (state.focused === cut.index ? ' focus' : ''));
       row.setAttribute('data-index', String(cut.index));
+      row.setAttribute('aria-selected', state.selected[cut.index] ? 'true' : 'false');
 
       var sel = mk('label', 'cut-sel');
       var box = document.createElement('input');
@@ -383,6 +387,119 @@
     var hidden = Math.max(0, rows.length - state.rowLimit);
     more.hidden = hidden === 0;
     more.textContent = 'Show more (' + hidden + ' hidden)';
+  }
+
+  /* ── keyboard cursor ─────────────────────────────────────────────────── */
+  function isTypingTarget(target) {
+    if (!target) { return false; }
+    var tag = String(target.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') { return true; }
+    return target.isContentEditable === true;
+  }
+
+  function rowEl(index) {
+    return $('cutTable').querySelector('.cut-row[data-index="' + index + '"]');
+  }
+
+  function focusCut(index) {
+    state.focused = (index === null || index === undefined) ? null : Number(index);
+    renderTable();
+    var row = state.focused === null ? null : rowEl(state.focused);
+    if (row && typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'nearest' });
+    }
+    return row;
+  }
+
+  function focusStep(delta) {
+    var rows = visibleCuts();
+    if (!rows.length) { return null; }
+    var at = -1;
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].index === state.focused) { at = i; break; }
+    }
+    var next = at < 0 ? (delta > 0 ? 0 : rows.length - 1) : at + delta;
+    if (next < 0) { next = 0; }
+    if (next >= rows.length) { next = rows.length - 1; }
+    return focusCut(rows[next].index);
+  }
+
+  function nextUnlabelled() {
+    var rows = visibleCuts();
+    if (!rows.length) { return; }
+    var at = -1, i;
+    for (i = 0; i < rows.length; i++) {
+      if (rows[i].index === state.focused) { at = i; break; }
+    }
+    var start = at + 1;
+    for (i = 0; i < rows.length; i++) {
+      var cut = rows[(start + i) % rows.length];
+      if (!(state.assignments[cut.index] || []).length) {
+        focusCut(cut.index);
+        setStatus('Next unlabelled cut: #' + cut.index, '');
+        return;
+      }
+    }
+    log('Every cut in the current view has a character.', 'ok');
+    setStatus('No unlabelled cuts left', 'ok');
+  }
+
+  function targetsForAssignment() {
+    var targets = selectedIndexes();
+    if (!targets.length && state.focused !== null) { targets = [state.focused]; }
+    return targets;
+  }
+
+  function assignName(name, label) {
+    var clean = S.sanitizeName(name);
+    if (!clean) { return false; }
+    var targets = targetsForAssignment();
+    if (!targets.length) {
+      log('Select a cut, or move the keyboard cursor onto one, before pressing ' + (label || 'a shortcut') + '.', 'warn');
+      return false;
+    }
+    pushHistory('assign ' + clean);
+    targets.forEach(function (index) {
+      var next = (state.assignments[index] || []).slice();
+      if (!next.some(function (n) { return sameName(n, clean); })) { next.push(clean); }
+      state.assignments[index] = next;
+    });
+    if (!hasCharacter(clean)) { settings.characters.push(clean); }
+    S.save(settings);
+    renderAll();
+    log('Assigned ' + clean + ' to ' + targets.length + ' cut(s).', 'ok');
+    return true;
+  }
+
+  function clearFocusAndSelection() {
+    state.focused = null;
+    state.selected = {};
+    renderTable();
+  }
+
+  function handleLabelKey(ev) {
+    if (state.busy) { return false; }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) { return false; }
+    if (isTypingTarget(ev.target)) { return false; }
+    var key = String(ev.key || '');
+
+    if (key === 'ArrowDown' || key === 'j' || key === 'J') { focusStep(1); ev.preventDefault(); return true; }
+    if (key === 'ArrowUp' || key === 'k' || key === 'K') { focusStep(-1); ev.preventDefault(); return true; }
+    if (key === ' ' || key === 'Spacebar') { nextUnlabelled(); ev.preventDefault(); return true; }
+    if (key === 'Escape') { clearFocusAndSelection(); ev.preventDefault(); return true; }
+    if (/^[1-9]$/.test(key)) {
+      var names = roster();
+      var picked = names[Number(key) - 1];
+      if (!picked) {
+        log('Only ' + names.length + ' character(s) in the roster; key ' + key + ' has nothing to assign.', 'warn');
+        ev.preventDefault();
+        return true;
+      }
+      assignName(picked, key);
+      ev.preventDefault();
+      return true;
+    }
+    return false;
   }
 
   function setAssignments(index, names, noHistory) {
@@ -1159,6 +1276,10 @@
       renderTable();
     });
 
+    // Keyboard-first labelling: arrows/J/K move the cursor, 1–9 assign the
+    // matching roster character, Space jumps to the next unlabelled cut.
+    document.addEventListener('keydown', handleLabelKey);
+
     on($('btnBulkAssign'), 'click', function () { bulkAssign(true); });
     on($('btnBulkClear'), 'click', function () { bulkAssign(false); });
     on($('bulkChar'), 'keydown', function (ev) {
@@ -1177,6 +1298,7 @@
         return;
       }
       if (ev.target.tagName === 'INPUT') { return; }
+      state.focused = index;
       setSelected(index, !state.selected[index]);
     });
 
