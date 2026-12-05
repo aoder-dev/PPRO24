@@ -211,6 +211,14 @@ async function main() {
       }
     });
 
+    await ok('defaults the previous-build copy to off and persists it', () => {
+      if (d.getElementById('keepPreviousBuild').checked !== false) { throw new Error('the copy should default to off'); }
+      toggle(app.window, d.getElementById('keepPreviousBuild'), true);
+      if (storedSettings(app.window).keepPreviousBuild !== true) {
+        throw new Error('keepPreviousBuild was not persisted');
+      }
+    });
+
     await ok('disabling handles disables both handle inputs', () => {
       toggle(app.window, d.getElementById('handlesEnabled'), false);
       if (!d.getElementById('handleFrames').disabled || !d.getElementById('handlesSceneSafe').disabled) {

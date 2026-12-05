@@ -696,6 +696,7 @@ function spbNormalizeOptions(raw) {
         perCharBin: o.perCharBin !== false,
         namePattern: spbTrim(o.namePattern) || '{character}',
         existingPolicy: o.existingPolicy === 'version' ? 'version' : 'reuse',
+        keepPreviousBuild: o.keepPreviousBuild === true,
         placement: o.placement === 'timecode' ? 'timecode' : 'contiguous',
         audioMode: o.audioMode === 'linked' ? 'linked' : 'none',
         handles: {
@@ -852,6 +853,46 @@ function spbClearSequence(sequence) {
     return total;
 }
 
+/** Local timestamp for a preserved build: YYYY-MM-DD HH:mm. */
+function spbStampLabel() {
+    var now = new Date();
+    return now.getFullYear() + '-' + spbPad2(now.getMonth() + 1) + '-' + spbPad2(now.getDate()) +
+        ' ' + spbPad2(now.getHours()) + ':' + spbPad2(now.getMinutes());
+}
+
+/**
+ * Clones a sequence that is about to be emptied into <root>/_Previous builds,
+ * so "Reuse & rebuild" stops being the tool's only irreversible action.
+ */
+function spbBackupSequence(sequence, rootBinName, seqName, warnings) {
+    var dir = null, clone = null;
+    var rootLabel = spbSanitizeName(rootBinName) || 'Character Scenepacks';
+    try {
+        dir = spbEnsureBin(spbEnsureBin(app.project.rootItem, rootLabel), '_Previous builds');
+    } catch (e) {
+        warnings.push('The previous build was not copied: the _Previous builds bin could not be created (' + spbMsg(e) + ').');
+        return null;
+    }
+    try { clone = sequence.clone(); } catch (e2) {
+        warnings.push('The previous build was not copied: clone() failed (' + spbMsg(e2) + ').');
+        return null;
+    }
+    if (!clone) {
+        warnings.push('The previous build was not copied: clone() returned nothing.');
+        return null;
+    }
+    var label = seqName + ' ' + spbStampLabel();
+    try {
+        if (clone.projectItem) { clone.projectItem.name = label; }
+    } catch (e3) { /* the host may keep its own clone name */ }
+    try {
+        if (clone.projectItem && clone.projectItem.moveBin) { clone.projectItem.moveBin(dir); }
+    } catch (e4) {
+        warnings.push('The copy was made but could not be moved into _Previous builds (' + spbMsg(e4) + ').');
+    }
+    return { name: label, path: rootLabel + ' / _Previous builds / ' + label };
+}
+
 /**
  * Finds or creates the destination sequence.
  * New sequences are created from the first source clip so the media engine picks
@@ -861,13 +902,19 @@ function spbClearSequence(sequence) {
 function spbObtainSequence(bin, seqName, sourceSequence, referenceItem, opts, warnings) {
     var name = seqName;
     var existing = spbFindChildSequence(bin, name);
-    var reused = false, cleared;
+    var reused = false, cleared, backup = null;
 
     if (existing) {
         if (opts.existingPolicy === 'version') {
             name = spbNextAvailableName(bin, name);
             existing = null;
         } else {
+            if (opts.keepPreviousBuild) {
+                backup = spbBackupSequence(existing, opts.rootBinName, name, warnings);
+                if (backup) {
+                    warnings.push('Previous build copied to "' + backup.path + '" before clearing.');
+                }
+            }
             cleared = spbClearSequence(existing);
             if (cleared < 0) {
                 warnings.push('Could not clear the existing sequence "' + name + '"; created a versioned copy instead.');
@@ -919,7 +966,7 @@ function spbObtainSequence(bin, seqName, sourceSequence, referenceItem, opts, wa
     if (settings.mismatches.length) {
         warnings.push('Sequence settings differ from Main (Cut): ' + settings.mismatches.join('; ') + '.');
     }
-    return { sequence: sequence, name: name, created: !reused, settings: settings };
+    return { sequence: sequence, name: name, created: !reused, settings: settings, backup: backup };
 }
 
 /* ---------------------------------------------------------------------------
@@ -1826,6 +1873,7 @@ function spbApiBuildCharacter(args) {
         binPath: binInfo.path,
         created: obtained.created,
         reused: !obtained.created,
+        backup: obtained.backup,
         settings: obtained.settings,
         placement: opts.placement,
         audioMode: opts.audioMode,

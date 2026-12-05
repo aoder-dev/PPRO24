@@ -129,6 +129,7 @@
     $('perCharBin').checked = settings.perCharBin !== false;
     $('namePattern').value = settings.namePattern || '{character}';
     $('existingPolicy').value = settings.existingPolicy === 'version' ? 'version' : 'reuse';
+    $('keepPreviousBuild').checked = settings.keepPreviousBuild === true;
     $('audioMode').value = settings.audioMode === 'linked' ? 'linked' : 'none';
     $('handlesEnabled').checked = settings.handlesEnabled === true;
     $('handleFrames').value = String(settings.handleFrames == null ? 6 : settings.handleFrames);
@@ -151,6 +152,7 @@
       perCharBin: $('perCharBin').checked,
       namePattern: $('namePattern').value,
       existingPolicy: $('existingPolicy').value,
+      keepPreviousBuild: $('keepPreviousBuild').checked,
       placement: $('placementTimecode').checked ? 'timecode' : 'contiguous',
       audioMode: $('audioMode').value,
       handles: {
@@ -167,6 +169,7 @@
     settings.perCharBin = opts.perCharBin;
     settings.namePattern = opts.namePattern;
     settings.existingPolicy = opts.existingPolicy;
+    settings.keepPreviousBuild = opts.keepPreviousBuild;
     settings.placement = opts.placement;
     settings.audioMode = opts.audioMode;
     settings.handlesEnabled = opts.handles.enabled;
@@ -1488,10 +1491,10 @@
       }
     });
 
-    ['rootBinName', 'namePattern', 'perCharBin', 'existingPolicy', 'audioMode',
+    ['rootBinName', 'namePattern', 'perCharBin', 'existingPolicy', 'keepPreviousBuild', 'audioMode',
       'handlesEnabled', 'handleFrames', 'handlesSceneSafe', 'detectMode'].forEach(function (id) {
       on($(id), (id === 'handlesEnabled' || id === 'perCharBin' || id === 'namePattern' ||
-        id === 'rootBinName' || id === 'handleFrames') ? 'input' : 'change', function () {
+        id === 'rootBinName' || id === 'handleFrames' || id === 'keepPreviousBuild') ? 'input' : 'change', function () {
         if (id === 'handlesEnabled') {
           $('handleFrames').disabled = !$('handlesEnabled').checked;
           $('handlesSceneSafe').disabled = !$('handlesEnabled').checked;

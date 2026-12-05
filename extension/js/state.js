@@ -16,6 +16,7 @@
       perCharBin: true,
       namePattern: '{character}',
       existingPolicy: 'reuse',
+      keepPreviousBuild: false,
       // Assembly
       placement: 'contiguous',
       audioMode: 'none',

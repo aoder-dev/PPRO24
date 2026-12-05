@@ -191,6 +191,8 @@ function makeTrack(kind, sequence) {
   return track;
 }
 
+let cloneCounter = 0;
+
 function makeSequence(name, id, settings) {
   const sequence = {
     name,
@@ -201,6 +203,32 @@ function makeSequence(name, id, settings) {
     end: { ticks: 0 },
     _playerPosition: 0,
     _selected: [],
+    _ownerSequences: null,
+    // Documented API: a duplicate sequence (same settings and clips).
+    clone() {
+      cloneCounter += 1;
+      const copy = makeSequence(sequence.name + ' copy', 'clone-' + cloneCounter, sequence._settings);
+      ['videoTracks', 'audioTracks'].forEach((kind) => {
+        const src = sequence[kind][0]._clips;
+        const dst = copy[kind][0]._clips;
+        src.forEach((clip) => {
+          dst.push({
+            start: { ticks: clip.start.ticks },
+            end: { ticks: clip.end.ticks },
+            inPoint: { ticks: clip.inPoint.ticks },
+            outPoint: { ticks: clip.outPoint.ticks },
+            projectItem: clip.projectItem,
+            name: clip.name,
+            markers: collection([])
+          });
+        });
+      });
+      copy.end.ticks = sequence.end.ticks;
+      copy._ownerSequences = sequence._ownerSequences;
+      if (copy._ownerSequences) copy._ownerSequences.push(copy);
+      copy.projectItem._bin = sequence.projectItem._bin;
+      return copy;
+    },
     // Documented API: the clips selected in this sequence's Timeline.
     getSelection() { return sequence._selected; },
     // Documented API: the Timeline playhead position, in ticks.
@@ -228,7 +256,30 @@ function makeSequence(name, id, settings) {
   sequence.audioTracks = collection([aTrack]);
   sequence.videoTracks._clips = [vTrack];
   sequence.audioTracks._clips = [aTrack];
-  sequence.projectItem = { nodeId: 'seq-' + id, name, children: undefined };
+  sequence.projectItem = {
+    nodeId: 'seq-' + id,
+    name,
+    children: undefined,
+    _sequence: sequence,
+    _bin: null,
+    moveBin(target) {
+      const item = sequence.projectItem;
+      if (item._bin && item._bin._children) {
+        const at = item._bin._children.indexOf(item);
+        if (at >= 0) item._bin._children.splice(at, 1);
+      }
+      item._bin = target || null;
+      if (target && target._children) target._children.push(item);
+      return true;
+    }
+  };
+  // Renaming the project item renames the sequence in Premiere; keep the stub
+  // faithful so clones and versioned copies behave the same way.
+  Object.defineProperty(sequence.projectItem, 'name', {
+    enumerable: true,
+    get() { return sequence.name; },
+    set(value) { sequence.name = String(value); }
+  });
   return sequence;
 }
 
@@ -262,6 +313,7 @@ function makeProject() {
       item._out = savedOut;
       sequence.projectItem._sequence = sequence;
       sequence.projectItem._bin = bin || null;
+      sequence._ownerSequences = sequences;
       if (bin && bin._children) bin._children.push(sequence.projectItem);
       sequences.push(sequence);
       return sequence;
@@ -269,6 +321,7 @@ function makeProject() {
     createNewSequence(name, id) {
       counter += 1;
       const sequence = makeSequence(name, id || ('gen-' + counter), makeSettings(1280, 720, FPS, 2));
+      sequence._ownerSequences = sequences;
       sequences.push(sequence);
       return sequence;
     },
@@ -300,6 +353,7 @@ function buildSourceSequence(project, options) {
   project.rootItem.children.push(media);
 
   const sequence = makeSequence('STEPS_SDR', 'src', makeSettings(1920, 1080, FPS, 2));
+  sequence._ownerSequences = project._sequences;
   project.sequences.push(sequence);
 
   const layout = opts.markerClip ? [] : (opts.clips || [
@@ -1249,6 +1303,57 @@ console.log('\nTimeline selection');
     const bad = invoke(ctx, 'getSelection', { sequenceId: 'gone' });
     assert.strictEqual(bad.ok, false);
     assert.match(bad.error, /No Main \(Cut\) sequence/);
+  });
+}
+
+/* ── 19. previous-build backup ───────────────────────────────────────── */
+console.log('\nPrevious build backup');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const base = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+
+  invoke(ctx, 'buildCharacter', { sourceSequenceId: 'src', character: 'Lilith', cuts, options: base });
+  const rebuilt = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Lilith', cuts,
+    options: Object.assign({}, base, { keepPreviousBuild: true })
+  });
+
+  ok('clones the previous build before clearing it', () => {
+    assert.strictEqual(rebuilt.ok, true, rebuilt.error);
+    assert.ok(rebuilt.data.backup, 'no backup was reported');
+    assert.match(rebuilt.data.backup.path, /^Character Scenepacks \/ _Previous builds \/ Lilith \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    assert.match(rebuilt.data.warnings.join(' '), /Previous build copied/);
+  });
+
+  ok('the copy keeps the clips the rebuild removed', () => {
+    const root = project.rootItem._children.find((b) => b.name === 'Character Scenepacks');
+    const dir = root._children.find((b) => b.name === '_Previous builds');
+    assert.ok(dir, '_Previous builds bin missing');
+    assert.strictEqual(dir._children.length, 1);
+    const copyName = dir._children[0].name;
+    assert.strictEqual(copyName, rebuilt.data.backup.name);
+    const copy = project.sequences.find((s) => s.name === copyName);
+    assert.ok(copy, 'the cloned sequence is not in the project');
+    assert.strictEqual(copy.videoTracks[0]._clips.length, 3);
+  });
+
+  ok('the rebuilt sequence is still complete', () => {
+    const rebuiltSeq = project.sequences.find((s) => s.sequenceID === rebuilt.data.sequenceId);
+    assert.strictEqual(rebuiltSeq.videoTracks[0]._clips.length, 3);
+  });
+
+  ok('no copy is made unless it is requested', () => {
+    const plain = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Lilith', cuts, options: base
+    });
+    assert.strictEqual(plain.data.backup, null);
   });
 }
 
