@@ -1627,6 +1627,73 @@ function spbApiSeekSequence(args) {
     return out;
 }
 
+/**
+ * The clips currently selected in the Timeline of the scanned sequence.
+ * Sequence.getSelection() only reflects the sequence that is open, so an
+ * inactive sequence returns an empty list and says why.
+ */
+function spbApiGetSelection(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No Main (Cut) sequence: nothing is active and the saved sequence is gone. Pick one and refresh.');
+    }
+    var id = String(sequence.sequenceID);
+    var activeId = spbActiveSequenceId();
+    var info = spbDescribeSequence(sequence);
+    var out = {
+        sequenceId: id,
+        activeSequenceId: activeId,
+        active: activeId === id,
+        selected: [],
+        count: 0,
+        reason: ''
+    };
+    if (!out.active) {
+        out.reason = 'The scanned sequence is not the one open in the Timeline, so its selection cannot be read.';
+        return out;
+    }
+    if (typeof sequence.getSelection !== 'function') {
+        out.reason = 'This Premiere build does not expose Sequence.getSelection().';
+        return out;
+    }
+
+    var picked = [], t, i, clips, clip;
+    try { picked = sequence.getSelection() || []; } catch (e) { picked = []; }
+    var wanted = [];
+    for (t = 0; t < sequence.videoTracks.numTracks; t++) {
+        try { clips = sequence.videoTracks[t].clips; } catch (e2) { continue; }
+        if (!clips) { continue; }
+        for (i = 0; i < clips.numItems; i++) {
+            clip = clips[i];
+            for (var k = 0; k < picked.length; k++) {
+                if (picked[k] === clip) {
+                    var item = null;
+                    try { item = clip.projectItem; } catch (e3) { item = null; }
+                    wanted.push({
+                        track: 'V' + (t + 1),
+                        trackIndex: t,
+                        start: spbTicks(clip.start),
+                        end: spbTicks(clip.end),
+                        inPoint: spbTicks(clip.inPoint),
+                        outPoint: spbTicks(clip.outPoint),
+                        mediaId: item ? spbItemNodeId(item) : '',
+                        clipName: spbClipName(clip, item)
+                    });
+                }
+            }
+        }
+    }
+    wanted.sort(function (a, b) { return a.start - b.start; });
+    out.selected = wanted;
+    out.count = wanted.length;
+    out.fps = info.fps;
+    if (!wanted.length) {
+        out.reason = 'No clips are selected in the Timeline.';
+    }
+    return out;
+}
+
 function spbApiValidateJob(args) {
     spbEnsureProject();
     var source = spbResolveSequence(args.sourceSequenceId);
@@ -1962,6 +2029,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'validateJob') { data = spbApiValidateJob(args); }
         else if (command === 'buildCharacter') { data = spbApiBuildCharacter(args); }
         else if (command === 'seekSequence') { data = spbApiSeekSequence(args); }
+        else if (command === 'getSelection') { data = spbApiGetSelection(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }
         else if (command === 'selfTest') { data = spbApiSelfTest(args); }

@@ -200,6 +200,9 @@ function makeSequence(name, id, settings) {
     markers: makeMarkerStore(),
     end: { ticks: 0 },
     _playerPosition: 0,
+    _selected: [],
+    // Documented API: the clips selected in this sequence's Timeline.
+    getSelection() { return sequence._selected; },
     // Documented API: the Timeline playhead position, in ticks.
     setPlayerPosition(ticks) { sequence._playerPosition = ticks; return true; },
     getPlayerPosition() { return { ticks: sequence._playerPosition }; },
@@ -1201,6 +1204,49 @@ console.log('\nPlayhead sync');
 
   ok('fails clearly for a sequence that no longer exists', () => {
     const bad = invoke(ctx, 'seekSequence', { sequenceId: 'gone', ticks: 0 });
+    assert.strictEqual(bad.ok, false);
+    assert.match(bad.error, /No Main \(Cut\) sequence/);
+  });
+}
+
+/* ── 18. Timeline selection ──────────────────────────────────────────── */
+console.log('\nTimeline selection');
+{
+  const project = makeProject();
+  const source = buildSourceSequence(project);
+  const ctx = loadHost(project);
+  project.activeSequence = source;
+  const clips = source.videoTracks[0]._clips;
+  source._selected = [clips[1]];
+
+  const one = invoke(ctx, 'getSelection', { sequenceId: 'src' });
+  ok('returns the selected clips with track and range', () => {
+    assert.strictEqual(one.ok, true, one.error);
+    assert.strictEqual(one.data.active, true);
+    assert.strictEqual(one.data.count, 1);
+    assert.strictEqual(one.data.selected[0].track, 'V1');
+    assert.strictEqual(one.data.selected[0].start, f(20));
+    assert.strictEqual(one.data.selected[0].end, f(35));
+    assert.strictEqual(one.data.selected[0].inPoint, f(30));
+  });
+
+  source._selected = [];
+  const none = invoke(ctx, 'getSelection', { sequenceId: 'src' });
+  ok('explains an empty Timeline selection', () => {
+    assert.strictEqual(none.data.count, 0);
+    assert.match(none.data.reason, /No clips are selected/);
+  });
+
+  project.activeSequence = null;
+  const inactive = invoke(ctx, 'getSelection', { sequenceId: 'src' });
+  ok('refuses to read another sequence\'s selection', () => {
+    assert.strictEqual(inactive.data.active, false);
+    assert.strictEqual(inactive.data.count, 0);
+    assert.match(inactive.data.reason, /not the one open in the Timeline/);
+  });
+
+  ok('fails clearly without the sequence', () => {
+    const bad = invoke(ctx, 'getSelection', { sequenceId: 'gone' });
     assert.strictEqual(bad.ok, false);
     assert.match(bad.error, /No Main \(Cut\) sequence/);
   });

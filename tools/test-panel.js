@@ -77,6 +77,15 @@ function defaultEval(script) {
   if (command === 'getSequences') { data = defaultSequences(); }
   else if (command === 'scanSequence') { data = scanPayload(); }
   else if (command === 'seekSequence') { data = { moved: true, active: true, sequenceId: 'src', targetTicks: 0, reason: '' }; }
+  else if (command === 'getSelection') {
+    data = {
+      active: true, sequenceId: 'src', count: 2, reason: '',
+      selected: [
+        { track: 'V1', trackIndex: 0, start: 0, end: f(17) },
+        { track: 'V1', trackIndex: 0, start: f(20), end: f(35) }
+      ]
+    };
+  }
   else if (command === 'ping') { data = { version: '1.2.0', projectOpen: true }; }
   return JSON.stringify({ ok: true, data: data });
 }
@@ -412,6 +421,56 @@ async function main() {
       }
       if (d.getElementById('status').textContent.indexOf('not active') < 0) {
         throw new Error('the status did not mention the inactive sequence');
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nTimeline selection');
+  {
+    const app = await boot();
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+
+    await ok('assigns the timeline selection to the typed character', async () => {
+      d.getElementById('bulkChar').value = 'Lilith';
+      d.getElementById('btnAssignSelection').click();
+      await settle(app.window, 6);
+      if (d.querySelector('.cut-row[data-index="1"]').textContent.indexOf('Lilith') < 0) {
+        throw new Error('cut 1 was not assigned');
+      }
+      if (d.querySelector('.cut-row[data-index="2"]').textContent.indexOf('Lilith') < 0) {
+        throw new Error('cut 2 was not assigned');
+      }
+      if (d.querySelector('.cut-row[data-index="3"]').textContent.indexOf('Lilith') >= 0) {
+        throw new Error('cut 3 was assigned but is not in the selection');
+      }
+      if (d.getElementById('logBody').textContent.indexOf('2 cut(s) matched') < 0) {
+        throw new Error('the match result was not logged');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      onEval: (script) => (script.indexOf('getSelection') >= 0
+        ? JSON.stringify({ ok: true, data: { active: false, count: 0, reason: 'The scanned sequence is not the one open in the Timeline, so its selection cannot be read.' } })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    d.getElementById('bulkChar').value = 'Lilith';
+    d.getElementById('btnAssignSelection').click();
+    await settle(app.window, 6);
+    await ok('refuses the selection of an inactive sequence', () => {
+      if (d.querySelector('.cut-row[data-index="1"]').textContent.indexOf('Lilith') >= 0) {
+        throw new Error('a cut was assigned from an unreadable selection');
+      }
+      if (d.getElementById('logBody').textContent.indexOf('not the one open in the Timeline') < 0) {
+        throw new Error('the refusal was not logged');
       }
     });
     app.window.close();

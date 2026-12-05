@@ -73,7 +73,8 @@
 
   var BUSY_IDS = ['btnScan', 'btnBuild', 'btnValidate', 'btnRefreshSeqs', 'btnUseActive',
     'btnImport', 'btnExportJson', 'btnExportCsv', 'btnSelectAll', 'btnSelectNone', 'btnInvert',
-    'btnWriteMarkers', 'btnClearMarkers', 'btnSelfTest', 'btnUndo', 'btnRedo'];
+    'btnWriteMarkers', 'btnClearMarkers', 'btnSelfTest', 'btnUndo', 'btnRedo',
+    'btnAssignSelection', 'btnReviewPrev', 'btnReviewNext'];
 
   function setBusy(busy) {
     state.busy = busy;
@@ -601,6 +602,66 @@
   }
 
   /* ── roster ──────────────────────────────────────────────────────────── */
+  /*
+   * Assigns the character typed in the bulk field to whatever is selected in
+   * the Timeline. Selected clips are matched to scanned rows by start (and end)
+   * within one frame, so a selection can include clips the panel does not show.
+   */
+  function assignTimelineSelection() {
+    var name = $('bulkChar').value.split(',')[0];
+    if (!S.sanitizeName(name)) {
+      log('Type a character name in the bulk field first.', 'err');
+      return;
+    }
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { log('Choose a Main (Cut) sequence first.', 'err'); return; }
+    if (!state.cuts.length) { log('Scan the Main (Cut) before using the Timeline selection.', 'err'); return; }
+
+    setStatus('Reading the Timeline selection…');
+    host.call('getSelection', { sequenceId: sequenceId }).then(function (res) {
+      if (!res.active) {
+        log(res.reason || 'The scanned sequence is not active in the Timeline.', 'warn');
+        setStatus('Timeline selection needs the active sequence', 'warn');
+        return;
+      }
+      if (!res.count) {
+        log(res.reason || 'No clips are selected in the Timeline.', 'warn');
+        setStatus('Nothing selected in the Timeline', 'warn');
+        return;
+      }
+
+      var frame = Math.max(1, TC.frameTicks(fps()));
+      var matched = {};
+      var unmatched = 0;
+      res.selected.forEach(function (pick) {
+        var hit = null;
+        state.cuts.forEach(function (cut) {
+          if (hit) { return; }
+          if (Math.abs(cut.start - pick.start) <= frame && Math.abs(cut.end - pick.end) <= frame) { hit = cut; }
+        });
+        if (hit) { matched[hit.index] = true; }
+        else { unmatched++; }
+      });
+
+      var indexes = Object.keys(matched).map(Number);
+      if (!indexes.length) {
+        log('None of the ' + res.count + ' Timeline selection(s) match a scanned cut; nothing was assigned.', 'warn');
+        setStatus('Timeline selection matched no cut', 'warn');
+        return;
+      }
+
+      state.selected = {};
+      indexes.forEach(function (index) { state.selected[index] = true; });
+      state.focused = indexes[0];
+      bulkAssign(true);
+      log('Timeline selection: ' + indexes.length + ' cut(s) matched' +
+        (unmatched ? ', ' + unmatched + ' selected clip(s) sit outside the scan' : '') + '.', 'ok');
+    }).catch(function (err) {
+      log('Could not read the Timeline selection: ' + err.message, 'err');
+      setStatus('Timeline selection failed', 'err');
+    });
+  }
+
   function roster() { return S.effectiveCharacters(settings.characters, state.assignments); }
 
   function sameName(a, b) {
@@ -1385,6 +1446,7 @@
 
     on($('btnBulkAssign'), 'click', function () { bulkAssign(true); });
     on($('btnBulkClear'), 'click', function () { bulkAssign(false); });
+    on($('btnAssignSelection'), 'click', assignTimelineSelection);
     on($('bulkChar'), 'keydown', function (ev) {
       if (ev.key === 'Enter') { bulkAssign(true); }
     });
