@@ -61,7 +61,10 @@ function makeMedia(name, mediaPath, nodeId, frames) {
     durationTicks: f(frames),
     _in: null,
     _out: null,
+    offline: false,
     children: undefined,
+    isOffline() { return item.offline === true; },
+    isSequence() { return false; },
     getMediaPath() { return mediaPath; },
     getProjectMetadata() { return ''; },                    // force the getOutPoint path
     getInPoint() { return item._in === null ? null : { ticks: item._in }; },
@@ -1354,6 +1357,102 @@ console.log('\nPrevious build backup');
       sourceSequenceId: 'src', character: 'Lilith', cuts, options: base
     });
     assert.strictEqual(plain.data.backup, null);
+  });
+}
+
+/* ── 20. source audit ───────────────────────────────────────────────── */
+console.log('\nSource audit');
+{
+  const project = makeProject();
+  const seq = makeSequence('AUDIT', 'audit', makeSettings(1920, 1080, FPS, 2));
+  seq._ownerSequences = project._sequences;
+  project.sequences.push(seq);
+  const media = makeMedia('M.mov', '/media/M.mov', 'node-a', 100);
+  project.rootItem.children.push(media);
+  const offline = makeMedia('OFF.mov', '/media/OFF.mov', 'node-off', 100);
+  offline.offline = true;
+  project.rootItem.children.push(offline);
+  const add = (startFrames, lenFrames, inF, outF, item) => {
+    seq.videoTracks[0]._clips.push({
+      start: { ticks: f(startFrames) },
+      end: { ticks: f(startFrames + lenFrames) },
+      inPoint: { ticks: f(inF) },
+      outPoint: { ticks: f(outF) },
+      projectItem: item,
+      name: item.name,
+      markers: collection([])
+    });
+  };
+  add(0, 17, 3, 20, media);       // 1
+  add(20, 15, 30, 45, media);     // 2 — gap before, range 30–45
+  add(40, 15, 30, 45, media);     // 3 — gap before, duplicate range of 2
+  add(50, 20, 30, 45, media);     // 4 — overlaps 3, duplicate range, duration mismatch
+  add(60, 2, 0, 2, media);        // 5 — overlaps 4, shorter than 6 frames
+  add(70, 10, 0, 50, media);      // 6 — gap before, duration mismatch (speed/still)
+  add(90, 10, 0, 10, offline);    // 7 — gap before, offline
+
+  const ctx = loadHost(project);
+  const res = invoke(ctx, 'auditSource', { sequenceId: 'audit', videoTrackIndex: 0 });
+
+  ok('reports every class of source problem', () => {
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.data.cutCount, 7);
+    assert.strictEqual(res.data.clean, false);
+    assert.deepStrictEqual(
+      JSON.parse(JSON.stringify(res.data.counts)),
+      { gap: 4, overlap: 2, duplicate: 2, short: 1, offline: 1, mismatch: 2, nested: 0 }
+    );
+    const types = res.data.issues.map((i) => i.type);
+    ['gap', 'overlap', 'duplicate', 'short', 'offline', 'mismatch'].forEach((type) => {
+      assert.ok(types.indexOf(type) >= 0, type + ' was not reported');
+    });
+  });
+
+  ok('names the cut and explains each issue', () => {
+    const gap = res.data.issues.find((i) => i.type === 'gap');
+    assert.strictEqual(gap.index, 2);
+    assert.match(gap.detail, /Gap of 3 frame/);
+    const duplicate = res.data.issues.find((i) => i.type === 'duplicate');
+    assert.match(duplicate.detail, /Same media range as cut #2/);
+    const offlineIssue = res.data.issues.find((i) => i.type === 'offline');
+    assert.strictEqual(offlineIssue.index, 7);
+  });
+
+  ok('leaves a clean, contiguous track alone', () => {
+    const cleanProject = makeProject();
+    // The default fixture has 3-frame gaps by design, so use a contiguous one.
+    buildSourceSequence(cleanProject, {
+      clips: [
+        { start: 0, frames: 17, in: 3, out: 20, audio: false },
+        { start: f(17), frames: 15, in: 30, out: 45, audio: false }
+      ]
+    });
+    const clean = loadHost(cleanProject);
+    const out = invoke(clean, 'auditSource', { sequenceId: 'src', videoTrackIndex: 0 });
+    assert.strictEqual(out.ok, true, out.error);
+    assert.strictEqual(out.data.clean, true);
+    assert.strictEqual(out.data.cutCount, 2);
+    assert.deepStrictEqual(out.data.issues, []);
+  });
+
+  ok('honours a custom short-cut threshold', () => {
+    const tight = invoke(ctx, 'auditSource', { sequenceId: 'audit', videoTrackIndex: 0, minFrames: 20 });
+    assert.ok(tight.data.counts.short >= 3, 'minFrames was ignored: ' + tight.data.counts.short);
+  });
+
+  ok('flags a bin that differs only in case in version mode', () => {
+    const clashing = makeProject();
+    buildSourceSequence(clashing);
+    const root = clashing.rootItem.createBin('Character Scenepacks');
+    root.createBin('lilith');
+    const host2 = loadHost(clashing);
+    const cuts = invoke(host2, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+    const job = invoke(host2, 'validateJob', {
+      sourceSequenceId: 'src',
+      characters: [{ character: 'Lilith', cuts }],
+      options: { rootBinName: 'Character Scenepacks', perCharBin: true, existingPolicy: 'version' }
+    });
+    assert.deepStrictEqual(Array.from(job.data.characters[0].binNameCollisions), ['lilith']);
   });
 }
 

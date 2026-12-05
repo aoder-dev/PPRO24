@@ -916,6 +916,37 @@
     log('  total timeline to build: ' + TC.humanDuration(res.totalDurationTicks), '');
   }
 
+  /**
+   * Checks the scanned track for gaps, overlaps, duplicate ranges, very short
+   * cuts, offline media and duration/media mismatches before anything is built.
+   * It is advisory: a problem is logged, the build is not blocked.
+   */
+  function auditSource() {
+    var sequenceId = $('seqSelect').value;
+    if (!sequenceId) { return Promise.resolve(null); }
+    return host.call('auditSource', {
+      sequenceId: sequenceId,
+      videoTrackIndex: Number($('videoTrackSelect').value || 0),
+      minFrames: 6
+    }).then(function (res) {
+      if (res.clean) {
+        log('Source audit: ' + res.cutCount + ' cut(s), no gaps, overlaps, duplicate ranges, short cuts, offline media or duration mismatches.', 'ok');
+        return res;
+      }
+      res.issues.forEach(function (issue) {
+        log('Source audit \u00b7 cut #' + (issue.index || '?') + ': ' + issue.detail,
+          issue.type === 'offline' ? 'err' : 'warn');
+      });
+      log('Source audit found ' + res.issues.length + ' issue(s) on V' + (res.videoTrackIndex + 1) +
+        '; the scan may have misread this track.', 'warn');
+      setStatus('Source audit: ' + res.issues.length + ' issue(s)', 'warn');
+      return res;
+    }).catch(function (err) {
+      log('Source audit could not run: ' + err.message, 'warn');
+      return null;
+    });
+  }
+
   function validate() {
     var payload = planPayload();
     if (!payload.length) {
@@ -927,12 +958,17 @@
       return Promise.resolve(null);
     }
     setBusy(true);
-    setStatus('Validating plan\u2026');
-    setProgress(0.3, 'Validating');
-    return host.call('validateJob', {
-      sourceSequenceId: $('seqSelect').value,
-      characters: payload,
-      options: collectOptions()
+    setStatus('Auditing the source\u2026');
+    setProgress(0.2, 'Auditing source');
+    return auditSource().then(function () {
+      setStatus('Validating plan\u2026');
+      setProgress(0.3, 'Validating');
+      return host.call('validateJob', {
+        sourceSequenceId: $('seqSelect').value,
+        characters: payload,
+        options: collectOptions(),
+        videoTrackIndex: Number($('videoTrackSelect').value || 0)
+      });
     }).then(function (res) {
       logValidation(res);
       setStatus('Plan validated', 'ok');
@@ -970,14 +1006,18 @@
     $('btnCancelBuild').disabled = false;
 
     setBusy(true);
-    setStatus('Validating plan\u2026');
-    setProgress(0.02, 'Validating');
+    setStatus('Auditing the source\u2026');
+    setProgress(0.01, 'Auditing source');
 
-    host.call('validateJob', {
-      sourceSequenceId: sequenceId,
-      characters: payload,
-      options: opts,
-      videoTrackIndex: Number($('videoTrackSelect').value || 0)
+    auditSource().then(function () {
+      setStatus('Validating plan\u2026');
+      setProgress(0.02, 'Validating');
+      return host.call('validateJob', {
+        sourceSequenceId: sequenceId,
+        characters: payload,
+        options: opts,
+        videoTrackIndex: Number($('videoTrackSelect').value || 0)
+      });
     }).then(function (validation) {
       logValidation(validation);
       var viable = validation.characters.filter(function (c) { return c.valid > 0; });

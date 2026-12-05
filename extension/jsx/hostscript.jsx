@@ -1741,6 +1741,121 @@ function spbApiGetSelection(args) {
     return out;
 }
 
+/**
+ * Reads the scanned track WITHOUT substituting a missing out point, so speed
+ * remaps, stills and nested sequences (where the timeline duration and the
+ * media range disagree) stay visible. spbReadClipCuts fills that gap for the
+ * build, which would hide exactly these problems.
+ */
+function spbApiAuditSource(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) {
+        throw new Error('No Main (Cut) sequence: nothing is active and the saved sequence is gone. Pick one and refresh.');
+    }
+    var info = spbDescribeSequence(sequence);
+    var trackIndex = Math.max(0, Math.round(spbNum(args.videoTrackIndex)));
+    var track = null;
+    try { track = sequence.videoTracks[trackIndex]; } catch (e) { track = null; }
+    if (!track) {
+        throw new Error('The sequence "' + info.name + '" has no video track V' + (trackIndex + 1) + '.');
+    }
+    var minFrames = Math.round(spbNum(args.minFrames));
+    if (!(minFrames > 0)) { minFrames = 6; }
+
+    var frame = spbFrameTicks(info.fps);
+    var rows = [], clips = null, i, clip, item, start, end, inP, outP, mediaId;
+    try { clips = track.clips; } catch (e2) { clips = null; }
+    if (!clips) { throw new Error('The clips on V' + (trackIndex + 1) + ' are not readable.'); }
+
+    for (i = 0; i < clips.numItems; i++) {
+        clip = clips[i];
+        start = 0; end = 0;
+        try { start = spbTicks(clip.start); end = spbTicks(clip.end); } catch (e3) { continue; }
+        if (!(end > start)) { continue; }
+        item = null;
+        try { item = clip.projectItem; } catch (e4) { item = null; }
+        inP = 0; outP = 0;
+        try { inP = spbTicks(clip.inPoint); } catch (e5) { inP = 0; }
+        try { outP = spbTicks(clip.outPoint); } catch (e6) { outP = 0; }
+        mediaId = item ? spbItemNodeId(item) : '';
+        rows.push({
+            start: start, end: end, inPoint: inP, outPoint: outP,
+            duration: end - start, mediaId: mediaId,
+            name: spbClipName(clip, item),
+            offline: spbIsOffline(item),
+            nested: spbIsNested(item)
+        });
+    }
+    rows.sort(function (a, b) { return a.start - b.start; });
+
+    var issues = [], counts = { gap: 0, overlap: 0, duplicate: 0, short: 0, offline: 0, mismatch: 0, nested: 0 };
+    var seen = {}, i2, key, row, prev = null;
+
+    function add(type, rowIndex, detail) {
+        counts[type] = (counts[type] || 0) + 1;
+        issues.push({ type: type, index: rowIndex, detail: detail });
+    }
+
+    for (i2 = 0; i2 < rows.length; i2++) {
+        row = rows[i2];
+        if (prev) {
+            if (row.start > prev.end + frame) {
+                add('gap', i2 + 1, 'Gap of ' + Math.round((row.start - prev.end) / frame) + ' frame(s) before this cut.');
+            } else if (row.start < prev.end - frame) {
+                add('overlap', i2 + 1, 'Overlaps the previous clip by ' + Math.round((prev.end - row.start) / frame) + ' frame(s).');
+            }
+        }
+        if (row.duration < minFrames * frame) {
+            add('short', i2 + 1, 'Only ' + Math.round(row.duration / frame) + ' frame(s) long (threshold ' + minFrames + ').');
+        }
+        if (row.offline) {
+            add('offline', i2 + 1, 'The source media is offline.');
+        }
+        if (row.nested) {
+            add('nested', i2 + 1, 'This clip is a nested sequence, not plain media.');
+        }
+        if (row.outPoint > row.inPoint && Math.abs(row.duration - (row.outPoint - row.inPoint)) > frame) {
+            add('mismatch', i2 + 1, 'Timeline duration (' + Math.round(row.duration / frame) +
+                ' frames) does not match the media range (' + Math.round((row.outPoint - row.inPoint) / frame) +
+                ' frames): speed change, still or nested sequence.');
+        }
+        if (row.mediaId && row.outPoint > row.inPoint) {
+            key = row.mediaId + '|' + row.inPoint + '|' + row.outPoint;
+            if (seen[key] !== undefined) {
+                add('duplicate', i2 + 1, 'Same media range as cut #' + seen[key] + ' (the same shot twice).');
+            } else {
+                seen[key] = i2 + 1;
+            }
+        }
+        prev = row;
+    }
+
+    var totalIssues = issues.length;
+    return {
+        sequenceId: String(sequence.sequenceID),
+        sequenceName: info.name,
+        fps: info.fps,
+        videoTrackIndex: trackIndex,
+        cutCount: rows.length,
+        minFrames: minFrames,
+        durationTicks: rows.length ? rows[rows.length - 1].end : 0,
+        counts: counts,
+        issues: issues,
+        clean: totalIssues === 0
+    };
+}
+
+function spbIsOffline(item) {
+    if (!item) { return true; }
+    try { return typeof item.isOffline === 'function' ? item.isOffline() === true : false; } catch (e) { return false; }
+}
+
+function spbIsNested(item) {
+    if (!item) { return false; }
+    try { return typeof item.isSequence === 'function' ? item.isSequence() === true : false; } catch (e) { return false; }
+}
+
 function spbApiValidateJob(args) {
     spbEnsureProject();
     var source = spbResolveSequence(args.sourceSequenceId);
@@ -1770,6 +1885,25 @@ function spbApiValidateJob(args) {
         }
         existingSeq = targetBin ? spbFindChildSequence(targetBin, seqName) : null;
 
+        // Version mode creates a sibling bin per build, so a bin that differs
+        // only in case would split the same character across two bins.
+        var collisions = [];
+        var rootBin = spbFindBin(app.project.rootItem, opts.rootBinName);
+        if (rootBin && opts.perCharBin) {
+            var wantedBin = spbSanitizeName(character) || 'Character';
+            var kids = null, k;
+            try { kids = rootBin.children; } catch (e5) { kids = null; }
+            if (kids) {
+                for (k = 0; k < kids.numItems; k++) {
+                    if (!spbIsBin(kids[k])) { continue; }
+                    if (String(spbItemName(kids[k])).toLowerCase() === wantedBin.toLowerCase() &&
+                        spbItemName(kids[k]) !== wantedBin) {
+                        collisions.push(spbItemName(kids[k]));
+                    }
+                }
+            }
+        }
+
         out.push({
             character: character,
             requested: (chars[i].cuts || []).length,
@@ -1784,7 +1918,8 @@ function spbApiValidateJob(args) {
             unknownTail: plan.unknownTail,
             sequenceName: seqName,
             exists: !!existingSeq,
-            existingClips: existingSeq ? spbCountClips(existingSeq) : 0
+            existingClips: existingSeq ? spbCountClips(existingSeq) : 0,
+            binNameCollisions: collisions
         });
     }
 
@@ -2078,6 +2213,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'buildCharacter') { data = spbApiBuildCharacter(args); }
         else if (command === 'seekSequence') { data = spbApiSeekSequence(args); }
         else if (command === 'getSelection') { data = spbApiGetSelection(args); }
+        else if (command === 'auditSource') { data = spbApiAuditSource(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }
         else if (command === 'selfTest') { data = spbApiSelfTest(args); }

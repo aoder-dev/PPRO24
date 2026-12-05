@@ -77,6 +77,12 @@ function defaultEval(script) {
   if (command === 'getSequences') { data = defaultSequences(); }
   else if (command === 'scanSequence') { data = scanPayload(); }
   else if (command === 'seekSequence') { data = { moved: true, active: true, sequenceId: 'src', targetTicks: 0, reason: '' }; }
+  else if (command === 'auditSource') {
+    data = { clean: true, cutCount: 3, issues: [], counts: {}, videoTrackIndex: 0, sequenceName: 'STEPS_SDR' };
+  }
+  else if (command === 'validateJob') {
+    data = { sequence: { name: 'STEPS_SDR', fps: FPS }, characters: [], totalDurationTicks: 0, options: {} };
+  }
   else if (command === 'getSelection') {
     data = {
       active: true, sequenceId: 'src', count: 2, reason: '',
@@ -480,6 +486,55 @@ async function main() {
       if (d.getElementById('logBody').textContent.indexOf('not the one open in the Timeline') < 0) {
         throw new Error('the refusal was not logged');
       }
+    });
+    app.window.close();
+  }
+
+  console.log('\nSource audit');
+  {
+    const app = await boot({ settings: { characters: ['Lilith'] } });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    // validate() needs at least one assigned cut before it has a plan to check.
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+    d.getElementById('btnValidate').click();
+    await settle(app.window, 8);
+    await ok('audits the source before validating the plan', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('Source audit: 3 cut(s), no gaps') < 0) {
+        throw new Error('the clean audit was not logged: ' + text);
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => (script.indexOf('auditSource') >= 0
+        ? JSON.stringify({
+          ok: true,
+          data: {
+            clean: false, cutCount: 3, videoTrackIndex: 0, sequenceName: 'STEPS_SDR',
+            counts: { gap: 1 },
+            issues: [{ type: 'gap', index: 2, detail: 'Gap of 3 frame(s) before this cut.' }]
+          }
+        })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+    d.getElementById('btnValidate').click();
+    await settle(app.window, 8);
+    await ok('logs each source issue and warns about the scan', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('cut #2: Gap of 3 frame') < 0) { throw new Error('the issue was not logged: ' + text); }
+      if (text.indexOf('Source audit found 1 issue') < 0) { throw new Error('the summary was not logged'); }
     });
     app.window.close();
   }
