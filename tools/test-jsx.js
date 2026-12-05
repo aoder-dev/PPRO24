@@ -80,14 +80,25 @@ function makeBin(name, nodeId, parentList) {
     nodeId,
     name,
     _children: children,
+    _project: null,
     children: collection(children),
     createBin(childName) {
       const child = makeBin(childName, 'bin-' + childName + '-' + children.length, children);
+      child._project = bin._project;
       children.push(child);
       return child;
     },
     getMediaPath() { return ''; },
-    delete() {
+    // Documented API: deletes the bin and all its contents. There is no
+    // ProjectItem.delete(); modelling one hid a real self-test failure.
+    deleteBin() {
+      children.slice().forEach((child) => {
+        if (child._sequence && bin._project) {
+          const at = bin._project._sequences.indexOf(child._sequence);
+          if (at >= 0) bin._project._sequences.splice(at, 1);
+        }
+      });
+      children.length = 0;
       if (parentList) {
         const at = parentList.indexOf(bin);
         if (at >= 0) parentList.splice(at, 1);
@@ -112,7 +123,7 @@ function makeSettings(width, height, fps, channels) {
   };
 }
 
-/** A MarkerCollection stub: numeric access + numItems + createMarker/remove. */
+/** A MarkerCollection stub: numeric access + numItems + createMarker/deleteMarker. */
 function makeMarkerStore() {
   const list = [];
   const markers = collection(list);
@@ -122,15 +133,24 @@ function makeMarkerStore() {
       start: { ticks: Math.round(Number(seconds) * TPS) },
       name: '',
       comments: '',
-      setColorByIndex(index) { marker._color = index; return true; },
-      remove() {
-        const at = list.indexOf(marker);
-        if (at >= 0) list.splice(at, 1);
-        return true;
-      }
+      _color: -1,
+      _colorArgs: null,
+      // Documented signature: setColorByIndex(colorIndex, markerIndex).
+      setColorByIndex(index, markerIndex) {
+        marker._color = index;
+        marker._colorArgs = [index, markerIndex];
+        return undefined;
+      },
+      getColorByIndex() { return marker._color; }
     };
     list.push(marker);
     return marker;
+  };
+  markers.deleteMarker = function (marker) {
+    const at = list.indexOf(marker);
+    if (at < 0) return false;
+    list.splice(at, 1);
+    return true;
   };
   return markers;
 }
@@ -233,17 +253,10 @@ function makeProject() {
       sequence.videoTracks[0].overwriteClip(item, 0);
       item._in = savedIn;
       item._out = savedOut;
+      sequence.projectItem._sequence = sequence;
+      sequence.projectItem._bin = bin || null;
       if (bin && bin._children) bin._children.push(sequence.projectItem);
       sequences.push(sequence);
-      sequence.projectItem.delete = function () {
-        const at = sequences.indexOf(sequence);
-        if (at >= 0) sequences.splice(at, 1);
-        if (bin && bin._children) {
-          const bt = bin._children.indexOf(sequence.projectItem);
-          if (bt >= 0) bin._children.splice(bt, 1);
-        }
-        return true;
-      };
       return sequence;
     },
     createNewSequence(name, id) {
@@ -255,8 +268,22 @@ function makeProject() {
     openSequence(id) {
       project.activeSequence = sequences.find((s) => s.sequenceID === id) || null;
       return true;
+    },
+    // Documented API: deletes a sequence (and its project item) from the project.
+    deleteSequence(sequence) {
+      const at = sequences.indexOf(sequence);
+      if (at < 0) return false;
+      sequences.splice(at, 1);
+      const item = sequence.projectItem;
+      if (item && item._bin && item._bin._children) {
+        const bt = item._bin._children.indexOf(item);
+        if (bt >= 0) item._bin._children.splice(bt, 1);
+      }
+      if (project.activeSequence === sequence) project.activeSequence = null;
+      return true;
     }
   };
+  root._project = project;
   return project;
 }
 
@@ -1108,6 +1135,37 @@ console.log('\nScene-safe handles');
     assert.strictEqual(after.data.characters[0].exists, true);
     assert.strictEqual(after.data.characters[0].existingClips, 2);
     assert.strictEqual(after.data.characters[0].exists && before.data.characters[0].exists, false);
+  });
+}
+
+/* ── 16. documented delete + colour APIs ────────────────────────────── */
+console.log('\nDocumented project/marker APIs');
+{
+  const project = makeProject();
+  const source = buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+
+  ok('the stub models deleteSequence/deleteBin instead of ProjectItem.delete()', () => {
+    assert.strictEqual(typeof project.deleteSequence, 'function');
+    assert.strictEqual(typeof project.rootItem.deleteBin, 'function');
+    assert.strictEqual(project.rootItem.delete, undefined);
+    assert.strictEqual(project.rootItem.children[0].delete, undefined);
+  });
+  ok('self-test cleanup removes the bin through deleteBin()', () => {
+    const before = project.rootItem._children.length;
+    const res = invoke(ctx, 'selfTest', { sequenceId: 'src', videoTrackIndex: 0 });
+    assert.strictEqual(res.data.allPassed, true, JSON.stringify(res.data.checks.filter((c) => !c.ok)));
+    assert.strictEqual(res.data.cleaned, true);
+    assert.strictEqual(project.rootItem._children.length, before);
+    assert.deepStrictEqual(Array.from(project.rootItem._children, (c) => c.name), ['STEPS.mov']);
+  });
+  ok('passes colorIndex and the marker index to setColorByIndex', () => {
+    const payload = [{ index: 1, start: cuts[0].start, end: cuts[0].end, clipName: cuts[0].clipName, characters: ['Lilith'] }];
+    const res = invoke(ctx, 'writeMarkers', { sequenceId: 'src', colorIndex: 3, mode: 'add', cuts: payload });
+    assert.strictEqual(res.ok, true, res.error);
+    const marker = source.markers._list[source.markers._list.length - 1];
+    assert.deepStrictEqual(Array.from(marker._colorArgs), [3, source.markers._list.length - 1]);
   });
 }
 

@@ -1209,6 +1209,15 @@ function spbFindOwnMarker(markers, ticks, tol, prefix) {
     return null;
 }
 
+/** Position of a marker inside its collection, for setColorByIndex(color, marker). */
+function spbMarkerIndexOf(markers, marker) {
+    var n = spbMarkerCount(markers), i;
+    for (i = 0; i < n; i++) {
+        if (spbMarkerAt(markers, i) === marker) { return i; }
+    }
+    return 0;
+}
+
 /** Best effort: Marker.remove(), then MarkerCollection.deleteMarker(). */
 function spbDeleteMarker(markers, marker) {
     try {
@@ -1232,7 +1241,9 @@ function spbCreateMarker(markers, ticks, name, comments, colorIndex) {
     try { marker.name = name; } catch (e2) { /* name is best effort */ }
     try { marker.comments = comments; } catch (e3) { /* comments are best effort */ }
     if (colorIndex >= 0) {
-        try { marker.setColorByIndex(colorIndex); } catch (e4) { /* colour is cosmetic */ }
+        // Documented signature is setColorByIndex(colorIndex, markerIndex):
+        // the second argument identifies the marker inside its collection.
+        try { marker.setColorByIndex(colorIndex, spbMarkerIndexOf(markers, marker)); } catch (e4) { /* colour is cosmetic */ }
     }
     return marker;
 }
@@ -1843,18 +1854,26 @@ function spbApiSelfTest(args) {
         if (source) {
             try { app.project.openSequence(String(source.sequenceID)); } catch (e0) { /* best effort */ }
         }
+        // Documented API: Project.deleteSequence(sequence), then
+        // ProjectItem.deleteBin() for the now-empty temporary bin.
         if (sequence) {
             try {
-                if (!sequence.projectItem || typeof sequence.projectItem.delete !== 'function') {
-                    throw new Error('no ProjectItem.delete()');
+                if (typeof app.project.deleteSequence !== 'function') {
+                    throw new Error('no Project.deleteSequence()');
                 }
-                sequence.projectItem.delete();
+                if (app.project.deleteSequence(sequence) === false) {
+                    throw new Error('Premiere refused deleteSequence().');
+                }
             } catch (e1) { problems.push('sequence: ' + spbMsg(e1)); }
         }
         if (bin) {
             try {
-                if (typeof bin.delete !== 'function') { throw new Error('no ProjectItem.delete() on bins'); }
-                bin.delete();
+                if (typeof bin.deleteBin !== 'function') {
+                    throw new Error('no ProjectItem.deleteBin()');
+                }
+                if (bin.deleteBin() === false) {
+                    throw new Error('Premiere refused deleteBin().');
+                }
             } catch (e2) { problems.push('bin: ' + spbMsg(e2)); }
         }
         if (problems.length) {
