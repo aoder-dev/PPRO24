@@ -20,6 +20,8 @@
  *      previewPlan       -> the exact insert plan (times, names) without building
  *      readSettings      -> panel settings + roster stored on the sequence
  *      writeSettings     -> store the panel settings + roster on the sequence
+ *      projectRecords    -> inventory of the records stored on every sequence
+ *      clearRecords      -> drop the settings/history records of one sequence
  *      clearMarkers      -> remove only the markers written under a prefix
  *      selfTest          -> create a throwaway bin/sequence, verify the DOM, delete it
  *
@@ -31,7 +33,7 @@
  * ============================================================================
  */
 
-var SPB_VERSION = '1.4.0';
+var SPB_VERSION = '1.5.0';
 var SPB_TPS = 254016000000;   // Premiere's ticks per second
 var SPB_MEDIA = {};           // nodeId -> ProjectItem (live references)
 var SPB_DURATIONS = {};       // nodeId -> media duration in ticks
@@ -1423,6 +1425,7 @@ function spbAttachMarkerCharacters(sequence, cuts, prefix, fps) {
  * (clearUnassigned), so the timeline always shows the current labelling.
  */
 function spbApiWriteMarkers(args) {
+    var startedMs = new Date().getTime();
     spbEnsureProject();
     var sequence = spbResolveSequence(args.sequenceId);
     if (!sequence) {
@@ -1637,6 +1640,7 @@ function spbApiWriteMarkers(args) {
         snapshot: snapshot,
         previous: lastWritten,
         memorySaved: memorySaved,
+        durationMs: new Date().getTime() - startedMs,
         memoryTruncated: memoryTruncated,
         failures: failures,
         warnings: warnings
@@ -2092,6 +2096,96 @@ function spbApiWriteSettings(args) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Project records: what the panel keeps on each sequence
+ * -------------------------------------------------------------------------
+ * Three named markers now live at tick 0 (manifest, marker history, settings).
+ * This is the inventory the panel's Records report uses, plus a scoped cleanup
+ * so a sequence does not have to carry bookkeeping its owner does not want.
+ */
+function spbRecordSummary(sequence) {
+    var manifest = spbFindNamedMarker(sequence, SPB_MANIFEST_MARKER);
+    var memory = spbFindNamedMarker(sequence, SPB_MARKER_MEMORY);
+    var settings = spbFindNamedMarker(sequence, SPB_SETTINGS_MARKER);
+    return {
+        hasManifest: !!manifest,
+        hasMarkerMemory: !!memory,
+        hasSettings: !!settings,
+        manifestChars: manifest ? spbMarkerComments(manifest).length : 0,
+        markerMemoryChars: memory ? spbMarkerComments(memory).length : 0,
+        settingsChars: settings ? spbMarkerComments(settings).length : 0
+    };
+}
+
+function spbApiProjectRecords(args) {
+    spbEnsureProject();
+    var seqs = spbAllSequences();
+    var out = [], total = 0, withRecords = 0, i, s, row, summary;
+    for (i = 0; i < seqs.length; i++) {
+        s = seqs[i];
+        row = {
+            sequenceId: '', name: '', hasManifest: false, hasMarkerMemory: false,
+            hasSettings: false, recordsBytes: 0, error: ''
+        };
+        try { row.sequenceId = String(s.sequenceID); } catch (e0) { continue; }
+        try { row.name = spbItemName(s.projectItem); } catch (e1) { row.name = '(unnamed sequence)'; }
+        try {
+            summary = spbRecordSummary(s);
+            row.hasManifest = summary.hasManifest;
+            row.hasMarkerMemory = summary.hasMarkerMemory;
+            row.hasSettings = summary.hasSettings;
+            row.recordsBytes = summary.manifestChars + summary.markerMemoryChars + summary.settingsChars;
+        } catch (e2) {
+            row.error = spbMsg(e2);
+        }
+        if (row.hasManifest || row.hasMarkerMemory || row.hasSettings) { withRecords++; }
+        total += row.recordsBytes;
+        out.push(row);
+    }
+    return {
+        sequences: out,
+        sequenceCount: out.length,
+        withRecords: withRecords,
+        totalBytes: total
+    };
+}
+
+/** scope: "markers" (undo history) | "settings" | "panel" (both) | "manifest" | "all". */
+function spbApiClearRecords(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) { throw new Error('No sequence to clean: pick one and refresh.'); }
+    var scope = (args.scope === 'all' || args.scope === 'settings' || args.scope === 'manifest' ||
+        args.scope === 'panel') ? args.scope : 'markers';
+    var markers = null;
+    try { markers = sequence.markers; } catch (e0) { markers = null; }
+    if (!markers) {
+        throw new Error('The sequence "' + spbItemName(sequence.projectItem) + '" does not expose a marker collection.');
+    }
+
+    var names = [];
+    if (scope === 'all' || scope === 'markers' || scope === 'panel') { names.push(SPB_MARKER_MEMORY); }
+    if (scope === 'all' || scope === 'settings' || scope === 'panel') { names.push(SPB_SETTINGS_MARKER); }
+    if (scope === 'all' || scope === 'manifest') { names.push(SPB_MANIFEST_MARKER); }
+
+    var removed = [], i, marker;
+    for (i = 0; i < names.length; i++) {
+        marker = spbFindNamedMarker(sequence, names[i]);
+        if (marker && spbDeleteMarker(markers, marker)) { removed.push(names[i]); }
+    }
+    var left = spbRecordSummary(sequence);
+    return {
+        sequenceId: String(sequence.sequenceID),
+        scope: scope,
+        removed: removed,
+        remaining: {
+            hasManifest: left.hasManifest,
+            hasMarkerMemory: left.hasMarkerMemory,
+            hasSettings: left.hasSettings
+        }
+    };
+}
+
+/* ---------------------------------------------------------------------------
  * Plan preview: what a build would do, without touching the project
  * -------------------------------------------------------------------------
  * validateJob already reports per-character totals; this returns the per-cut
@@ -2111,12 +2205,22 @@ function spbApiPreviewPlan(args) {
     var bounds = (opts.handles.enabled && opts.handles.sceneSafe)
         ? spbTrackBounds(source, trackIndex, info) : [];
     var chars = args.characters || [];
-    var out = [], totalDuration = 0, totalCuts = 0, i, j, step, rows, character, plan, dur;
+    var rawNames = [], ri;
+    for (ri = 0; ri < chars.length; ri++) { rawNames.push(chars[ri] && chars[ri].character); }
+    spbRejectBadNames(rawNames);
+
+    var sourceFingerprint = spbSourceFingerprint(source, trackIndex, info);
+    var optionsKey = spbOptionsKey(opts);
+    var out = [], totalDuration = 0, totalCuts = 0, totalSkipped = 0;
+    var willClear = 0, clearClips = 0;
+    var i, j, step, rows, skipped, character, plan, dur, cut;
 
     for (i = 0; i < chars.length; i++) {
         character = spbSanitizeName(chars[i].character) || 'Character';
         plan = spbPlan({ cuts: chars[i].cuts || [], options: args.options, bounds: bounds }, info);
+        var target = spbTargetInfo(opts, character, chars[i].cuts || [], info, optionsKey, sourceFingerprint);
         rows = [];
+        skipped = [];
         dur = 0;
         for (j = 0; j < plan.steps.length; j++) {
             step = plan.steps[j];
@@ -2133,18 +2237,40 @@ function spbApiPreviewPlan(args) {
             });
             dur += step.duration;
         }
+        for (j = 0; j < plan.failures.length; j++) {
+            cut = spbCutByIndex(chars[i].cuts || [], plan.failures[j].index);
+            skipped.push({
+                index: plan.failures[j].index,
+                clipName: cut ? String(cut.clipName || '') : '',
+                startTc: cut ? spbTc(spbTicks(cut.start), info.fps) : '',
+                reason: plan.failures[j].reason
+            });
+        }
+        // Reuse & rebuild empties an existing sequence, so the dry run has to
+        // say so: that is the most destructive thing a build does.
+        if (target.exists && opts.existingPolicy === 'reuse') {
+            willClear++;
+            clearClips += target.existingClips;
+        }
         totalDuration += dur;
         totalCuts += rows.length;
+        totalSkipped += skipped.length;
         out.push({
             character: character,
-            sequenceName: spbFormatName(opts.namePattern, character, info.name, 1),
+            sequenceName: target.sequenceName,
             binPath: opts.rootBinName + (opts.perCharBin ? ' / ' + character : ''),
             cuts: rows,
+            skipped: skipped,
             clipCount: rows.length,
+            skippedCount: skipped.length,
             durationTicks: dur,
             failed: plan.failures.length,
             failures: plan.failures.slice(0, 10),
-            warnings: plan.warnings
+            warnings: plan.warnings,
+            exists: target.exists,
+            existingClips: target.existingClips,
+            binNameCollisions: target.binNameCollisions,
+            unchanged: target.unchanged
         });
     }
 
@@ -2152,7 +2278,10 @@ function spbApiPreviewPlan(args) {
         sequence: { name: info.name, fps: info.fps },
         characters: out,
         totalCuts: totalCuts,
+        totalSkipped: totalSkipped,
         totalDurationTicks: totalDuration,
+        willClear: willClear,
+        clearClips: clearClips,
         options: opts
     };
 }
@@ -2561,6 +2690,107 @@ function spbIsNested(item) {
     try { return typeof item.isSequence === 'function' ? item.isSequence() === true : false; } catch (e) { return false; }
 }
 
+/* ---------------------------------------------------------------------------
+ * Character names
+ * -------------------------------------------------------------------------
+ * The panel rejects unusable names, but these commands are also callable
+ * directly (and will be reused by the UXP port), so the host checks too rather
+ * than letting a bad name become a bin.
+ */
+var SPB_NAME_MAX = 64;
+var SPB_ILLEGAL_NAME = /[\\/:*?"<>|\u0000-\u001f]/;
+var SPB_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+/** Empty string when the name is usable, otherwise why it is not. */
+function spbNameProblem(raw) {
+    var text = String(raw == null ? '' : raw);
+    var trimmed = spbTrim(text);
+    var bad = text.match(SPB_ILLEGAL_NAME);
+    if (!trimmed) { return 'is empty'; }
+    if (bad) { return 'contains "' + bad[0] + '", which Premiere cannot use in a bin name'; }
+    if (/^\.+$/.test(trimmed)) { return 'is only dots'; }
+    if (trimmed.charAt(trimmed.length - 1) === '.' || trimmed.charAt(trimmed.length - 1) === ' ') {
+        return 'ends with a dot or a space';
+    }
+    if (SPB_RESERVED_NAME.test(trimmed)) { return 'is a device name Windows reserves'; }
+    if (spbSanitizeName(text).length > SPB_NAME_MAX) {
+        return 'is longer than ' + SPB_NAME_MAX + ' characters';
+    }
+    return '';
+}
+
+function spbRejectBadNames(names) {
+    var bad = [], i, issue;
+    for (i = 0; i < (names || []).length; i++) {
+        issue = spbNameProblem(names[i]);
+        if (issue) { bad.push('"' + String(names[i]) + '" ' + issue); }
+    }
+    if (bad.length) {
+        throw new Error('Character name(s) Premiere cannot use as a bin name: ' +
+            bad.slice(0, 5).join('; ') + (bad.length > 5 ? ' …and ' + (bad.length - 5) + ' more' : '') + '.');
+    }
+}
+
+/**
+ * Where a build for one character would land. Shared by validateJob and
+ * previewPlan so the dry run cannot drift from what the build will do.
+ */
+function spbTargetInfo(opts, character, cuts, info, optionsKey, sourceFingerprint) {
+    var seqName = spbFormatName(opts.namePattern, character, info.name, 1);
+    var targetBin = spbFindBin(app.project.rootItem, opts.rootBinName);
+    if (targetBin && opts.perCharBin) {
+        targetBin = spbFindBin(targetBin, spbSanitizeName(character) || 'Character');
+    }
+    var existingSeq = targetBin ? spbFindChildSequence(targetBin, seqName) : null;
+    var signature = spbSignatureOf(cuts || []);
+    var manifest = existingSeq ? spbReadManifest(existingSeq) : null;
+    // Unchanged means the same cuts, settings and source as the last build AND
+    // that build actually finished: a sequence left short by failed inserts or
+    // a failed read-back must be rebuilt, never skipped.
+    var unchanged = !!(manifest && manifest.signature === signature &&
+        manifest.optionsKey === optionsKey &&
+        manifest.sourceFingerprint === sourceFingerprint &&
+        manifest.verified !== false && manifest.complete !== false);
+
+    // Version mode creates a sibling bin per build, so a bin that differs only
+    // in case would split the same character across two bins.
+    var collisions = [];
+    var rootBin = spbFindBin(app.project.rootItem, opts.rootBinName);
+    if (rootBin && opts.perCharBin) {
+        var wantedBin = spbSanitizeName(character) || 'Character';
+        var kids = null, k;
+        try { kids = rootBin.children; } catch (e) { kids = null; }
+        if (kids) {
+            for (k = 0; k < kids.numItems; k++) {
+                if (!spbIsBin(kids[k])) { continue; }
+                if (String(spbItemName(kids[k])).toLowerCase() === wantedBin.toLowerCase() &&
+                    spbItemName(kids[k]) !== wantedBin) {
+                    collisions.push(spbItemName(kids[k]));
+                }
+            }
+        }
+    }
+
+    return {
+        sequenceName: seqName,
+        exists: !!existingSeq,
+        existingClips: existingSeq ? spbCountClips(existingSeq) : 0,
+        binNameCollisions: collisions,
+        signature: signature,
+        manifest: manifest,
+        unchanged: unchanged
+    };
+}
+
+/** The cut with this index, or null (plan failures only carry the index). */
+function spbCutByIndex(cuts, index) {
+    var wanted = Number(index);
+    for (var i = 0; i < (cuts || []).length; i++) {
+        if (Number(cuts[i].index) === wanted) { return cuts[i]; }
+    }
+    return null;
+}
+
 function spbApiValidateJob(args) {
     spbEnsureProject();
     var source = spbResolveSequence(args.sourceSequenceId);
@@ -2570,7 +2800,11 @@ function spbApiValidateJob(args) {
     spbWarmMediaRegistry(source);
 
     var chars = args.characters || [];
-    var out = [], total = 0, i, plan, dur, j, character, seqName, targetBin, existingSeq;
+    var rawNames = [], ri;
+    for (ri = 0; ri < chars.length; ri++) { rawNames.push(chars[ri] && chars[ri].character); }
+    spbRejectBadNames(rawNames);
+
+    var out = [], total = 0, i, plan, dur, j, character;
     var trackIndex = Math.max(0, Math.round(spbNum(args.videoTrackIndex)));
     var bounds = (opts.handles.enabled && opts.handles.sceneSafe)
         ? spbTrackBounds(source, trackIndex, info) : [];
@@ -2585,40 +2819,7 @@ function spbApiValidateJob(args) {
         total += dur;
 
         // Where the build would land, and whether that would clear something.
-        seqName = spbFormatName(opts.namePattern, character, info.name, 1);
-        targetBin = spbFindBin(app.project.rootItem, opts.rootBinName);
-        if (targetBin && opts.perCharBin) {
-            targetBin = spbFindBin(targetBin, spbSanitizeName(character) || 'Character');
-        }
-        existingSeq = targetBin ? spbFindChildSequence(targetBin, seqName) : null;
-        var signature = spbSignatureOf(chars[i].cuts || []);
-        var manifest = existingSeq ? spbReadManifest(existingSeq) : null;
-        // Unchanged means the same cuts, settings and source as the last build
-        // AND that build actually finished: a sequence left short by failed
-        // inserts or a failed read-back must be rebuilt, never skipped.
-        var unchanged = !!(manifest && manifest.signature === signature &&
-            manifest.optionsKey === optionsKey &&
-            manifest.sourceFingerprint === sourceFingerprint &&
-            manifest.verified !== false && manifest.complete !== false);
-
-        // Version mode creates a sibling bin per build, so a bin that differs
-        // only in case would split the same character across two bins.
-        var collisions = [];
-        var rootBin = spbFindBin(app.project.rootItem, opts.rootBinName);
-        if (rootBin && opts.perCharBin) {
-            var wantedBin = spbSanitizeName(character) || 'Character';
-            var kids = null, k;
-            try { kids = rootBin.children; } catch (e5) { kids = null; }
-            if (kids) {
-                for (k = 0; k < kids.numItems; k++) {
-                    if (!spbIsBin(kids[k])) { continue; }
-                    if (String(spbItemName(kids[k])).toLowerCase() === wantedBin.toLowerCase() &&
-                        spbItemName(kids[k]) !== wantedBin) {
-                        collisions.push(spbItemName(kids[k]));
-                    }
-                }
-            }
-        }
+        var target = spbTargetInfo(opts, character, chars[i].cuts || [], info, optionsKey, sourceFingerprint);
 
         out.push({
             character: character,
@@ -2632,13 +2833,13 @@ function spbApiValidateJob(args) {
             tailClamps: plan.tailClamps,
             sceneClamps: plan.sceneHead + plan.sceneTail,
             unknownTail: plan.unknownTail,
-            sequenceName: seqName,
-            exists: !!existingSeq,
-            existingClips: existingSeq ? spbCountClips(existingSeq) : 0,
-            binNameCollisions: collisions,
-            signature: signature,
-            manifest: manifest,
-            unchanged: unchanged
+            sequenceName: target.sequenceName,
+            exists: target.exists,
+            existingClips: target.existingClips,
+            binNameCollisions: target.binNameCollisions,
+            signature: target.signature,
+            manifest: target.manifest,
+            unchanged: target.unchanged
         });
     }
 
@@ -2735,6 +2936,7 @@ function spbVerifyBuild(sequence, steps, info) {
 
 function spbApiBuildCharacter(args) {
     spbEnsureProject();
+    spbRejectBadNames([args.character]);
     var source = spbResolveSequence(args.sourceSequenceId);
     if (!source) { throw new Error('The Main (Cut) sequence is no longer available. Re-scan and try again.'); }
 
@@ -2960,6 +3162,34 @@ function spbApiSelfTest(args) {
             return 'V1 now holds ' + after + ' clip(s)';
         });
 
+        // The `SPB settings` and `SPB markers` records put JSON in one marker
+        // comment; their size caps are only sensible if the host really keeps
+        // comments that long. This measures it on the throwaway sequence, so a
+        // user can report the real limit without risking their own markers.
+        check('marker comments keep long text (record size probe)', function () {
+            var markers = sequence.markers;
+            var sizes = [2000, 8000, 16000];
+            var accepted = 0, probe, text, got, i;
+            for (i = 0; i < sizes.length; i++) {
+                probe = markers.createMarker(0);
+                if (!probe) { throw new Error('createMarker returned nothing.'); }
+                text = '';
+                while (text.length < sizes[i]) { text += 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; }
+                text = text.substring(0, sizes[i]);
+                try { probe.comments = text; } catch (e1) { /* reported below */ }
+                got = spbMarkerComments(probe);
+                spbDeleteMarker(markers, probe);
+                if (got.length < sizes[i]) { break; }
+                accepted = sizes[i];
+            }
+            report.markerCommentChars = accepted;
+            if (accepted < SPB_SETTINGS_MAX_CHARS) {
+                throw new Error('Only ' + accepted + ' characters came back; the ' + SPB_SETTINGS_MAX_CHARS +
+                    '-character settings record would be truncated. Reduce SPB_SETTINGS_MAX_CHARS.');
+            }
+            return 'marker comments kept ' + accepted + ' characters (records need ' + SPB_SETTINGS_MAX_CHARS + ')';
+        });
+
         check('a sequence marker can be created, found and deleted', function () {
             var markers = sequence.markers;
             var marker = markers.createMarker(0);
@@ -3058,6 +3288,8 @@ function spbInvoke(command, argsJson) {
         else if (command === 'readSettings') { data = spbApiReadSettings(args); }
         else if (command === 'writeSettings') { data = spbApiWriteSettings(args); }
         else if (command === 'previewPlan') { data = spbApiPreviewPlan(args); }
+        else if (command === 'projectRecords') { data = spbApiProjectRecords(args); }
+        else if (command === 'clearRecords') { data = spbApiClearRecords(args); }
         else if (command === 'exportXml') { data = spbApiExportXml(args); }
         else if (command === 'writeMarkers') { data = spbApiWriteMarkers(args); }
         else if (command === 'clearMarkers') { data = spbApiClearMarkers(args); }

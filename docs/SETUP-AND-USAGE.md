@@ -58,7 +58,7 @@ HKEY_CURRENT_USER\SOFTWARE\Adobe\CSXS.12
 
 1. Open a project and a sequence.
 2. **Window ▸ Extensions ▸ Character Scenepack Builder**.
-3. The header should read `Premiere Pro · hostscript v1.4.0`, with no banner
+3. The header should read `Premiere Pro · hostscript v1.5.0`, with no banner
    underneath. A banner naming two versions means a half-updated install (see
    §7); `Host not connected` also means the JSX failed to evaluate, see §7.
 4. Remote debugging (optional): with the panel open, browse
@@ -191,3 +191,18 @@ created empty).
 rm "/Library/Application Support/Adobe/CEP/extensions/com.scenepack.builder"   # or the user copy
 ```
 and set `PlayerDebugMode` back to `0` if you no longer load unsigned panels.
+
+## 9. Making a release (maintainers)
+
+```bash
+bash tools/bump-version.sh 1.6.0    # rewrites all 8 version fields, prints what it found; --dry-run to preview
+bash tools/check.sh                 # versions agree, syntax, host + panel + timecode tests
+bash tools/package.sh               # dist/com.scenepack.builder-1.6.0.zip (no .debug, no uxp/)
+git add -A && git commit -m "chore: release 1.6.0"
+git tag v1.6.0 && git push origin main --tags
+```
+
+The tag starts `.github/workflows/release.yml`, which re-runs the checks, refuses
+a tag that disagrees with `package.json`, and attaches the ZIP to the GitHub
+release. Bumping without a tag still ships nothing; tagging without bumping fails
+the workflow instead of publishing a mislabelled ZIP.

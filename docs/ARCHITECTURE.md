@@ -224,15 +224,51 @@ writing a marker comment Premiere may truncate.
 {"sequence":{"name":"STEPS_SDR","fps":23.976},
  "characters":[{"character":"Lilith","sequenceName":"Lilith",
                  "binPath":"Character Scenepacks / Lilith","clipCount":2,
-                 "durationTicks":…,"failed":0,"failures":[],
+                 "skippedCount":1,
+                 "durationTicks":…,"failed":1,"failures":[],
+                 "exists":true,"existingClips":5,"unchanged":false,
+                 "binNameCollisions":["lilith"],
                  "cuts":[{"index":1,"clipName":"STEPS","startTc":"00:00:00:00",
                           "endTc":"00:00:00:17","insertTc":"00:00:00:00",
-                          "inFrame":3,"outFrame":20,"durationTicks":…}]}],
- "totalCuts":2,"totalDurationTicks":…}
+                          "inFrame":3,"outFrame":20,"durationTicks":…}],
+                 "skipped":[{"index":2,"clipName":"GONE","startTc":"00:00:01:00",
+                             "reason":"Source media \"GONE.mov\" is not in the project."}]}],
+ "totalCuts":2,"totalSkipped":1,"totalDurationTicks":…,
+ "willClear":1,"clearClips":5}
 ```
 Runs the same `spbPlan` the build uses but creates nothing: no bin, no sequence,
 no media marks. This is what **Plan CSV** exports, so the times and names in the
 file are the ones the build would really use rather than a second implementation.
+It is also the full preflight: `spbTargetInfo` (the same helper the build uses)
+reports whether the target sequence already exists, how many clips it holds,
+whether an incremental build would consider it unchanged, and bin names that
+differ only in case; the cuts that cannot be inserted are listed in `skipped`
+instead of only being counted, and `willClear`/`clearClips` sum up the sequences a
+`reuse` build would empty. Characters with an unusable name make the whole dry run
+fail, exactly as the build would.
+
+### `projectRecords` → args `{}`
+```json
+{"sequences":[{"sequenceId":"…","name":"STEPS_SDR","hasManifest":false,
+               "hasMarkerMemory":true,"hasSettings":true,"recordsBytes":812,
+               "error":""}],
+ "sequenceCount":4,"withRecords":2,"totalBytes":1620}
+```
+Inventory of the three bookkeeping markers (`SPB manifest`, `SPB markers`,
+`SPB settings`) per sequence. A sequence whose marker collection cannot be read
+is reported with `error` instead of aborting the list. The panel prints it and
+uses it to decide whether there is anything to clean up.
+
+### `clearRecords` → args `{sequenceId, scope}`
+`scope` is `markers` (undo history), `settings`, `panel` (both), `manifest` or
+`all`. Returns `{sequenceId, scope, removed:[names], remaining:{…}}`. Only the
+panel's own named markers are deleted — never a `Char:` marker, never another
+tool's markers — and the panel asks first.
+
+### `writeMarkers` → result includes `durationMs`
+The host measures the whole write with `new Date().getTime()`, so the panel can
+report a slow write (`The write took 4.1s`) instead of looking stuck. The value is
+informational only; it plays no part in conflict detection.
 
 ### `restoreMarkers` → args `{sequenceId, prefix, markers:[{start,name,comments}]}`
 One-step undo of a marker write: removes every prefixed marker and recreates the
@@ -625,6 +661,7 @@ which is also useful feedback).
 | Unassigned cuts | never inserted; the panel shows `assigned / total` and validates only what is assigned |
 | Character name that Premiere cannot use | rejected when typed/assigned, warned about when imported, and the build stops with the list before any host call |
 | Settings record too large for a marker comment | `writeSettings` returns `saved:false, reason:"too-large"` and leaves the previous record in place |
+| Marker comment limit smaller than the record cap | Self-test's record-size probe reports the real limit and fails below `SPB_SETTINGS_MAX_CHARS` (16000), so a host that truncates comments is caught instead of silently storing a partial record |
 | Marker snapshot too large to store | undo is not offered for that write (`snapshotComplete:false`); the markers themselves are untouched |
 | Panel and hostscript versions differ | a banner at boot (and after ↻ reload) names both versions and points at `tools/install-cep.sh` |
 | Post-build verification mismatch | the build is kept but `verified:false` is reported and stored, so the next incremental run rebuilds it |

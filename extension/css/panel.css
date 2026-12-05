@@ -230,6 +230,15 @@ input[type="number"] { width: 62px; }
   border-bottom: 1px solid var(--line);
 }
 
+/* Project-vs-local settings notice: text plus Keep / Use mine. */
+.settings-notice {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  color: var(--text);
+}
+/* `hidden` must win over display:flex. */
+.settings-notice[hidden] { display: none; }
+.notice-actions { display: flex; gap: 4px; flex: 0 0 auto; }
+
 /* "Show" button on a log line that points at a cut. */
 .log-jump {
   margin-left: 6px; padding: 0 5px; font: inherit; font-size: 9.5px;

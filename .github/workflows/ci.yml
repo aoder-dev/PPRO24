@@ -16,3 +16,23 @@ jobs:
           cache: npm
       - run: npm ci
       - run: bash tools/check.sh
+
+      # Packaging is otherwise only exercised on a tag push, so a broken exclude
+      # or a renamed folder would first be discovered during a release.
+      - name: Package smoke
+        run: |
+          set -euo pipefail
+          bash tools/package.sh
+          zip_file="$(ls dist/com.scenepack.builder-*.zip | head -n 1)"
+          test -n "$zip_file"
+          unzip -Z1 "$zip_file" > /tmp/zip-entries.txt
+          grep -qx 'com.scenepack.builder/CSXS/manifest.xml' /tmp/zip-entries.txt
+          if grep -q 'com.scenepack.builder/.debug$' /tmp/zip-entries.txt; then
+            echo '::error::the release ZIP contains .debug (DevTools port)'
+            exit 1
+          fi
+          if grep -q 'com.scenepack.builder/uxp/' /tmp/zip-entries.txt; then
+            echo '::error::the release ZIP contains the unverified uxp/ skeleton'
+            exit 1
+          fi
+          echo "packaged $(wc -l < /tmp/zip-entries.txt) entries"

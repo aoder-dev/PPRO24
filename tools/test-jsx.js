@@ -26,6 +26,8 @@ const vm = require('vm');
 const assert = require('assert');
 
 const ROOT = path.resolve(__dirname, '..');
+// Read the version instead of hard-coding it: a bump must not break the tests.
+const VERSION = require(path.join(ROOT, 'package.json')).version;
 const TPS = 254016000000;
 const FPS = 24;
 const FRAME = TPS / FPS;            // 10584000000 ticks
@@ -506,7 +508,7 @@ console.log('\nHost helpers');
   ok('answers ping', () => {
     const res = invoke(ctx, 'ping');
     assert.strictEqual(res.ok, true);
-    assert.strictEqual(res.data.version, '1.4.0');
+    assert.strictEqual(res.data.version, VERSION);
     assert.strictEqual(res.data.projectOpen, true);
   });
 }
@@ -1179,6 +1181,9 @@ console.log('\nSelf-test and safety rails');
     assert.strictEqual(res.data.failed, 0, failures.join(' | '));
     assert.strictEqual(res.data.allPassed, true);
     assert.ok(res.data.passed >= 6, 'only ' + res.data.passed + ' checks ran');
+    // The record-size probe must report what the host actually kept.
+    assert.strictEqual(res.data.markerCommentChars, 16000);
+    assert.ok(res.data.checks.some((c) => c.name.indexOf('record size probe') >= 0));
   });
   ok('self-test deletes the bin and sequence it created', () => {
     assert.strictEqual(res.data.cleaned, true);
@@ -2213,6 +2218,180 @@ console.log('\nPlan preview');
     assert.strictEqual(bad.data.characters[0].failed, 1);
     assert.strictEqual(bad.data.totalCuts, 0);
     assert.match(bad.data.characters[0].failures[0].reason, /not in the project/);
+  });
+}
+
+/* ── 29. host-side name validation ─────────────────────────────────── */
+console.log('\nHost-side name validation');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+
+  ok('validateJob refuses an unusable name with the reason', () => {
+    const res = invoke(ctx, 'validateJob', {
+      sourceSequenceId: 'src', characters: [{ character: 'CON', cuts: cuts }], options: options
+    });
+    assert.strictEqual(res.ok, false);
+    assert.match(res.error, /device name Windows reserves/);
+  });
+
+  ok('buildCharacter refuses an illegal name before touching the project', () => {
+    const before = project.sequences.length;
+    const bins = project.rootItem._children.length;
+    const res = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Lilith/V2', cuts: cuts, options: options
+    });
+    assert.strictEqual(res.ok, false);
+    assert.match(res.error, /cannot use in a bin name/);
+    assert.strictEqual(project.sequences.length, before);
+    assert.strictEqual(project.rootItem._children.length, bins);
+  });
+
+  ok('accepts a dot inside a name and refuses a name that is too long', () => {
+    const good = invoke(ctx, 'validateJob', {
+      sourceSequenceId: 'src', characters: [{ character: 'Mr. Robot', cuts: cuts }], options: options
+    });
+    assert.strictEqual(good.ok, true, good.error);
+    const long = invoke(ctx, 'validateJob', {
+      sourceSequenceId: 'src', characters: [{ character: 'x'.repeat(65), cuts: cuts }], options: options
+    });
+    assert.strictEqual(long.ok, false);
+    assert.match(long.error, /longer than 64/);
+  });
+}
+
+/* ── 30. plan preflight ─────────────────────────────────────────────── */
+console.log('\nPlan preflight');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+
+  const built = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Lilith', cuts: cuts, options: options
+  });
+  assert.strictEqual(built.ok, true, built.error);
+
+  const res = invoke(ctx, 'previewPlan', {
+    sourceSequenceId: 'src', characters: [{ character: 'Lilith', cuts: cuts }], options: options
+  });
+  ok('reports the existing sequence a build would empty', () => {
+    const row = res.data.characters[0];
+    assert.strictEqual(row.exists, true);
+    assert.strictEqual(row.existingClips, 3);
+    assert.strictEqual(row.unchanged, true);
+    assert.strictEqual(res.data.willClear, 1);
+    assert.strictEqual(res.data.clearClips, 3);
+    assert.strictEqual(project.sequences.length, 2, 'the preview created a sequence');
+  });
+
+  ok('lists skipped cuts with their reason instead of hiding them', () => {
+    const bad = invoke(ctx, 'previewPlan', {
+      sourceSequenceId: 'src',
+      characters: [{
+        character: 'Cinderella',
+        cuts: [Object.assign({}, cuts[0], { mediaId: 'gone', mediaPath: '/m/GONE.mov', mediaName: 'GONE.mov' }), cuts[1]]
+      }],
+      options: options
+    });
+    const row = bad.data.characters[0];
+    assert.strictEqual(row.clipCount, 1);
+    assert.strictEqual(row.skippedCount, 1);
+    assert.strictEqual(row.skipped[0].index, 1);
+    assert.match(row.skipped[0].reason, /not in the project/);
+    assert.strictEqual(bad.data.totalSkipped, 1);
+  });
+
+  ok('reports a case-only bin collision to the dry run as well', () => {
+    // Add a sibling bin that differs only in case from the target bin.
+    const target = project.rootItem._children.find((b) => b.name === 'Character Scenepacks');
+    assert.ok(target, 'the build did not create the root bin');
+    target.createBin('lilith');
+    const again = invoke(ctx, 'previewPlan', {
+      sourceSequenceId: 'src', characters: [{ character: 'Lilith', cuts: cuts }], options: options
+    });
+    assert.deepStrictEqual(Array.from(again.data.characters[0].binNameCollisions), ['lilith']);
+  });
+}
+
+/* ── 31. project records ────────────────────────────────────────────── */
+console.log('\nProject records');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+    handles: { enabled: false, frames: 0 }
+  };
+
+  invoke(ctx, 'writeSettings', { sequenceId: 'src', settings: { namePattern: '{character}' } });
+  const wrote = invoke(ctx, 'writeMarkers', {
+    sequenceId: 'src',
+    cuts: cuts.map((c) => ({ index: c.index, start: c.start, end: c.end, clipName: c.clipName, characters: ['Lilith'] }))
+  });
+  const built = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Lilith', cuts: cuts, options: options
+  });
+
+  const rec = invoke(ctx, 'projectRecords');
+  ok('lists the records each sequence carries', () => {
+    assert.strictEqual(rec.ok, true, rec.error);
+    assert.strictEqual(rec.data.sequenceCount, 2);
+    assert.strictEqual(rec.data.withRecords, 2);
+    const src = rec.data.sequences.find((r) => r.sequenceId === 'src');
+    assert.strictEqual(src.hasSettings, true);
+    assert.strictEqual(src.hasMarkerMemory, true);
+    assert.strictEqual(src.hasManifest, false);
+    assert.ok(src.recordsBytes > 0);
+    const target = rec.data.sequences.find((r) => r.sequenceId === built.data.sequenceId);
+    assert.strictEqual(target.hasManifest, true);
+    assert.strictEqual(target.hasSettings, false);
+    assert.ok(rec.data.totalBytes > 0);
+  });
+
+  ok('reports the marker write duration', () => {
+    assert.strictEqual(typeof wrote.data.durationMs, 'number');
+    assert.ok(wrote.data.durationMs >= 0);
+  });
+
+  ok('the panel scope drops settings and history but keeps the manifest', () => {
+    const cleared = invoke(ctx, 'clearRecords', { sequenceId: 'src', scope: 'panel' });
+    assert.strictEqual(cleared.ok, true, cleared.error);
+    assert.deepStrictEqual(Array.from(cleared.data.removed).sort(), ['SPB markers', 'SPB settings']);
+    assert.strictEqual(cleared.data.remaining.hasSettings, false);
+    assert.strictEqual(cleared.data.remaining.hasMarkerMemory, false);
+    assert.strictEqual(cleared.data.remaining.hasManifest, false);
+    assert.strictEqual(invoke(ctx, 'readMarkerMemory', { sequenceId: 'src', prefix: 'Char: ' }).data.memory, null);
+    // The assignment markers themselves are untouched.
+    assert.strictEqual(ownMarkerCount(project.sequences.find((s) => s.sequenceID === 'src')), 3);
+  });
+
+  ok('scope all also drops the build manifest', () => {
+    const all = invoke(ctx, 'clearRecords', { sequenceId: built.data.sequenceId, scope: 'all' });
+    assert.ok(Array.from(all.data.removed).indexOf('SPB manifest') >= 0);
+    assert.strictEqual(invoke(ctx, 'readManifest', { sequenceId: built.data.sequenceId }).data.manifest, null);
+  });
+
+  ok('a sequence with no records is reported, not skipped', () => {
+    const empty = invoke(ctx, 'projectRecords');
+    assert.strictEqual(empty.data.sequences.length, 2);
+    assert.ok(empty.data.sequences.every((r) => !r.hasManifest && !r.hasMarkerMemory && !r.hasSettings));
   });
 }
 

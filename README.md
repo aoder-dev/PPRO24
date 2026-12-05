@@ -72,18 +72,28 @@ and a clearly-marked adapter skeleton for the 25.x+ port; see
    (`Sequence.exportAsFinalCutProXML`) so the same edit opens in Resolve or FCP
    without a manual rebuild, next to the existing JSON/CSV assignment exports.
    **Plan CSV** writes the exact insert plan (sequence names, insert times, media
-   ranges) *before* anything is created, so a build can be reviewed first.
+   ranges) *before* anything is created, so a build can be reviewed first. It is
+   also the preflight: existing sequences a rebuild would empty (with their clip
+   counts), bin names that differ only in case, characters skipped as unchanged
+   and cuts that cannot be inserted each get a row or a log line with the reason.
 10. **Portable settings** — the naming pattern, build options and roster are
     stored on the sequence in an `SPB settings` marker as well as in the browser.
     Opening the project on another machine (or after clearing site data) keeps
-    the roster and the pattern instead of starting from defaults.
+    the roster and the pattern instead of starting from defaults. When a project's
+    record differs from the panel's own settings, a notice offers **Keep** or
+    **Use mine**, and **Reset settings** restores every default (assignments are
+    kept). The record is written only when an edit is committed, and only if the
+    payload changed, so typing in a field does not dirty the project.
 11. **Safe names, honest support** — a character name that Premiere cannot use
     (illegal characters, a trailing dot, a Windows device name, over 64
     characters) is rejected before it becomes a bin, and a build is blocked
     until imported bad names are fixed. **Diagnostics** copies the versions,
     source, settings and recent log to the clipboard for a bug report, and a
     panel/hostscript version mismatch (a half-updated install) is called out at
-    boot instead of failing later.
+    boot instead of failing later. **Records** lists the bookkeeping markers
+    (`SPB manifest`, `SPB markers`, `SPB settings`) on every sequence and can drop
+    the panel's records from the scanned sequence in one confirmed action without
+    touching the `Char:` markers or the timeline.
 
 ## Repository layout
 
@@ -99,7 +109,7 @@ extension/                       the panel (this is what you install)
   js/bridge.js                   promise layer over ExtendScript
   js/panel.js                    controller: scan/assign/build/import/export
   jsx/hostscript.jsx             ExtendScript host: scan, plan, bins, sequences, inserts
-  uxp/manifest.json              UXP plugin manifest (Premiere 25.2+)
+  uxp/manifest.json              UXP plugin manifest (Premiere 25.2+; not in the release ZIP)
   uxp/host-uxp.js                UXP adapter skeleton (unverified — see its header)
   uxp/README.md                  port notes + API mapping
 docs/
@@ -111,7 +121,7 @@ docs/
 package.json                     npm scripts + jsdom (dev only; the panel has no runtime deps)
 tools/
   install-cep.sh                 link/copy the panel into the CEP extensions folder
-  package.sh                     builds dist/com.scenepack.builder-<version>.zip (no .debug)
+  package.sh                     builds dist/com.scenepack.builder-<version>.zip (no .debug, no uxp/)
   check.sh                       syntax + version + unit checks for the repo
   test-jsx.js                    runs hostscript.jsx against a stubbed Premiere DOM
   test-panel.js                  boots index.html in jsdom and drives the panel
@@ -130,7 +140,7 @@ bash tools/check.sh               # syntax, versions, wiring, host logic, timeco
 bash tools/package.sh             # optional: dist/com.scenepack.builder-<version>.zip to copy elsewhere
 ```
 
-Tagged releases (`v1.4.0` and later) attach that ZIP to the GitHub release, so a
+Tagged releases (`v1.5.0` and later) attach that ZIP to the GitHub release, so a
 machine without the repo only needs to unzip it into the CEP extensions folder.
 
 Then: enable `PlayerDebugMode`, restart Premiere Pro, **Window ▸ Extensions ▸
@@ -139,7 +149,7 @@ Character Scenepack Builder**. Full steps:
 
 ## Verified vs. not verified
 
-- Verified in this repo (`tools/check.sh`): **151 host assertions + 55 panel
+- Verified in this repo (`tools/check.sh`): **162 host assertions + 67 panel
   assertions + 12 timecode checks**, jsdom booting the real `index.html`. Every
   panel file parses and every version field agrees.
   The ExtendScript host runs against a stubbed Premiere DOM — JSON shim
@@ -156,7 +166,10 @@ Character Scenepack Builder**. Full steps:
   record (write/read after a host reload, size refusal, prefix isolation) and the
   plan preview (rows, insert times, nothing created, compared against
   `tools/fixtures/plan-preview.json`; regenerate with `UPDATE_FIXTURES=1 node
-  tools/test-jsx.js`), the self-test's full
+  tools/test-jsx.js`), the plan preflight (existing sequence and clip counts,
+  skipped cuts with reasons, case-only bin collisions), host-side name
+  validation, the records inventory and its scoped cleanup, the marker-comment
+  size probe, the self-test's full
   create → verify → delete cycle, session persistence and the `ok/error`
   protocol. The panel suite covers boot/settings, scan and cut table, keyboard
   labelling, review queue, Timeline selection, playhead sync, marker undo,

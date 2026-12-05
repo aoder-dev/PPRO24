@@ -16,6 +16,8 @@ const path = require('path');
 const { JSDOM } = require('jsdom');
 
 const ROOT = path.resolve(__dirname, '..');
+// Read the version instead of hard-coding it: a bump must not break the tests.
+const VERSION = require(path.join(ROOT, 'package.json')).version;
 const SETTINGS_KEY = 'scenepack.builder.settings.v1';
 const TPS = 254016000000;
 const FPS = 24;
@@ -69,7 +71,7 @@ function scanPayload() {
 }
 
 function defaultEval(script) {
-  if (script.indexOf('$._scenepack.version') >= 0) { return '1.4.0'; }
+  if (script.indexOf('$._scenepack.version') >= 0) { return VERSION; }
   const match = /invoke\("([^"]+)"/.exec(script);
   if (!match) { return 'undefined'; }
   const command = match[1];
@@ -92,7 +94,7 @@ function defaultEval(script) {
       ]
     };
   }
-  else if (command === 'ping') { data = { version: '1.4.0', projectOpen: true }; }
+  else if (command === 'ping') { data = { version: VERSION, projectOpen: true }; }
   return JSON.stringify({ ok: true, data: data });
 }
 
@@ -194,7 +196,7 @@ async function main() {
     await ok('boots, connects to the host and lists sequences', () => {
       const options = Array.from(d.querySelectorAll('#seqSelect option'), (o) => o.value);
       if (options.indexOf('src') < 0) { throw new Error('sequence select was not populated: ' + options.join(', ')); }
-      if (d.getElementById('hostBadge').textContent.indexOf('1.4.0') < 0) {
+      if (d.getElementById('hostBadge').textContent.indexOf(VERSION) < 0) {
         throw new Error('host badge did not report the host version: ' + d.getElementById('hostBadge').textContent);
       }
     });
@@ -986,7 +988,7 @@ async function main() {
     await ok('warns when the panel and hostscript versions differ', () => {
       const notice = d.getElementById('skewWarning');
       if (notice.hidden) { throw new Error('the skew banner stayed hidden'); }
-      if (notice.textContent.indexOf('1.3.4') < 0 || notice.textContent.indexOf('v1.4.0') < 0) {
+      if (notice.textContent.indexOf('1.3.4') < 0 || notice.textContent.indexOf('v' + VERSION) < 0) {
         throw new Error('the banner does not name both versions: ' + notice.textContent);
       }
       const log = d.getElementById('logBody').textContent;
@@ -1082,7 +1084,7 @@ async function main() {
     await ok('falls back to the activity log when there is no clipboard', () => {
       const text = d.getElementById('logBody').textContent;
       if (text.indexOf('clipboard is not available') < 0) { throw new Error('no fallback message: ' + text); }
-      if (text.indexOf('panel: v1.4.0') < 0) { throw new Error('the report is missing the panel version: ' + text); }
+      if (text.indexOf('panel: v' + VERSION) < 0) { throw new Error('the report is missing the panel version: ' + text); }
     });
     app.window.close();
   }
@@ -1232,6 +1234,287 @@ async function main() {
       }
       if (app.calls.filter((s) => commandOf(s) === 'buildCharacter').length !== 0) {
         throw new Error('a build ran against the previous sequence\u2019s cuts');
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nCommitted settings writes');
+  {
+    const app = await boot();
+    const d = app.document;
+    const writes = () => app.calls.filter((s) => commandOf(s) === 'writeSettings');
+    typeInto(d, 'namePattern', '{character}_{date}');
+    await sleep(app.window, 700);
+    await ok('typing alone does not write settings into the project', () => {
+      if (writes().length) { throw new Error('a keystroke wrote to the project: ' + writes()[0]); }
+      if (d.getElementById('patternPreview').textContent.indexOf('Lilith_') < 0) {
+        throw new Error('the preview did not follow the typing: ' + d.getElementById('patternPreview').textContent);
+      }
+    });
+
+    d.getElementById('namePattern').dispatchEvent(new app.window.Event('change', { bubbles: true }));
+    await sleep(app.window, 700);
+    await ok('committing the field writes the settings once, for the scanned sequence', () => {
+      if (writes().length !== 1) { throw new Error('expected 1 write, got ' + writes().length); }
+      if (writes()[0].indexOf('_{date}') < 0) { throw new Error('the write did not carry the new value: ' + writes()[0]); }
+      if (writes()[0].indexOf('src') < 0) { throw new Error('the write did not target the scanned sequence'); }
+    });
+
+    d.getElementById('namePattern').dispatchEvent(new app.window.Event('change', { bubbles: true }));
+    await sleep(app.window, 700);
+    await ok('an unchanged payload is not written again', () => {
+      if (writes().length !== 1) { throw new Error('the same settings were written ' + writes().length + ' times'); }
+    });
+
+    // An edit just before a switch belongs to the sequence it was made on.
+    typeInto(d, 'rootBinName', 'Moved Bin');
+    d.getElementById('rootBinName').dispatchEvent(new app.window.Event('change', { bubbles: true }));
+    const select = d.getElementById('seqSelect');
+    select.value = 'other';
+    select.dispatchEvent(new app.window.Event('change', { bubbles: true }));
+    await settle(app.window, 4);
+    await sleep(app.window, 700);
+    await ok('a write that lands after a switch still goes to the sequence it was edited on', () => {
+      const last = writes()[writes().length - 1];
+      if (writes().length !== 2) { throw new Error('expected a second write, got ' + writes().length); }
+      if (last.indexOf('Moved Bin') < 0) { throw new Error('the switched write lost the value'); }
+      if (last.indexOf('src') < 0) { throw new Error('the write went to the new sequence: ' + last); }
+    });
+    app.window.close();
+  }
+
+  console.log('\nSettings stored on the project');
+  {
+    const app = await boot({
+      onEval: (script) => (commandOf(script) === 'readSettings'
+        ? JSON.stringify({
+          ok: true,
+          data: {
+            sequenceId: 'src', sequenceName: 'STEPS_SDR', savedAt: '2026-11-01T10:00:00.000Z',
+            settings: { namePattern: '{character}_{date}', characters: ['Lilith'] }
+          }
+        })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    await settle(app.window, 8);
+    await ok('offers to keep the project settings or go back to the local ones', () => {
+      const notice = d.getElementById('settingsNotice');
+      if (notice.hidden) { throw new Error('no notice was shown after the project settings were applied'); }
+      if (notice.textContent.indexOf('STEPS_SDR') < 0) {
+        throw new Error('the notice does not say which sequence it came from: ' + notice.textContent);
+      }
+      if (d.getElementById('namePattern').value !== '{character}_{date}') {
+        throw new Error('the project settings were not applied');
+      }
+    });
+
+    await ok('"Use mine" restores the local settings and hides the notice', async () => {
+      d.getElementById('btnUseMySettings').click();
+      await settle(app.window, 8);
+      // The record is rewritten on the usual debounce.
+      await sleep(app.window, 700);
+      if (!d.getElementById('settingsNotice').hidden) { throw new Error('the notice stayed on screen'); }
+      if (d.getElementById('namePattern').value !== '{character}') {
+        throw new Error('the local settings were not restored: ' + d.getElementById('namePattern').value);
+      }
+      const chips = Array.from(d.querySelectorAll('#charRoster .chip'), (c) => c.textContent);
+      if (chips.some((t) => t.indexOf('Lilith') >= 0)) {
+        throw new Error('the project roster was kept after switching to the local settings');
+      }
+      const writes = app.calls.filter((s) => commandOf(s) === 'writeSettings');
+      if (!writes.length) { throw new Error('the sequence record was not replaced'); }
+      if (writes[writes.length - 1].indexOf('_{date}') >= 0) {
+        throw new Error('the old project settings were written back');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      onEval: (script) => (commandOf(script) === 'readSettings'
+        ? JSON.stringify({
+          ok: true,
+          data: {
+            sequenceId: 'src', sequenceName: 'STEPS_SDR', savedAt: '2026-11-01T10:00:00.000Z',
+            settings: { namePattern: '{character}_{date}', characters: ['Lilith'] }
+          }
+        })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    await settle(app.window, 8);
+    await ok('"Keep" leaves the project settings in place', () => {
+      d.getElementById('btnKeepProjectSettings').click();
+      if (!d.getElementById('settingsNotice').hidden) { throw new Error('the notice stayed on screen'); }
+      if (d.getElementById('namePattern').value !== '{character}_{date}') {
+        throw new Error('keeping the project settings changed them');
+      }
+      if (d.getElementById('logBody').textContent.indexOf('Keeping the settings stored on the sequence') < 0) {
+        throw new Error('the choice was not reported');
+      }
+    });
+    await ok('the reset button returns every setting and the roster to defaults', async () => {
+      d.getElementById('btnResetSettings').click();
+      await settle(app.window, 8);
+      await sleep(app.window, 700);
+      if (d.getElementById('namePattern').value !== '{character}') {
+        throw new Error('the naming pattern was not reset: ' + d.getElementById('namePattern').value);
+      }
+      if (d.getElementById('rootBinName').value !== 'Character Scenepacks') {
+        throw new Error('the bin name was not reset: ' + d.getElementById('rootBinName').value);
+      }
+      const chips = Array.from(d.querySelectorAll('#charRoster .chip'), (c) => c.textContent);
+      if (chips.length !== 1 || chips[0].indexOf('No characters yet') < 0) {
+        throw new Error('the roster was not cleared: ' + chips.join(' | '));
+      }
+      if (d.getElementById('logBody').textContent.indexOf('reset to defaults') < 0) {
+        throw new Error('the reset was not reported');
+      }
+    });
+    app.window.close();
+  }
+
+  console.log('\nPlan preflight');
+  {
+    const app = await boot({
+      files: true,
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => (commandOf(script) === 'previewPlan'
+        ? JSON.stringify({
+          ok: true,
+          data: {
+            sequence: { name: 'STEPS_SDR', fps: FPS },
+            characters: [{
+              character: 'Lilith', sequenceName: 'Lilith', binPath: 'Character Scenepacks / Lilith',
+              clipCount: 1, skippedCount: 1, durationTicks: f(17), failed: 1, failures: [], warnings: [],
+              exists: true, existingClips: 5, unchanged: false, binNameCollisions: ['lilith'],
+              cuts: [{
+                index: 1, clipName: 'STEPS', startTc: '00:00:00:00', endTc: '00:00:00:17',
+                insertTc: '00:00:00:00', inFrame: 3, outFrame: 20, durationTicks: f(17)
+              }],
+              skipped: [{
+                index: 2, clipName: 'GONE', startTc: '00:00:01:00',
+                reason: 'Source media "GONE.mov" is not in the project.'
+              }]
+            }],
+            totalCuts: 1, totalSkipped: 1, totalDurationTicks: f(17),
+            willClear: 1, clearClips: 5
+          }
+        })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    const writes = [];
+    app.window.cep.fs.writeFile = (path, text) => { writes.push({ path: path, text: text }); return { err: 0 }; };
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+    d.getElementById('btnPlanCsv').click();
+    await settle(app.window, 10);
+    await ok('the plan warns about the sequence it would empty and what it would replace', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('would empty 1 existing sequence(s) holding 5 clip(s)') < 0) {
+        throw new Error('the destructive reuse was not warned about: ' + text);
+      }
+      if (text.indexOf('would replace "Lilith" (5 clip(s))') < 0) {
+        throw new Error('the replaced sequence was not named');
+      }
+      if (text.indexOf('differs only in case') < 0) { throw new Error('the bin collision was not reported'); }
+      if (text.indexOf('1 skipped') < 0) { throw new Error('the skipped count is missing'); }
+    });
+    await ok('the CSV carries skipped cuts as rows with a reason', () => {
+      if (!writes.length) { throw new Error('no CSV was written'); }
+      const text = writes[0].text;
+      if (text.indexOf('status') < 0 || text.indexOf('reason') < 0) {
+        throw new Error('the CSV has no status/reason columns: ' + text);
+      }
+      if (text.indexOf(',skipped,2,GONE') < 0) { throw new Error('the skipped cut is missing: ' + text); }
+      if (text.indexOf('not in the project') < 0) { throw new Error('the skip reason is missing from the CSV'); }
+      if (text.indexOf(',insert,1,') < 0) { throw new Error('the inserted cut is missing: ' + text); }
+    });
+    app.window.close();
+  }
+
+  console.log('\nRecords and marker timing');
+  {
+    const app = await boot({
+      onEval: (script) => {
+        const cmd = commandOf(script);
+        if (cmd === 'projectRecords') {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              sequences: [
+                { sequenceId: 'src', name: 'STEPS_SDR', hasManifest: true, hasMarkerMemory: true, hasSettings: true, recordsBytes: 1200, error: '' },
+                { sequenceId: 'other', name: 'Other', hasManifest: false, hasMarkerMemory: false, hasSettings: false, recordsBytes: 0, error: '' }
+              ],
+              sequenceCount: 2, withRecords: 1, totalBytes: 1200
+            }
+          });
+        }
+        if (cmd === 'clearRecords') {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              sequenceId: 'src', scope: 'panel', removed: ['SPB markers', 'SPB settings'],
+              remaining: { hasManifest: true, hasMarkerMemory: false, hasSettings: false }
+            }
+          });
+        }
+        return defaultEval(script);
+      }
+    });
+    const d = app.document;
+    d.getElementById('btnRecords').click();
+    await settle(app.window, 10);
+    await ok('lists the project records and clears the scanned sequence\u2019s panel data', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('1 of 2 sequence(s) carry panel data') < 0) {
+        throw new Error('the inventory was not reported: ' + text);
+      }
+      if (text.indexOf('STEPS_SDR: manifest, marker history, settings') < 0) {
+        throw new Error('the per-sequence inventory is missing');
+      }
+      if (text.indexOf('Removed SPB markers, SPB settings from "STEPS_SDR"') < 0) {
+        throw new Error('the cleanup was not reported: ' + text);
+      }
+      const clears = app.calls.filter((s) => commandOf(s) === 'clearRecords');
+      if (clears.length !== 1) { throw new Error('expected one cleanup call, got ' + clears.length); }
+      if (clears[0].indexOf('panel') < 0) { throw new Error('the cleanup did not use the panel scope'); }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => (commandOf(script) === 'writeMarkers'
+        ? JSON.stringify({
+          ok: true,
+          data: {
+            sequenceId: 'src', sequenceName: 'STEPS_SDR',
+            written: 1, updated: 0, unchanged: 0, cleared: 0, unlabelled: 0, totalMarkers: 1,
+            kept: 0, failures: [], conflicts: [],
+            snapshot: [], previous: [], memorySaved: true, durationMs: 2500
+          }
+        })
+        : defaultEval(script))
+    });
+    const d = app.document;
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    press(app.window, d.body, 'ArrowDown');
+    press(app.window, d.body, '1');
+    d.getElementById('btnWriteMarkers').click();
+    await settle(app.window, 10);
+    await ok('reports how long the marker write blocked the panel', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('The write took 2.5s') < 0) {
+        throw new Error('the slow marker write was not reported: ' + text);
       }
     });
     app.window.close();

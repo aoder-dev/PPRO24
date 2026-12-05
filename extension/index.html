@@ -15,11 +15,19 @@
       <span class="sub" id="hostBadge">Premiere Pro —</span>
     </div>
     <button class="btn ghost sm" id="btnDiagnostics" title="Copy the versions, source, settings and recent log to the clipboard for a bug report">Diagnostics</button>
+    <button class="btn ghost sm" id="btnRecords" title="List the marker records this panel stored on the project's sequences">Records</button>
     <button class="btn ghost sm" id="btnSelfTest" title="Create a throwaway bin and sequence, check the Premiere calls this panel needs, then delete them">Self-test</button>
     <button class="btn ghost sm" id="btnReloadHost" title="Re-evaluate hostscript.jsx">&#8635;</button>
   </header>
 
   <p class="notice" id="skewWarning" hidden></p>
+  <div class="notice settings-notice" id="settingsNotice" hidden>
+    <span id="settingsNoticeText"></span>
+    <span class="notice-actions">
+      <button class="btn xs ghost" id="btnKeepProjectSettings" title="Keep the settings and roster stored on this sequence">Keep</button>
+      <button class="btn xs ghost" id="btnUseMySettings" title="Go back to this panel's own settings and overwrite the sequence record">Use mine</button>
+    </span>
+  </div>
 
   <main class="app-body">
 
@@ -159,6 +167,10 @@
       </div>
       <p class="meta-line">Tokens: <code>{character}</code> <code>{source}</code> <code>{date}</code> <code>{time}</code> <code>{index}</code></p>
       <p class="meta-line" id="patternPreview"></p>
+      <div class="row tight">
+        <p class="meta-line grow">Settings and roster are stored on this sequence, so they travel with the project.</p>
+        <button class="btn xs ghost" id="btnResetSettings" title="Restore every setting and the roster to their defaults; assignments on the cuts are kept">Reset settings</button>
+      </div>
 
       <div class="roster-wrap">
         <div class="row tight">

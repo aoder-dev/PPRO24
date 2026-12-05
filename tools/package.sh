@@ -10,6 +10,9 @@
 # Deliberately excluded:
 #   · extension/.debug   — the Chrome DevTools port file. Shipping it would
 #                          open a debugging port on every user's machine.
+#   · extension/uxp/     — the UXP (Premiere 25.x+) adapter skeleton is
+#                          unverified and is not part of a CEP install; shipping
+#                          it only invites someone to load a half-finished port.
 #   · OS junk            — .DS_Store, Thumbs.db, desktop.ini.
 #
 # Output: dist/com.scenepack.builder-<version>.zip (dist/ is build output and
@@ -52,7 +55,7 @@ trap cleanup EXIT
 mkdir -p "$STAGE/$BUNDLE"
 while IFS= read -r entry; do
   cp -R "$entry" "$STAGE/$BUNDLE/"
-done < <(find "$EXT" -mindepth 1 -maxdepth 1 ! -name '.debug' -print)
+done < <(find "$EXT" -mindepth 1 -maxdepth 1 ! -name '.debug' ! -name 'uxp' -print)
 
 # OS junk can appear anywhere in a working tree, not only at the top level.
 find "$STAGE" \( -name '.DS_Store' -o -name 'Thumbs.db' -o -name 'desktop.ini' \) -type f -delete
@@ -90,12 +93,18 @@ if [ ! -s "$ZIP" ]; then
   exit 1
 fi
 
-# Guard the one exclusion that matters: a shipped .debug file would open a
-# DevTools port for anyone who installs the panel.
+# Guard the exclusions that matter: a shipped .debug file would open a
+# DevTools port for anyone who installs the panel, and the uxp/ skeleton is not
+# a working adapter yet.
 if command -v unzip >/dev/null 2>&1; then
   if unzip -Z1 "$ZIP" | grep -qx "$BUNDLE/.debug"; then
     rm -f "$ZIP"
     printf 'package: refusing to ship .debug (the DevTools port file).\n' >&2
+    exit 1
+  fi
+  if unzip -Z1 "$ZIP" | grep -q "$BUNDLE/uxp/"; then
+    rm -f "$ZIP"
+    printf 'package: refusing to ship the unverified uxp/ skeleton.\n' >&2
     exit 1
   fi
 fi

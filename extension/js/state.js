@@ -5,7 +5,7 @@
 (function (global) {
   'use strict';
 
-  var VERSION = '1.4.0';
+  var VERSION = '1.5.0';
   var STORAGE_KEY = 'scenepack.builder.settings.v1';
   var SESSION_KEY = 'scenepack.builder.session.v1';
   var ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\u0000-\u001f]/g;

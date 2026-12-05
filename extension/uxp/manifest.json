@@ -2,7 +2,7 @@
   "manifestVersion": 5,
   "id": "com.scenepack.builder.uxp",
   "name": "Character Scenepack Builder",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "main": "index.html",
   "host": [
     {
@@ -17,10 +17,22 @@
       "label": {
         "default": "Character Scenepacks"
       },
-      "minimumSize": { "width": 380, "height": 480 },
-      "maximumSize": { "width": 1200, "height": 2000 },
-      "preferredDockedSize": { "width": 470, "height": 760 },
-      "preferredFloatingSize": { "width": 470, "height": 760 }
+      "minimumSize": {
+        "width": 380,
+        "height": 480
+      },
+      "maximumSize": {
+        "width": 1200,
+        "height": 2000
+      },
+      "preferredDockedSize": {
+        "width": 470,
+        "height": 760
+      },
+      "preferredFloatingSize": {
+        "width": 470,
+        "height": 760
+      }
     }
   ],
   "requiredPermissions": {}

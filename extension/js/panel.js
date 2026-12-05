@@ -90,7 +90,8 @@
     'btnImport', 'btnExportJson', 'btnExportCsv', 'btnSelectAll', 'btnSelectNone', 'btnInvert',
     'btnWriteMarkers', 'btnClearMarkers', 'btnSelfTest', 'btnUndo', 'btnRedo',
     'btnAssignSelection', 'btnReviewPrev', 'btnReviewNext', 'btnUndoMarkers', 'btnExportXml',
-    'btnPlanCsv', 'btnDiagnostics', 'btnForgetMarkers'];
+    'btnPlanCsv', 'btnDiagnostics', 'btnForgetMarkers', 'btnRecords', 'btnResetSettings',
+    'btnKeepProjectSettings', 'btnUseMySettings'];
 
   function setBusy(busy) {
     state.busy = busy;
@@ -208,6 +209,12 @@
   var settingsPendingFor = '';
   var settingsLoadedFor = '';
   var settingsWriteWarned = false;
+  // What the sequence already holds, so an unchanged payload is not written
+  // into the project again (every write is a project mutation).
+  var lastSettingsJson = '';
+  var lastSettingsSequenceId = '';
+  // The browser's settings from before a project's record was applied.
+  var localSettingsBeforeProject = null;
 
   function currentSettingsSnapshot() {
     return {
@@ -227,6 +234,10 @@
       markerPrefix: settings.markerPrefix,
       characters: (settings.characters || []).slice()
     };
+  }
+
+  function settingsJson(snapshot) {
+    return JSON.stringify(snapshot || currentSettingsSnapshot());
   }
 
   function saveSettings() {
@@ -254,14 +265,25 @@
       }, 800);
       return Promise.resolve(null);
     }
+    var payload = currentSettingsSnapshot();
+    var json = settingsJson(payload);
+    if (sequenceId === lastSettingsSequenceId && json === lastSettingsJson) {
+      // Nothing changed since the sequence's copy was read: do not touch the
+      // project again.
+      return Promise.resolve({ saved: true, skipped: true });
+    }
     return host.call('writeSettings', {
       sequenceId: sequenceId,
-      settings: currentSettingsSnapshot()
+      settings: payload
     }).then(function (res) {
       if (res && res.saved === false && !settingsWriteWarned) {
         settingsWriteWarned = true;
         log('Settings could not be stored on the sequence (' + (res.reason || 'refused') +
           '); they stay in this panel only.', 'warn');
+      }
+      if (res && res.saved !== false) {
+        lastSettingsJson = json;
+        lastSettingsSequenceId = sequenceId;
       }
       return res;
     }).catch(function (err) {
@@ -279,19 +301,77 @@
     return host.call('readSettings', { sequenceId: sequenceId }).then(function (res) {
       var stored = res && res.settings;
       if (!stored) { return null; }
+      var before = settings;
       settings = S.mergeSettings(settings, stored);
       settings.sourceSequenceId = sequenceId;
       S.save(settings);
+      lastSettingsJson = settingsJson(settings);
+      lastSettingsSequenceId = sequenceId;
       syncInputs();
       renderAll();
       log('Applied the settings and roster stored on this sequence' +
         (res.savedAt ? ' (' + String(res.savedAt).slice(0, 10) + ')' : '') + '.', 'ok');
+      // Let the user get back to their own defaults instead of having the
+      // project silently win.
+      if (settingsJson(before) !== settingsJson(settings)) {
+        localSettingsBeforeProject = before;
+        showSettingsNotice(res.sequenceName || sequenceId);
+      }
       return stored;
     }).catch(function () {
       // Let a later render retry: the bridge may have been busy.
       if (settingsLoadedFor === sequenceId) { settingsLoadedFor = ''; }
       return null;
     });
+  }
+
+  function showSettingsNotice(sequenceName) {
+    var notice = $('settingsNotice');
+    if (!notice) { return; }
+    $('settingsNoticeText').textContent = 'Using the settings and roster stored on "' + sequenceName + '".';
+    notice.hidden = false;
+  }
+
+  function hideSettingsNotice() {
+    var notice = $('settingsNotice');
+    if (!notice) { return; }
+    notice.hidden = true;
+    $('settingsNoticeText').textContent = '';
+  }
+
+  function keepProjectSettings() {
+    localSettingsBeforeProject = null;
+    hideSettingsNotice();
+    log('Keeping the settings stored on the sequence.', '');
+  }
+
+  function useLocalSettings() {
+    if (!localSettingsBeforeProject) { return; }
+    settings = localSettingsBeforeProject;
+    localSettingsBeforeProject = null;
+    hideSettingsNotice();
+    syncInputs();
+    saveSettings();
+    renderAll();
+    log('Switched back to this panel\u2019s own settings; the sequence record will be replaced.', 'ok');
+  }
+
+  function resetSettings() {
+    var go = typeof window.confirm === 'function'
+      ? window.confirm('Reset every setting and the character roster to their defaults?\n\n' +
+        'Assignments on the cuts are kept; the defaults are saved to this sequence.')
+      : false;
+    if (!go) { return; }
+    var sourceSequenceId = settings.sourceSequenceId;
+    settings = S.defaults();
+    settings.sourceSequenceId = sourceSequenceId || '';
+    localSettingsBeforeProject = null;
+    hideSettingsNotice();
+    syncInputs();
+    saveSettings();
+    renderAll();
+    log('All settings and the roster were reset to defaults.', 'warn');
+    setStatus('Defaults restored', 'ok');
   }
 
   /* ── sequences ───────────────────────────────────────────────────────── */
@@ -1420,6 +1500,10 @@
         log((c.ok ? '  \u2713 ' : '  \u2717 ') + c.name + (c.detail ? ' \u2014 ' + c.detail : ''), c.ok ? '' : 'err');
       });
       (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
+      if (res.markerCommentChars !== undefined) {
+        log('Marker comments kept ' + res.markerCommentChars + ' characters on this build; ' +
+          'the settings and history records need 16000.', res.markerCommentChars < 16000 ? 'warn' : 'ok');
+      }
       setStatus(res.allPassed ? 'Self-test passed' : res.failed + ' self-test check(s) failed',
         res.allPassed ? 'ok' : 'err');
       setProgress(1, '');
@@ -1496,6 +1580,64 @@
     log('The clipboard is not available here; the diagnostics follow.', 'warn');
     log(text, '');
     setStatus('Diagnostics written to the log', 'warn');
+  }
+
+  /* ── project records ─────────────────────────────────────────────────── */
+  /*
+   * Three bookkeeping markers can sit on a sequence (build manifest, marker
+   * history, settings). This lists them across the project and offers to drop
+   * them from the scanned sequence, so invisible state stays auditable.
+   */
+  function projectRecords() {
+    if (!state.sequences.length) { log('No sequences to inspect.', 'warn'); return; }
+    setBusy(true);
+    setStatus('Reading project records\u2026');
+    host.call('projectRecords', {}).then(function (res) {
+      log('Project records: ' + res.withRecords + ' of ' + res.sequenceCount +
+        ' sequence(s) carry panel data (' + (res.totalBytes / 1024).toFixed(1) + ' KB).',
+        res.withRecords ? 'ok' : '');
+      res.sequences.forEach(function (row) {
+        if (!row.hasManifest && !row.hasMarkerMemory && !row.hasSettings) { return; }
+        var bits = [];
+        if (row.hasManifest) { bits.push('manifest'); }
+        if (row.hasMarkerMemory) { bits.push('marker history'); }
+        if (row.hasSettings) { bits.push('settings'); }
+        log('  ' + row.name + ': ' + bits.join(', ') + ' \u00b7 ' + row.recordsBytes + ' B' +
+          (row.error ? ' \u00b7 ' + row.error : ''), row.error ? 'warn' : '');
+      });
+
+      var sequenceId = $('seqSelect').value;
+      var row = null;
+      if (sequenceId) {
+        res.sequences.forEach(function (r) { if (r.sequenceId === sequenceId) { row = r; } });
+      }
+      if (!row || (!row.hasManifest && !row.hasMarkerMemory && !row.hasSettings)) {
+        setBusy(false);
+        setStatus('Records listed', 'ok');
+        return;
+      }
+      var go = typeof window.confirm === 'function'
+        ? window.confirm('Delete the stored settings and marker history for "' + row.name + '"?\n\n' +
+          'The markers on the timeline and the build manifest are not touched.')
+        : false;
+      if (!go) {
+        setBusy(false);
+        setStatus('Records listed', 'ok');
+        return;
+      }
+      return host.call('clearRecords', { sequenceId: sequenceId, scope: 'panel' }).then(function (cleared) {
+        setCachedMarkerMemory(sequenceId, $('markerPrefix').value, null);
+        lastSettingsJson = '';
+        lastSettingsSequenceId = '';
+        log('Removed ' + (cleared.removed.length ? cleared.removed.join(', ') : 'nothing') +
+          ' from "' + row.name + '".', 'ok');
+        setStatus('Records cleared', 'ok');
+        updateMarkerUndoButton();
+      });
+    }).catch(function (err) {
+      log(err.message, 'err');
+      setStatus('Could not read the project records', 'err');
+    }).then(function () { setBusy(false); });
   }
 
   /* ── marker write-back ───────────────────────────────────────────────── */
@@ -1598,6 +1740,10 @@
         ' updated, ' + res.unchanged + ' already current, ' + res.cleared + ' cleared, ' +
         (res.unlabelled || 0) + ' unlabelled · ' + res.totalMarkers + ' marker(s) on the sequence.',
         res.failures.length ? 'warn' : 'ok');
+      if (res.durationMs > 1000) {
+        log('  The write took ' + (res.durationMs / 1000).toFixed(1) +
+          's; Premiere blocks the panel for the whole call.', res.durationMs > 5000 ? 'warn' : '');
+      }
       if (res.kept) {
         log('  ' + res.kept + ' marker(s) were edited by hand since the last write and were left alone.', 'warn');
       }
@@ -1831,20 +1977,31 @@
    * positions in the file are the ones the build would really use.
    */
   function planCsv(res) {
-    var lines = ['character,sequence_name,bin,index,clip_name,start_tc,end_tc,insert_tc,in_frame,out_frame,duration_frames'];
+    var lines = ['character,sequence_name,bin,status,index,clip_name,start_tc,end_tc,insert_tc,in_frame,out_frame,duration_frames,reason'];
     var frame = Math.max(1, TC.frameTicks(fps()));
     var rows = 0;
+    var skipped = 0;
     (res.characters || []).forEach(function (entry) {
       (entry.cuts || []).forEach(function (cut) {
         lines.push([
-          csvCell(entry.character), csvCell(entry.sequenceName), csvCell(entry.binPath),
+          csvCell(entry.character), csvCell(entry.sequenceName), csvCell(entry.binPath), 'insert',
           cut.index, csvCell(cut.clipName), cut.startTc, cut.endTc, cut.insertTc,
-          cut.inFrame, cut.outFrame, Math.round(cut.durationTicks / frame)
+          cut.inFrame, cut.outFrame, Math.round(cut.durationTicks / frame), ''
         ].join(','));
         rows++;
       });
+      // A dry run that silently omits the cuts it cannot insert looks complete
+      // when it is not, so skipped cuts are rows of their own.
+      (entry.skipped || []).forEach(function (cut) {
+        lines.push([
+          csvCell(entry.character), csvCell(entry.sequenceName), csvCell(entry.binPath), 'skipped',
+          cut.index, csvCell(cut.clipName), cut.startTc || '', '', '', '', '', '', csvCell(cut.reason)
+        ].join(','));
+        rows++;
+        skipped++;
+      });
     });
-    return { text: lines.join('\n'), rows: rows };
+    return { text: lines.join('\n'), rows: rows, skipped: skipped };
   }
 
   function exportPlan() {
@@ -1868,10 +2025,26 @@
         return;
       }
       saveText('scenepack-plan.csv', csv.text, 'csv');
-      log('Plan: ' + res.characters.length + ' character(s), ' + csv.rows + ' clip(s), ' +
+      log('Plan: ' + res.characters.length + ' character(s), ' + (csv.rows - csv.skipped) +
+        ' clip(s) to insert' + (csv.skipped ? ', ' + csv.skipped + ' skipped' : '') + ', ' +
         TC.humanDuration(res.totalDurationTicks) + ' of timeline. Nothing was created.', 'ok');
+      // The preflight part: what a build would replace, skip or collide with.
+      if (res.willClear) {
+        log('  Reuse & rebuild would empty ' + res.willClear + ' existing sequence(s) holding ' +
+          res.clearClips + ' clip(s).', 'warn');
+      }
       (res.characters || []).forEach(function (entry) {
-        (entry.failures || []).forEach(function (f) {
+        if (entry.exists && !entry.unchanged) {
+          log('  ' + entry.character + ': would replace "' + entry.sequenceName + '" (' +
+            entry.existingClips + ' clip(s)).', 'warn');
+        }
+        if (entry.unchanged) {
+          log('  ' + entry.character + ': unchanged since its last build; an incremental build would skip it.', '');
+        }
+        (entry.binNameCollisions || []).forEach(function (name) {
+          log('  ' + entry.character + ': bin "' + name + '" differs only in case from the target bin.', 'warn');
+        });
+        (entry.skipped || []).forEach(function (f) {
           log('  ' + entry.character + ' \u00b7 cut #' + f.index + ': ' + f.reason, 'err', f.index);
         });
       });
@@ -2170,12 +2343,12 @@
       }
     });
 
+    // Settings are committed on change/blur, not on every keystroke: each
+    // write touches the project's marker comments, which is not free.
     ['rootBinName', 'namePattern', 'perCharBin', 'existingPolicy', 'keepPreviousBuild',
       'incrementalRebuild', 'audioMode',
       'handlesEnabled', 'handleFrames', 'handlesSceneSafe', 'detectMode'].forEach(function (id) {
-      on($(id), (id === 'handlesEnabled' || id === 'perCharBin' || id === 'namePattern' ||
-        id === 'rootBinName' || id === 'handleFrames' || id === 'keepPreviousBuild' ||
-        id === 'incrementalRebuild') ? 'input' : 'change', function () {
+      on($(id), 'change', function () {
         if (id === 'handlesEnabled') {
           $('handleFrames').disabled = !$('handlesEnabled').checked;
           $('handlesSceneSafe').disabled = !$('handlesEnabled').checked;
@@ -2192,7 +2365,12 @@
       });
     });
 
-    on($('markerPrefix'), 'input', persist);
+    // Live preview while typing, without writing anything to the project.
+    ['rootBinName', 'namePattern', 'handleFrames'].forEach(function (id) {
+      on($(id), 'input', function () { renderPatternPreview(); });
+    });
+
+    on($('markerPrefix'), 'change', persist);
 
     on($('placementContiguous'), 'change', persist);
     on($('placementTimecode'), 'change', persist);
@@ -2228,6 +2406,10 @@
       loadMarkerMemory($('seqSelect').value, $('markerPrefix').value);
     });
     on($('seqSelect'), 'change', function () {
+      // The notice belongs to the sequence it named; offering to keep or replace
+      // that record on another sequence would act on the wrong one.
+      hideSettingsNotice();
+      localSettingsBeforeProject = null;
       if (state.source && state.source.sequenceId && state.source.sequenceId !== $('seqSelect').value) {
         resetScanState();
         setStatus('Sequence changed \u2014 scan it to load its cuts', '');
@@ -2236,6 +2418,10 @@
     });
     on($('btnForgetMarkers'), 'click', forgetMarkerMemory);
     on($('btnDiagnostics'), 'click', diagnostics);
+    on($('btnRecords'), 'click', projectRecords);
+    on($('btnResetSettings'), 'click', resetSettings);
+    on($('btnKeepProjectSettings'), 'click', keepProjectSettings);
+    on($('btnUseMySettings'), 'click', useLocalSettings);
     on($('btnPlanCsv'), 'click', exportPlan);
     on($('logBody'), 'click', function (ev) {
       var cut = ev.target && ev.target.getAttribute ? ev.target.getAttribute('data-cut') : null;

@@ -11,14 +11,14 @@ Nothing in this repo can prove how Premiere's DOM behaves — the test suite run
 2. Pick that sequence in **① Source** (or open it in the Timeline).
 3. Click **Self-test** in the header.
 
-The self-test runs 10 checks, creates a throwaway bin (`SPB Self Test <timestamp>`) plus a
+The self-test runs 12 checks, creates a throwaway bin (`SPB Self Test <timestamp>`) plus a
 sequence, exercises the calls the panel depends on, deletes both again and
 re-opens your sequence. **Nothing you own is modified.**
 
 The activity log prints one line per check. It should read:
 
 ```
-Self-test on Premiere 24.6.0: 10 passed, 0 failed.
+Self-test on Premiere 24.6.0: 12 passed, 0 failed.
   ✓ project is open — STEPS.prproj
   ✓ a Main (Cut) sequence is available — STEPS_SDR · 23.976 fps · V1
   ✓ that sequence has a clip to test with — STEPS.mov
@@ -27,6 +27,7 @@ Self-test on Premiere 24.6.0: 10 passed, 0 failed.
   ✓ the new sequence can be emptied (TrackItem.remove) — 1 clip(s) removed
   ✓ Main (Cut) settings can be applied (Sequence.setSettings) — resolution, PAR, fps and audio channels match
   ✓ a clip range can be inserted on V1 (overwriteClip) — V1 now holds 1 clip(s)
+  ✓ marker comments keep long text (record size probe) — marker comments kept 16000 characters (records need 16000)
   ✓ a sequence marker can be created, found and deleted — create, name, find and delete all work
   ✓ the self-test cleans up after itself — temporary bin and sequence removed
 ```
@@ -40,6 +41,7 @@ Self-test on Premiere 24.6.0: 10 passed, 0 failed.
 | `createNewSequenceFromClips` | Sequence creation | Falls back to `createNewSequence` (default settings), then warns |
 | insert on V1 (`overwriteClip`) | Nothing can be built | — the build fails with a clear error; report this one |
 | marker create/find/delete | Write-back / Clear markers | Write renames stale markers instead of deleting them |
+| record size probe | The `SPB settings`/`SPB markers` records may be truncated | The log states the real limit; report it. `SPB_SETTINGS_MAX_CHARS` in `hostscript.jsx` is the cap to lower |
 | cleanup | A leftover `SPB Self Test` bin | Delete it by hand — and please report whether `Project.deleteSequence()` or `ProjectItem.deleteBin()` refused |
 
 If **`a Main (Cut) sequence is available`** fails, the panel just has no sequence
@@ -113,7 +115,12 @@ selected; pick one and run it again.
     a build option, then check the Markers panel for one `SPB settings` marker at
     `00:00:00:00`. Close the panel, clear the browser storage for the extension if
     you can, reopen → the pattern and roster come back from the sequence. Open the
-    project on another machine and confirm the same.
+    project on another machine and confirm the same. A notice appears when the
+    project's record replaces different local settings: **Use mine** restores the
+    local ones (and rewrites the record), **Keep** leaves the project's in place.
+    **Reset settings** puts every field back to its default; the assigned cuts are
+    untouched. Typing in a field must not dirty the project — only leaving it or
+    toggling a control writes the record.
 17. **Name validation**: type `CON`, `Lilith/V2` or a 70-character name into the
     roster → each is refused with the reason and nothing is added. Import a CSV
     with `CON` → the log warns, and **Build** stops with the name listed before
@@ -122,6 +129,11 @@ selected; pick one and run it again.
     character being built, keeps what was finished, and says so.
 19. **Self-test** again after all of this → still 0 failed (proves nothing was left
     behind or corrupted).
+20. **Records**: press **Records** → the log lists only the sequences that carry
+    `SPB manifest` / `SPB markers` / `SPB settings`, with their sizes, and asks
+    before dropping the settings and marker history of the scanned sequence. After
+    confirming, the `SPB settings` and `SPB markers` markers are gone from that
+    sequence, the `Char:` markers and the `SPB manifest` record are still there.
 
 ## 3. Where to look when something is off
 
