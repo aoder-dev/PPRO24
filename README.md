@@ -11,6 +11,10 @@ STEPS_SDR (Main Cut)                   Character Scenepacks /
  ├─ V1 cut 3  ─┘                        └─ Priscilla / Priscilla
 ```
 
+**Download:** [v1.5.0](https://github.com/aoder-dev/PPRO24/releases/tag/v1.5.0) —
+`com.scenepack.builder-1.5.0.zip` (72 KB). Unzip it into the CEP extensions
+folder as `com.scenepack.builder`; there is nothing to build.
+
 ## Target host
 
 | | |
@@ -56,7 +60,8 @@ and a clearly-marked adapter skeleton for the 25.x+ port; see
    preserved and reported instead of overwritten. Both the undo snapshot and
    the names written last time live in an `SPB markers` marker on the sequence
    (JSON in its comments), so they survive a panel reload and a project opened
-   on another machine.
+   on another machine. A write also reports how long it took, so a very long
+   timeline reads as slow instead of "stuck".
 7. **Audit, then verify** — before anything is built the source track is checked
    for gaps, overlaps, duplicate media ranges, very short cuts, offline media,
    nested sequences and duration/media mismatches. After every build the new
@@ -180,8 +185,11 @@ Character Scenepack Builder**. Full steps:
   that creates a throwaway bin + sequence, exercises `setSettings`,
   `createNewSequenceFromClips`, `TrackItem.remove`, `overwriteClip` and marker
   create/delete on your install, deletes everything again and reports pass/fail
-  per call. See [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md). Each of those calls also
-  has a documented fallback, and the build reports any setting mismatch.
+  per call. It also measures the **marker-comment limit** of your build — how
+  many characters a marker actually keeps — so the `SPB` record and undo
+  snapshots are sized against a measured number rather than a guess. See
+  [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md). Each of those calls also has a
+  documented fallback, and the build reports any setting mismatch.
 
 ## Design decisions worth knowing
 
