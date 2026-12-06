@@ -98,6 +98,22 @@ jobs:
       - name: Package
         run: bash tools/package.sh
 
+      # The Windows runner is source in tools/testppro2024 and dist/ is ignored,
+      # so the release asset is the only place the executable exists. Built on
+      # the tag's commit, next to the ZIP it belongs to.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/testppro2024/go.mod
+          cache: false
+
+      - name: Build the Windows runner
+        run: |
+          set -euo pipefail
+          cd tools/testppro2024
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o ../../dist/testppro2024.exe .
+          ls -l ../../dist/testppro2024.exe
+
       # A signed ZXP is optional: the release ships exactly what packaging
       # produced, and the checksum block lists that same set.
       - name: Collect assets
@@ -105,19 +121,19 @@ jobs:
           set -euo pipefail
           test -s dist/SHA256SUMS.txt
           shopt -s nullglob
-          zxps=(dist/*.zxp)
-          if [ "${#zxps[@]}" -gt 0 ]; then
+          extras=(dist/*.zxp dist/*.exe)
+          if [ "${#extras[@]}" -gt 0 ]; then
             # Run inside dist/ so the sums file carries the bare file name, the
             # same shape package.sh writes for the ZIP (`sha256sum -c` in the
             # download folder must work).
             sums="$PWD/dist/SHA256SUMS.txt"
             (
               cd dist
-              for archive in *.zxp; do
+              for extra in *.zxp *.exe; do
                 if command -v sha256sum >/dev/null 2>&1; then
-                  sha256sum "$archive"
+                  sha256sum "$extra"
                 else
-                  shasum -a 256 "$archive"
+                  shasum -a 256 "$extra"
                 fi
               done
             ) >> "$sums"
@@ -157,7 +173,7 @@ jobs:
           fi
 
           shopt -s nullglob
-          assets=(dist/*.zip dist/*.zxp dist/SHA256SUMS.txt)
+          assets=(dist/*.zip dist/*.zxp dist/*.exe dist/SHA256SUMS.txt)
           gh release upload "$tag" "${assets[@]}" --clobber
 
           body_file="$RUNNER_TEMP/release-body.md"

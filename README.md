@@ -190,8 +190,10 @@ tools/
 ## Shipping the Windows diagnostics tool
 
 `testppro2024.exe` is a build artifact, not source: `dist/` is git-ignored and
-nothing under it is committed. It is attached to each release, built from the
-single reviewed file `tools/testppro2024/main.go` (Go standard library only):
+nothing under it is committed. The release workflow builds it from the single
+reviewed file `tools/testppro2024/main.go` (Go standard library only), next to
+the ZIP, and lists it in `SHA256SUMS.txt` and the release's checksum block. The
+same build by hand:
 
 ```bash
 cd tools/testppro2024
