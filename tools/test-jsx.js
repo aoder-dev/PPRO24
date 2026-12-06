@@ -2680,4 +2680,216 @@ console.log('\nBins for a batch build');
   });
 }
 
+/* ── 30. Character reference bins ───────────────────────────────────── */
+console.log('\nCharacter reference bins');
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+  const options = {
+    rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+    existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none'
+  };
+  const built = invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Lilith', cuts: cuts, options: options
+  });
+  assert.strictEqual(built.ok, true, built.error);
+  const root = project.rootItem._children.find((b) => b.name === 'Character Scenepacks');
+  assert.ok(root && root._children.some((b) => b.name === 'Lilith'), 'the build did not make the bin');
+
+  const renamed = invoke(ctx, 'renameCharacterBin', {
+    from: 'Lilith', to: 'Lilith Prime', options: options
+  });
+  ok('renames the character bin to the reference name', () => {
+    assert.strictEqual(renamed.ok, true, renamed.error);
+    assert.strictEqual(renamed.data.renamed, true, renamed.data.reason);
+    assert.strictEqual(renamed.data.verified, true);
+    assert.strictEqual(renamed.data.path, 'Character Scenepacks / Lilith Prime');
+    assert.strictEqual(renamed.data.sequenceCount, 1);
+    assert.deepStrictEqual(Array.from(root._children, (b) => b.name), ['Lilith Prime']);
+  });
+  ok('the sequences inside the renamed bin are untouched', () => {
+    assert.strictEqual(root._children[0]._children.length, 1);
+    assert.ok(project.sequences.some((s) => s.name === 'Lilith'));
+  });
+  ok('renaming to the same name changes nothing', () => {
+    const same = invoke(ctx, 'renameCharacterBin', {
+      from: 'Lilith Prime', to: 'Lilith Prime', options: options
+    });
+    assert.strictEqual(same.ok, true, same.error);
+    assert.strictEqual(same.data.renamed, false);
+    assert.match(same.data.reason, /already/);
+  });
+  ok('refuses to overwrite a bin whose name is taken', () => {
+    root.createBin('Cinderella');
+    const clash = invoke(ctx, 'renameCharacterBin', {
+      from: 'Lilith Prime', to: 'Cinderella', options: options
+    });
+    assert.strictEqual(clash.ok, true, clash.error);
+    assert.strictEqual(clash.data.conflict, true);
+    assert.strictEqual(clash.data.renamed, false);
+    assert.deepStrictEqual(Array.from(root._children, (b) => b.name), ['Lilith Prime', 'Cinderella']);
+  });
+  ok('reports a missing bin and creates nothing', () => {
+    const before = root._children.length;
+    const missing = invoke(ctx, 'renameCharacterBin', {
+      from: 'Priscilla', to: 'Priscilla Prime', options: options
+    });
+    assert.strictEqual(missing.ok, true, missing.error);
+    assert.strictEqual(missing.data.renamed, false);
+    assert.match(missing.data.reason, /no bin named/i);
+    assert.strictEqual(root._children.length, before);
+  });
+  ok('does nothing when per-character bins are off', () => {
+    const off = invoke(ctx, 'renameCharacterBin', {
+      from: 'Lilith Prime', to: 'Lilith', options: Object.assign({}, options, { perCharBin: false })
+    });
+    assert.strictEqual(off.data.renamed, false);
+    assert.match(off.data.reason, /per-character bins are off/i);
+  });
+  ok('refuses an unusable name before touching the project', () => {
+    const bad = invoke(ctx, 'renameCharacterBin', {
+      from: 'Lilith Prime', to: 'Lilith/V2', options: options
+    });
+    assert.strictEqual(bad.ok, false);
+    assert.match(bad.error, /cannot use in a bin name/);
+    assert.ok(root._children.some((b) => b.name === 'Lilith Prime'));
+  });
+  ok('reports a missing root bin instead of creating one', () => {
+    const empty = makeProject();
+    buildSourceSequence(empty);
+    const host2 = loadHost(empty);
+    const res = invoke(host2, 'renameCharacterBin', {
+      from: 'Lilith', to: 'Other', options: options
+    });
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.data.renamed, false);
+    assert.match(res.data.reason, /no "Character Scenepacks" bin/i);
+    assert.strictEqual(empty.rootItem._children.map((b) => b.name).indexOf('Character Scenepacks'), -1);
+  });
+  ok('renames the sequence a build made when it carries the old character name', () => {
+    const fresh = makeProject();
+    buildSourceSequence(fresh);
+    const host3 = loadHost(fresh);
+    const list = invoke(host3, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+    const builtFresh = invoke(host3, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Lilith', cuts: list, options: options
+    });
+    assert.strictEqual(builtFresh.ok, true, builtFresh.error);
+    const out = invoke(host3, 'renameCharacterBin', {
+      from: 'Lilith', to: 'Lilith Prime',
+      sequenceFrom: 'Lilith', sequenceTo: 'Lilith Prime', options: options
+    });
+    assert.strictEqual(out.data.renamed, true, out.data.reason);
+    assert.strictEqual(out.data.sequenceRenamed, true, out.data.reason);
+    const bin = fresh.rootItem._children.find((b) => b.name === 'Character Scenepacks')._children[0];
+    assert.deepStrictEqual(Array.from(bin._children, (c) => c.name), ['Lilith Prime']);
+    assert.ok(fresh.sequences.some((s) => s.name === 'Lilith Prime'));
+    assert.ok(!fresh.sequences.some((s) => s.name === 'Lilith'));
+  });
+  ok('leaves a sequence alone when its name does not match', () => {
+    const custom = makeProject();
+    buildSourceSequence(custom);
+    const host4 = loadHost(custom);
+    const list = invoke(host4, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+    invoke(host4, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Lilith', cuts: list, options: options
+    });
+    const out = invoke(host4, 'renameCharacterBin', {
+      from: 'Lilith', to: 'Lilith Prime',
+      sequenceFrom: 'Lilith Scenepack 2026', sequenceTo: 'Lilith Prime Scenepack 2026', options: options
+    });
+    assert.strictEqual(out.data.renamed, true, out.data.reason);
+    assert.strictEqual(out.data.sequenceRenamed, false);
+    assert.ok(custom.sequences.some((s) => s.name === 'Lilith'));
+  });
+
+  ok('the next build finds the renamed bin instead of creating a second one', () => {
+    const again = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Lilith Prime', cuts: cuts, options: options
+    });
+    assert.strictEqual(again.ok, true, again.error);
+    assert.strictEqual(root._children.filter((b) => b.name === 'Lilith Prime').length, 1);
+    assert.strictEqual(root._children.filter((b) => b.name === 'Lilith').length, 0);
+  });
+}
+
+/* ── 31. Character reference store (state.js) ──────────────────────── */
+console.log('\nCharacter reference store');
+{
+  const store = {};
+  const win = {
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; }
+    }
+  };
+  const sandbox = { window: win, JSON, Math, Date, String, Number, Object, Array, isFinite, parseInt, parseFloat };
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'extension/js/timecode.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'extension/js/state.js'), 'utf8'), ctx);
+  const S = win.SPBState;
+  const PHOTO = 'data:image/png;base64,AAAA';
+
+  ok('takes a character name from a reference photo path', () => {
+    assert.strictEqual(S.nameFromPhotoPath('C:\\refs\\Lilith_ref.png'), 'Lilith');
+    assert.strictEqual(S.nameFromPhotoPath('/home/u/refs/Mr_Robot reference.jpg'), 'Mr Robot');
+    assert.strictEqual(S.nameFromPhotoPath('/home/u/refs/Photo.png'), 'Photo', 'a character called Photo keeps its name');
+    assert.strictEqual(S.nameFromPhotoPath(''), '');
+  });
+
+  ok('stores a reference without mutating the map it was given', () => {
+    const empty = {};
+    const one = S.setReference(empty, 'Lilith', PHOTO, '2026-12-06T00:00:00Z');
+    assert.deepStrictEqual(Object.keys(empty), []);
+    assert.strictEqual(S.referenceFor(one, 'lilith').photo, PHOTO);
+    const removed = S.removeReference(one, 'LILITH');
+    assert.deepStrictEqual(Object.keys(removed), []);
+    assert.strictEqual(S.referenceFor(one, 'lilith').photo, PHOTO, 'remove must not edit the caller\u2019s map');
+  });
+
+  ok('refuses photos that are not small data URLs', () => {
+    assert.strictEqual(S.checkReferenceRoom({}, 'Lilith', 'https://example.com/a.png').ok, false);
+    assert.strictEqual(S.checkReferenceRoom({}, 'Lilith', 'file:///C:/a.png').ok, false);
+    assert.strictEqual(S.checkReferenceRoom({}, 'Lilith', 'data:image/png;base64,' + 'A'.repeat(500 * 1024)).ok, false);
+    assert.strictEqual(S.checkReferenceRoom({}, 'Lilith', PHOTO).ok, true);
+  });
+
+  ok('renames a reference and keeps the photo', () => {
+    const map = S.setReference({}, 'Lilith', PHOTO, 'x');
+    const moved = S.renameReference(map, 'lilith', 'Lilith Prime');
+    assert.strictEqual(S.referenceFor(moved, 'Lilith Prime').photo, PHOTO);
+    assert.strictEqual(S.referenceFor(moved, 'Lilith'), null);
+    assert.strictEqual(S.referenceFor(map, 'Lilith').photo, PHOTO, 'the old map must be untouched');
+  });
+
+  ok('renames a character in the roster and every assignment', () => {
+    const out = S.renameCharacterNames(
+      ['Lilith', 'Cinderella'],
+      { 1: ['Lilith', 'Cinderella'], 2: ['lilith'] },
+      'Lilith', 'Lilith Prime'
+    );
+    // Array.from(): arrays made inside the vm have their own prototype, which
+    // deepStrictEqual refuses even when the contents match.
+    assert.deepStrictEqual(Array.from(out.characters), ['Lilith Prime', 'Cinderella']);
+    assert.strictEqual(JSON.stringify(out.assignments),
+      JSON.stringify({ 1: ['Lilith Prime', 'Cinderella'], 2: ['Lilith Prime'] }));
+  });
+
+  ok('drops a corrupt reference photo on load instead of rendering it', () => {
+    store[S.REFS_KEY] = JSON.stringify({
+      lilith: { name: 'Lilith', photo: 'javascript:alert(1)', addedAt: '' },
+      cindy: { name: 'Cinderella', photo: PHOTO, addedAt: 'x' },
+      junk: { name: '', photo: PHOTO }
+    });
+    const loaded = S.loadReferences();
+    // The bad photo is dropped, the name stays: "name only" is a real state.
+    assert.deepStrictEqual(Object.keys(loaded).sort(), ['cinderella', 'lilith']);
+    assert.strictEqual(loaded.lilith.photo, '');
+    assert.strictEqual(loaded.cinderella.photo, PHOTO);
+  });
+}
+
 console.log('\n' + checks + ' checks passed.');

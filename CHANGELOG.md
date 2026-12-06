@@ -6,6 +6,38 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-06
+
+### Added
+
+- **Character references (photo + name).** Each character can carry a reference
+  photo. **Photo…** reads a PNG/JPEG/WebP/GIF through the CEP file dialogs,
+  shrinks it to a 128 px thumbnail and keeps it in the panel's own storage; the
+  name is filled from the file name and stays editable. The thumbnail shows on
+  the roster chip and on the cut table's character chips, so labelling is visual
+  as well as by name. Photos never enter the 16,000-character `SPB settings`
+  marker: they live under `scenepack.builder.references.v1` with caps (400 KB per
+  photo, 2 MB in total, 60 references) that are checked before anything is
+  written. Only `data:image/…;base64` URLs are accepted, on load and on save.
+- **Rename & bin.** Renaming a character reference renames the roster entry,
+  every cut assignment and the existing `<root>/<character>` bin through the new
+  `renameCharacterBin` host command — which looks bins up without creating any,
+  refuses a name that is already taken, renames the sequence inside the bin when
+  it still carries exactly the old name, and reads the new name back so a host
+  that ignores the write is reported instead of assumed to have worked.
+
+### Changed
+
+- An undo snapshot now carries the roster and the reference photos as well as the
+  assignments, so a character rename undoes as one step (name, assignments and
+  photo together) and can never leave a photo filed under a name the roster no
+  longer has. Roster additions are still captured by the next snapshot rather
+  than being a step of their own.
+- Removing a character, **Reset settings** and undo all drop the matching
+  reference photos, so no orphan picture can be left in storage.
+- Diagnostics reports how many references carry a photo, how many are name-only
+  and how much storage they use.
+
 ## [2.0.0] - 2026-12-05
 
 ### Added

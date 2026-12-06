@@ -195,6 +195,25 @@
         </div>
         <div class="roster" id="charRoster"></div>
       </div>
+
+      <div class="ref-wrap">
+        <div class="row tight">
+          <label class="field grow">
+            <span>Character reference (photo + name)</span>
+            <input id="refName" type="text" list="charOptions" placeholder="Pick a photo or type a character name"/>
+          </label>
+          <button class="btn sm" id="btnRefPhoto" title="Choose a reference photo; the name is filled from its file name">Photo&hellip;</button>
+        </div>
+        <div class="row tight">
+          <button class="btn xs" id="btnRefSave" title="Store this name and photo as the character reference">Save reference</button>
+          <button class="btn xs" id="btnRefRename" disabled title="Rename the character, its assignments and its existing bin to the name above">Rename &amp; bin</button>
+          <button class="btn xs ghost" id="btnRefClear" title="Remove the stored reference photo; the character and its bin stay">Remove photo</button>
+        </div>
+        <p class="meta-line ref-preview">
+          <img id="refThumb" class="ref-thumb lg" alt="" hidden/>
+          <span id="refPreviewText">No character reference selected.</span>
+        </p>
+      </div>
     </section>
 
     <!-- ───────────── 4. ASSEMBLY ───────────── -->

@@ -17,6 +17,9 @@
   var host = window.SPBHost;
 
   var settings = S.load();
+  // Machine-local reference photos, keyed by character name. Names travel with
+  // the project (they are the roster); photos stay in this panel's storage.
+  var references = S.loadReferences();
   var PANEL_VERSION = S.VERSION;
   var ROW_PAGE = 250;
   // Above this many visible cuts the table switches from paging to windowing:
@@ -50,6 +53,7 @@
     scrollPending: false,
     hostVersion: '',
     projectName: '',
+    refCharacter: '',      // character loaded into the reference editor
     busy: false
   };
 
@@ -106,7 +110,8 @@
     'btnWriteMarkers', 'btnClearMarkers', 'btnSelfTest', 'btnUndo', 'btnRedo',
     'btnAssignSelection', 'btnReviewPrev', 'btnReviewNext', 'btnUndoMarkers', 'btnExportXml',
     'btnPlanCsv', 'btnDiagnostics', 'btnForgetMarkers', 'btnRecords', 'btnResetSettings',
-    'btnKeepProjectSettings', 'btnUseMySettings'];
+    'btnKeepProjectSettings', 'btnUseMySettings', 'btnRefPhoto', 'btnRefSave',
+    'btnRefRename', 'btnRefClear'];
 
   function setBusy(busy) {
     state.busy = busy;
@@ -116,6 +121,7 @@
     });
     updateHistoryButtons();
     updateMarkerUndoButton();
+    renderReferenceEditor();
     // Every host operation clears busy, so this is the one place that keeps the
     // "Undo last build" availability in step with what is on the sequence.
     if (!busy) { refreshBuildJournal(); }
@@ -377,12 +383,17 @@
   function resetSettings() {
     var go = typeof window.confirm === 'function'
       ? window.confirm('Reset every setting and the character roster to their defaults?\n\n' +
-        'Assignments on the cuts are kept; the defaults are saved to this sequence.')
+        'Reference photos stored in this panel are removed too. Assignments on the ' +
+        'cuts are kept; the defaults are saved to this sequence.')
       : false;
     if (!go) { return; }
     var sourceSequenceId = settings.sourceSequenceId;
     settings = S.defaults();
     settings.sourceSequenceId = sourceSequenceId || '';
+    references = {};
+    S.saveReferences(references);
+    pendingPhoto = '';
+    state.refCharacter = '';
     localSettingsBeforeProject = null;
     hideSettingsNotice();
     syncInputs();
@@ -629,6 +640,15 @@
     }
     names.forEach(function (character) {
       var chip = mk('span', 'chip');
+      var ref = referenceEntry(character);
+      if (ref && ref.photo) {
+        var thumb = document.createElement('img');
+        thumb.className = 'ref-thumb';
+        thumb.src = ref.photo;
+        thumb.alt = '';
+        thumb.title = character + ' reference photo';
+        chip.appendChild(thumb);
+      }
       chip.appendChild(document.createTextNode(character));
       var x = mk('button', '', '\u00d7');
       x.type = 'button';
@@ -1174,13 +1194,31 @@
       wrap.appendChild(mk('span', 'chip muted', 'No characters yet'));
     }
     names.forEach(function (name) {
-      var chip = mk('span', 'chip');
+      var ref = referenceEntry(name);
+      var chip = mk('span', 'chip ref' + (ref && ref.photo ? '' : ' ref-none') +
+        (state.refCharacter && sameName(state.refCharacter, name) ? ' sel' : ''));
+      chip.setAttribute('data-character', name);
+      chip.title = (ref && ref.photo)
+        ? name + ' \u2014 reference photo saved. Click to edit the reference.'
+        : name + ' \u2014 no reference photo. Click to add one.';
+      // The thumbnail carries no text: the chip's textContent stays the name.
+      if (ref && ref.photo) {
+        var thumb = document.createElement('img');
+        thumb.className = 'ref-thumb';
+        thumb.src = ref.photo;
+        thumb.alt = '';
+        chip.appendChild(thumb);
+      }
       chip.appendChild(document.createTextNode(name));
       chip.appendChild(mk('span', 'count-badge', ' ' + countFor(name)));
       var x = mk('button', '', '\u00d7');
       x.type = 'button';
+      x.setAttribute('data-act', 'remove');
       x.title = 'Remove ' + name + ' and its assignments';
-      x.addEventListener('click', function () { removeCharacter(name); });
+      x.addEventListener('click', function (ev) {
+        if (ev && ev.stopPropagation) { ev.stopPropagation(); }
+        removeCharacter(name);
+      });
       chip.appendChild(x);
       wrap.appendChild(chip);
     });
@@ -1219,9 +1257,281 @@
       if (next.length) { state.assignments[index] = next; }
       else { delete state.assignments[index]; }
     });
+    // A removed character must not leave its photo behind: the reference key is
+    // the name, so an orphan would be invisible and lie about what is stored.
+    if (S.referenceFor(references, name)) {
+      references = S.removeReference(references, name);
+      if (!S.saveReferences(references).ok) {
+        log('The reference photo of "' + name + '" could not be removed from browser storage.', 'warn');
+      }
+    }
+    if (sameName(state.refCharacter, name)) {
+      state.refCharacter = '';
+      pendingPhoto = '';
+    }
     saveSettings();
     renderAll();
     log('Removed character "' + name + '" and its assignments.', 'warn');
+  }
+
+  /* ── character references (photo + name) ─────────────────────────────── */
+  /*
+   * The reference is authoritative for the bin name: saving one names (or
+   * renames) the character, and renaming moves the existing bin through the
+   * host instead of leaving the old one behind. Photos live in their own
+   * storage key because the project's `SPB settings` record is capped at
+   * 16,000 characters.
+   */
+  var pendingPhoto = '';   // picked but not saved yet
+  var REF_PHOTO_PX = 128;
+
+  function referenceEntry(name) { return S.referenceFor(references, name); }
+
+  function currentReferenceName() {
+    return S.sanitizeName($('refName') ? $('refName').value : '');
+  }
+
+  function renderReferenceEditor() {
+    var thumb = $('refThumb');
+    var text = $('refPreviewText');
+    if (!thumb || !text) { return; }
+    var name = state.refCharacter || currentReferenceName();
+    var entry = name ? referenceEntry(name) : null;
+    var photo = pendingPhoto || (entry && entry.photo) || '';
+    if (photo) {
+      thumb.src = photo;
+      thumb.hidden = false;
+    } else {
+      thumb.removeAttribute('src');
+      thumb.hidden = true;
+    }
+    var bits = [];
+    if (name) {
+      bits.push('Editing "' + name + '"');
+      if (pendingPhoto) { bits.push('new photo ready to save'); }
+      else { bits.push(entry && entry.photo ? 'photo saved' : 'no photo yet'); }
+      bits.push(countFor(name) + ' cut(s) assigned');
+    } else {
+      bits.push('Pick a photo to fill the name from its file, or type a name and add one');
+    }
+    text.textContent = bits.join(' \u00b7 ') + '.';
+    var rename = $('btnRefRename');
+    if (rename) {
+      rename.disabled = state.busy || !state.refCharacter || !currentReferenceName() ||
+        sameName(state.refCharacter, currentReferenceName());
+    }
+  }
+
+  function selectReference(name) {
+    state.refCharacter = name || '';
+    pendingPhoto = '';
+    if ($('refName')) { $('refName').value = state.refCharacter; }
+    renderRoster();
+    renderReferenceEditor();
+    log(state.refCharacter
+      ? 'Reference editor: "' + state.refCharacter + '". Change the name and press Rename & bin to move it.'
+      : 'Reference editor cleared.', '');
+  }
+
+  /**
+   * Shrinks a picked photo to a card-sized thumbnail. CEP's Chromium has a
+   * canvas; a host without one (or a headless test) keeps the original data
+   * URL and the size cap decides whether it can be stored.
+   */
+  function shrinkPhoto(dataUrl) {
+    return new Promise(function (resolve) {
+      var ImageCtor = window.Image;
+      if (typeof ImageCtor !== 'function') { resolve(dataUrl); return; }
+      var settled = false;
+      function done(value) { if (!settled) { settled = true; resolve(value); } }
+      try {
+        var img = new ImageCtor();
+        var timer = setTimeout(function () { done(dataUrl); }, 1500);
+        img.onload = function () {
+          clearTimeout(timer);
+          try {
+            var width = Number(img.width) || 0;
+            var height = Number(img.height) || 0;
+            if (!width || !height) { done(dataUrl); return; }
+            var scale = Math.min(1, REF_PHOTO_PX / Math.max(width, height));
+            var canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(width * scale));
+            canvas.height = Math.max(1, Math.round(height * scale));
+            var ctx = canvas.getContext ? canvas.getContext('2d') : null;
+            if (!ctx) { done(dataUrl); return; }
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            var small = canvas.toDataURL ? canvas.toDataURL('image/jpeg', 0.82) : '';
+            done(small && small.length && small.length < dataUrl.length ? small : dataUrl);
+          } catch (e) { done(dataUrl); }
+        };
+        img.onerror = function () { clearTimeout(timer); done(''); };
+        img.src = dataUrl;
+      } catch (e2) { done(dataUrl); }
+    });
+  }
+
+  /** Reads the picked photo with the CEP file API and keeps it as a data URL. */
+  function chooseReferencePhoto() {
+    var fs = cepFs();
+    if (!fs) { log('File dialogs are not available in this host build.', 'err'); return Promise.resolve(''); }
+    var res = fs.showOpenDialog(false, false, 'Character reference photo', '', ['png', 'jpg', 'jpeg', 'webp', 'gif']);
+    if (!res || res.err !== 0 || !res.data || !res.data.length) { return Promise.resolve(''); }
+    var file = String(res.data[0]);
+    var read = fs.readFile(file, 'Base64');
+    if (!read || read.err !== 0 || !read.data) {
+      log('Could not read the photo "' + file + '".', 'err');
+      return Promise.resolve('');
+    }
+    var ext = (file.match(/\.([A-Za-z0-9]+)$/) || ['', 'png'])[1].toLowerCase();
+    if (ext === 'jpeg') { ext = 'jpg'; }
+    var dataUrl = 'data:image/' + ext + ';base64,' + String(read.data).replace(/\s+/g, '');
+    return shrinkPhoto(dataUrl).then(function (photo) {
+      if (!photo) {
+        log('That file could not be read as a PNG/JPEG/WebP/GIF image: ' + file, 'warn');
+        return '';
+      }
+      pendingPhoto = photo;
+      var guess = S.nameFromPhotoPath(file);
+      if (guess && !currentReferenceName() && $('refName')) { $('refName').value = guess; }
+      renderReferenceEditor();
+      log('Reference photo ready (' + Math.max(1, Math.round(photo.length / 1024)) + ' KB): "' +
+        ($('refName') ? $('refName').value : '') + '". Press Save reference to store it.', 'ok');
+      return photo;
+    });
+  }
+
+  function saveReference() {
+    var typed = currentReferenceName();
+    var check = S.validateCharacterName(typed);
+    if (!check.ok) {
+      log('Reference name "' + typed + '" ' + check.issue + '.', 'err');
+      setStatus('That reference name cannot be used', 'err');
+      return false;
+    }
+    var name = check.name;
+    var entry = referenceEntry(name);
+    var photo = pendingPhoto || (entry && entry.photo) || '';
+    if (!photo) {
+      log('Pick a photo first (Photo\u2026), then press Save reference.', 'err');
+      return false;
+    }
+    var room = S.checkReferenceRoom(references, name, photo);
+    if (!room.ok) {
+      log('That reference was not saved: ' + room.reason + '.', 'warn');
+      setStatus('Reference photo not saved', 'warn');
+      return false;
+    }
+    var previous = references;
+    references = S.setReference(references, name, photo, new Date().toISOString());
+    if (!S.saveReferences(references).ok) {
+      references = previous;
+      log('The browser refused to store the reference photo (storage is full or disabled).', 'err');
+      setStatus('Reference not saved', 'err');
+      return false;
+    }
+    pendingPhoto = '';
+    if (!hasCharacter(name)) { settings.characters.push(name); }
+    state.refCharacter = name;
+    if ($('refName')) { $('refName').value = name; }
+    saveSettings();
+    renderAll();
+    log('Reference saved for "' + name + '" (' +
+      Math.max(1, Math.round(photo.length / 1024)) + ' KB).', 'ok');
+    setStatus('Reference saved', 'ok');
+    return true;
+  }
+
+  function clearReferencePhoto() {
+    var name = state.refCharacter || currentReferenceName();
+    if (!name) { log('Pick a character reference first.', 'err'); return; }
+    pendingPhoto = '';
+    var entry = referenceEntry(name);
+    if (!entry || !entry.photo) {
+      renderReferenceEditor();
+      log('"' + name + '" has no reference photo to remove.', '');
+      return;
+    }
+    references = S.removeReference(references, name);
+    if (!S.saveReferences(references).ok) {
+      log('The browser refused to update the character references.', 'err');
+    }
+    renderAll();
+    log('Removed the reference photo of "' + name + '". The name and its bin are unchanged.', 'warn');
+  }
+
+  /**
+   * Renames the character everywhere the panel holds it, then moves its bin.
+   * The roster rename never depends on the host: a refused bin rename is
+   * reported and the next build simply creates the right bin.
+   */
+  function renameReferenceCharacter() {
+    if (state.busy) { log('Finish the current host operation first.', 'warn'); return; }
+    var from = state.refCharacter;
+    if (!from) { log('Click a character chip first, so the panel knows what to rename.', 'err'); return; }
+    var typed = currentReferenceName();
+    var check = S.validateCharacterName(typed);
+    if (!check.ok) {
+      log('New name "' + typed + '" ' + check.issue + '.', 'err');
+      return;
+    }
+    var to = check.name;
+    if (sameName(from, to)) { log('"' + from + '" already has that name.', ''); return; }
+    // Roster membership is not enough: a character can exist only in the cut
+    // assignments, and renaming onto it would silently merge two characters.
+    var taken = roster().some(function (n) { return sameName(n, to); });
+    if (taken) {
+      log('A character named "' + to + '" already exists; merge or remove it first.', 'err');
+      setStatus('That character name is taken', 'err');
+      return;
+    }
+
+    pushHistory('rename character ' + from + ' to ' + to);
+    var renamed = S.renameCharacterNames(settings.characters, state.assignments, from, to);
+    settings.characters = renamed.characters;
+    state.assignments = renamed.assignments;
+    if (sameName(state.reviewCharacter, from)) { state.reviewCharacter = to; }
+    if ($('bulkChar') && sameName($('bulkChar').value, from)) { $('bulkChar').value = to; }
+    state.refCharacter = to;
+    if ($('refName')) { $('refName').value = to; }
+    references = S.renameReference(references, from, to);
+    if (!S.saveReferences(references).ok) {
+      log('The reference photo could not be moved to the new name in browser storage.', 'warn');
+    }
+    saveSettings();
+    renderAll();
+    log('Renamed character "' + from + '" to "' + to + '" (' + countFor(to) + ' cut(s)).', 'ok');
+    setStatus('Renamed ' + from + ' to ' + to, 'ok');
+
+    // The sequence a build made carries the old name too; the host renames it
+    // only when it matches exactly, so a hand-named sequence is never touched.
+    var sourceName = state.source ? state.source.name : '';
+    var sequenceFrom = S.formatSequenceName($('namePattern').value, { character: from, source: sourceName });
+    var sequenceTo = S.formatSequenceName($('namePattern').value, { character: to, source: sourceName });
+    return host.call('renameCharacterBin', {
+      from: from,
+      to: to,
+      sequenceFrom: sequenceFrom,
+      sequenceTo: sequenceTo,
+      options: collectOptions()
+    }).then(function (res) {
+      if (res && res.renamed) {
+        log('Renamed bin "' + (res.path || to) + '"' +
+          (res.sequenceCount ? ' (' + res.sequenceCount + ' sequence(s))' : '') + '.', 'ok');
+        if (res.sequenceRenamed) {
+          log('Renamed the sequence "' + sequenceFrom + '" to "' + sequenceTo + '" inside it.', 'ok');
+        }
+        if (res.reason) { log(res.reason, 'warn'); }
+      } else if (res && res.conflict) {
+        log('The bin was not renamed: ' + res.reason, 'warn');
+      } else {
+        log('Bin not renamed: ' + ((res && res.reason) || 'the host reported nothing') +
+          ' The next build uses "' + to + '".', '');
+      }
+      return res;
+    }).catch(function (err) {
+      log('The bin could not be renamed: ' + err.message + ' The next build uses "' + to + '".', 'warn');
+      return null;
+    });
   }
 
   /* ── summary / preview ───────────────────────────────────────────────── */
@@ -1263,6 +1573,7 @@
     renderRoster();
     renderReviewMeta();
     renderPatternPreview();
+    renderReferenceEditor();
     updateCounts();
     persistAssignments();
   }
@@ -1284,8 +1595,22 @@
     return out;
   }
 
+  /**
+   * An undo step holds the roster and the reference photos too: a character
+   * rename must undo as one step, not leave the photo under the new name while
+   * the roster goes back to the old one.
+   */
+  function historyEntry(label) {
+    return {
+      assignments: cloneAssignments(state.assignments),
+      characters: (settings.characters || []).slice(),
+      references: S.cloneReferences(references),
+      label: label || 'edit'
+    };
+  }
+
   function pushHistory(label) {
-    history.past.push({ assignments: cloneAssignments(state.assignments), label: label || 'edit' });
+    history.past.push(historyEntry(label));
     if (history.past.length > history.limit) { history.past.shift(); }
     history.future.length = 0;
     updateHistoryButtons();
@@ -1307,6 +1632,21 @@
 
   function applyHistoryEntry(entry) {
     state.assignments = cloneAssignments(entry.assignments);
+    if (Array.isArray(entry.characters)) {
+      settings.characters = entry.characters.slice();
+      saveSettings();
+    }
+    if (entry.references && typeof entry.references === 'object') {
+      references = S.cloneReferences(entry.references);
+      S.saveReferences(references);
+    }
+    // The reference editor must not keep pointing at a name the restored
+    // roster no longer has (undoing a rename, for example).
+    if (state.refCharacter && !roster().some(function (n) { return sameName(n, state.refCharacter); })) {
+      state.refCharacter = '';
+      pendingPhoto = '';
+      if ($('refName')) { $('refName').value = ''; }
+    }
     renderAll();
     log('Undo/redo: ' + entry.label + '.', '');
   }
@@ -1314,7 +1654,7 @@
   function undo() {
     if (state.busy || !history.past.length) { return; }
     var entry = history.past.pop();
-    history.future.push({ assignments: cloneAssignments(state.assignments), label: entry.label });
+    history.future.push(historyEntry(entry.label));
     applyHistoryEntry(entry);
     updateHistoryButtons();
   }
@@ -1322,7 +1662,7 @@
   function redo() {
     if (state.busy || !history.future.length) { return; }
     var entry = history.future.pop();
-    history.past.push({ assignments: cloneAssignments(state.assignments), label: entry.label });
+    history.past.push(historyEntry(entry.label));
     applyHistoryEntry(entry);
     updateHistoryButtons();
   }
@@ -1661,6 +2001,11 @@
       lines.push('source: not scanned');
     }
     lines.push('assigned: ' + S.assignedCount(state.assignments) + ' \u00b7 characters: ' + roster().length);
+    var refPhotos = 0;
+    Object.keys(references).forEach(function (k) { if (references[k] && references[k].photo) { refPhotos++; } });
+    lines.push('references: ' + refPhotos + ' with photo \u00b7 ' +
+      (S.referenceCount(references) - refPhotos) + ' name only \u00b7 ' +
+      Math.round(S.referencesBytes(references) / 1024) + ' KB');
     lines.push('settings: ' + JSON.stringify(currentSettingsSnapshot()));
     var memory = cachedMarkerMemory($('seqSelect').value, $('markerPrefix').value);
     lines.push('marker history: ' + (memory && memory.snapshot && memory.snapshot.length
@@ -2856,6 +3201,18 @@
         addCharacter($('charInput').value);
         $('charInput').value = '';
       }
+    });
+
+    on($('btnRefPhoto'), 'click', function () { chooseReferencePhoto(); });
+    on($('btnRefSave'), 'click', saveReference);
+    on($('btnRefRename'), 'click', renameReferenceCharacter);
+    on($('btnRefClear'), 'click', clearReferencePhoto);
+    on($('refName'), 'input', renderReferenceEditor);
+    on($('charRoster'), 'click', function (ev) {
+      if (ev.target && ev.target.tagName === 'BUTTON') { return; }
+      var chip = ev.target && ev.target.closest ? ev.target.closest('.chip[data-character]') : null;
+      if (!chip) { return; }
+      selectReference(chip.getAttribute('data-character'));
     });
 
     // Settings are committed on change/blur, not on every keystroke: each

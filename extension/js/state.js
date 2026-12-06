@@ -5,9 +5,19 @@
 (function (global) {
   'use strict';
 
-  var VERSION = '2.0.0';
+  var VERSION = '3.0.0';
   var STORAGE_KEY = 'scenepack.builder.settings.v1';
   var SESSION_KEY = 'scenepack.builder.session.v1';
+  // Character references (photo + name) live in their own key: the settings
+  // record on the sequence is capped at 16,000 characters, and re-serialising
+  // photos on every settings save would be wasted work.
+  var REFS_KEY = 'scenepack.builder.references.v1';
+  var REF_MAX = 60;
+  var REF_PHOTO_MAX = 400 * 1024;
+  var REF_TOTAL_MAX = 2 * 1024 * 1024;
+  // Only our own data URLs are ever stored or rendered: a path, an http(s) URL
+  // or a javascript: URL from a corrupt record is dropped on load.
+  var DATA_IMAGE = /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/;
   var ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\u0000-\u001f]/g;
   // Same characters, without the /g flag: a global regex is stateful in test().
   var ILLEGAL_TEST = /[\\/:*?"<>|\u0000-\u001f]/;
@@ -193,6 +203,184 @@
     return out;
   }
 
+  /* ── character references (photo + name) ─────────────────────────────── */
+  /*
+   * A reference is the character's photo plus the name its bin should carry.
+   * The name is the roster entry (so it travels with the project in the
+   * `SPB settings` marker); the photo is machine-local and never leaves this
+   * key. Every entry is validated on load, so a hand-edited or corrupt record
+   * cannot inject markup or a URL into an <img src>.
+   */
+
+  function referenceKey(name) { return sanitizeName(name).toLowerCase(); }
+
+  function normalizeReference(entry) {
+    if (!entry || typeof entry !== 'object') { return null; }
+    var name = sanitizeName(entry.name);
+    if (!name) { return null; }
+    var photo = typeof entry.photo === 'string' ? entry.photo : '';
+    if (photo && (!DATA_IMAGE.test(photo) || photo.length > REF_PHOTO_MAX)) { photo = ''; }
+    return { name: name, photo: photo, addedAt: String(entry.addedAt || '') };
+  }
+
+  /** Every stored reference, keyed by lower-cased name (never throws). */
+  function loadReferences() {
+    var out = {};
+    try {
+      var raw = global.localStorage && global.localStorage.getItem(REFS_KEY);
+      if (!raw) { return out; }
+      var saved = JSON.parse(raw);
+      Object.keys(saved || {}).forEach(function (key) {
+        var entry = normalizeReference(saved[key]);
+        if (entry) { out[referenceKey(entry.name)] = entry; }
+      });
+    } catch (e) { /* corrupt or disabled storage: start with no references */ }
+    return out;
+  }
+
+  /** {ok, bytes}; a refused write (quota, storage disabled) is reported. */
+  function saveReferences(map) {
+    try {
+      if (!global.localStorage) { return { ok: false, bytes: 0 }; }
+      var text = JSON.stringify(map || {});
+      global.localStorage.setItem(REFS_KEY, text);
+      return { ok: true, bytes: text.length };
+    } catch (e) {
+      return { ok: false, bytes: 0 };
+    }
+  }
+
+  function referencesBytes(map) {
+    var total = 0;
+    Object.keys(map || {}).forEach(function (k) {
+      if (map[k] && map[k].photo) { total += map[k].photo.length; }
+    });
+    return total;
+  }
+
+  function referenceCount(map) { return Object.keys(map || {}).length; }
+
+  /** The stored reference for a character, or null. */
+  function referenceFor(map, name) {
+    return (map || {})[referenceKey(name)] || null;
+  }
+
+  /**
+   * {ok, reason}: checked BEFORE anything is stored, because localStorage
+   * refuses the whole key rather than one oversized value.
+   */
+  function checkReferenceRoom(map, name, photo) {
+    if (!referenceKey(name)) { return { ok: false, reason: 'has no usable name' }; }
+    if (photo && (!DATA_IMAGE.test(photo) || photo.length > REF_PHOTO_MAX)) {
+      return {
+        ok: false,
+        reason: 'the photo is not a small PNG/JPEG/WebP/GIF image (limit ' +
+          Math.round(REF_PHOTO_MAX / 1024) + ' KB)'
+      };
+    }
+    var existing = (map || {})[referenceKey(name)];
+    if (!existing && referenceCount(map) >= REF_MAX) {
+      return { ok: false, reason: 'there are already ' + REF_MAX + ' character references; remove one first' };
+    }
+    var keep = existing && existing.photo ? existing.photo.length : 0;
+    var bytes = referencesBytes(map) - keep + (photo ? photo.length : 0);
+    if (bytes > REF_TOTAL_MAX) {
+      return {
+        ok: false,
+        reason: 'the reference photos already use ' + Math.round(referencesBytes(map) / 1024) +
+          ' KB of the ' + Math.round(REF_TOTAL_MAX / 1024) + ' KB budget'
+      };
+    }
+    return { ok: true, reason: '' };
+  }
+
+  /** A shallow copy: entries are replaced, never mutated, so a caller can roll
+   *  back by keeping the map it passed in (a failed localStorage write, say). */
+  function cloneReferences(map) {
+    var out = {};
+    Object.keys(map || {}).forEach(function (k) { out[k] = map[k]; });
+    return out;
+  }
+
+  function setReference(map, name, photo, addedAt) {
+    var out = cloneReferences(map);
+    var clean = sanitizeName(name);
+    if (!clean) { return out; }
+    var key = referenceKey(clean);
+    var previous = out[key];
+    out[key] = {
+      name: clean,
+      photo: typeof photo === 'string' ? photo : '',
+      addedAt: String(addedAt || (previous && previous.addedAt) || '')
+    };
+    return out;
+  }
+
+  function removeReference(map, name) {
+    var out = cloneReferences(map);
+    delete out[referenceKey(name)];
+    return out;
+  }
+
+  /** Moves a reference to a new name (a rename never loses the photo). */
+  function renameReference(map, from, to) {
+    var out = cloneReferences(map);
+    var key = referenceKey(from);
+    var clean = sanitizeName(to);
+    var entry = out[key];
+    if (!entry || !clean || referenceKey(clean) === key) { return out; }
+    delete out[key];
+    out[referenceKey(clean)] = { name: clean, photo: entry.photo || '', addedAt: entry.addedAt || '' };
+    return out;
+  }
+
+  /**
+   * "C:\\refs\\Lilith_ref.png" -> "Lilith": the file name is the fastest way to
+   * name a reference without typing it. Anything odd is left to the validator.
+   */
+  function nameFromPhotoPath(filePath) {
+    var text = String(filePath == null ? '' : filePath).replace(/\\/g, '/');
+    var file = text.slice(text.lastIndexOf('/') + 1);
+    file = file.replace(/\.[A-Za-z0-9]{1,5}$/, '');
+    file = file.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim();
+    // Strip a trailing "ref"/"reference"/"photo"/…, but never the whole name:
+    // a character actually called "Photo" keeps its name.
+    var stripped = file.replace(/[\s.\-]+(ref|reference|photo|headshot|copy)$/i, '').trim();
+    if (stripped) { file = stripped; }
+    return sanitizeName(file);
+  }
+
+  /**
+   * Renames a character in the roster and in every cut's assignment. Matching
+   * is case-insensitive, like the panel's sameName(), and the result is
+   * de-duplicated so a rename can never create two chips that differ in case.
+   */
+  function renameCharacterNames(roster, assignments, from, to) {
+    var clean = sanitizeName(to);
+    var oldKey = sanitizeName(from).toLowerCase();
+    var characters = [];
+    function mapName(value) {
+      var text = String(value == null ? '' : value);
+      return text.toLowerCase() === oldKey ? clean : sanitizeName(text);
+    }
+    function addUnique(list, value) {
+      if (!value) { return; }
+      var key = value.toLowerCase();
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].toLowerCase() === key) { return; }
+      }
+      list.push(value);
+    }
+    (roster || []).forEach(function (name) { addUnique(characters, mapName(name)); });
+    var out = {};
+    Object.keys(assignments || {}).forEach(function (index) {
+      var next = [];
+      (assignments[index] || []).forEach(function (name) { addUnique(next, mapName(name)); });
+      if (next.length) { out[index] = next; }
+    });
+    return { characters: characters, assignments: out };
+  }
+
   /**
    * Applies settings stored on the sequence over the current ones. Only known
    * keys are taken, and only when their type matches, so a corrupt record can
@@ -332,7 +520,24 @@
     NAME_MAX: NAME_MAX,
     STORAGE_KEY: STORAGE_KEY,
     SESSION_KEY: SESSION_KEY,
+    REFS_KEY: REFS_KEY,
+    REF_MAX: REF_MAX,
+    REF_PHOTO_MAX: REF_PHOTO_MAX,
+    REF_TOTAL_MAX: REF_TOTAL_MAX,
     compareVersions: compareVersions,
+    referenceKey: referenceKey,
+    loadReferences: loadReferences,
+    saveReferences: saveReferences,
+    referencesBytes: referencesBytes,
+    referenceCount: referenceCount,
+    referenceFor: referenceFor,
+    checkReferenceRoom: checkReferenceRoom,
+    cloneReferences: cloneReferences,
+    setReference: setReference,
+    removeReference: removeReference,
+    renameReference: renameReference,
+    nameFromPhotoPath: nameFromPhotoPath,
+    renameCharacterNames: renameCharacterNames,
     fingerprintCuts: fingerprintCuts,
     saveSession: saveSession,
     loadSession: loadSession,

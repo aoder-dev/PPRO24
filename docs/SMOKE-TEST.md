@@ -7,7 +7,7 @@ runbook is how that gap closes, and until a results table from a real machine is
 attached to a release, "works in Premiere Pro" means "works against a faithful
 stub of it".
 
-This document is the **gate for claiming 2.0.0 field-verified**: run it, fill in
+This document is the **gate for claiming 3.0.0 field-verified**: run it, fill in
 the results template, and fix or file everything that fails before the release is
 presented as verified.
 
@@ -242,9 +242,19 @@ availability.
     any host call.
 18. **Build** with several characters and press **Cancel** → it stops after the
     character being built, keeps what was finished, and says so.
-19. **Self-test** again after all of this → still `0 failed` (proves nothing was
+19. **Character reference**: build one character, then in ③ press **Photo…** and
+    pick a small PNG named `Lilith_ref.png`. The name field must read `Lilith`,
+    the preview must show the picture, and **Save reference** must put a
+    thumbnail on the `Lilith` chip. Change the name to `Lilith Prime` and press
+    **Rename & bin** → the log names the bin and the sequence rename, and the
+    Project panel shows `Character Scenepacks / Lilith Prime` with the sequence
+    renamed inside it (not a second bin, and not a second sequence beside the
+    old one). `Ctrl/Cmd+Z` must put the name, the thumbnail and the assignments
+    back. Rename it to an existing character → refused, project unchanged.
+    **Remove photo** → the chip keeps the character and loses the picture.
+20. **Self-test** again after all of this → still `0 failed` (proves nothing was
     left behind or corrupted).
-20. **Records**: press **Records** → the log lists only the sequences that carry
+21. **Records**: press **Records** → the log lists only the sequences that carry
     `SPB manifest` / `SPB markers` / `SPB settings`, with their sizes, and asks
     before dropping the settings and marker history of the scanned sequence. After
     confirming, the `SPB settings` and `SPB markers` markers are gone from that

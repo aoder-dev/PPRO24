@@ -1,5 +1,9 @@
 # UI layout
 
+> 3.0.0 additions: a **character reference** editor under the roster (photo +
+> name, **Photo…**, **Save reference**, **Rename & bin**, **Remove photo**) and
+> thumbnails on roster and cut chips.
+>
 > 2.0.0 additions: a dismissible one-line **update banner** under the header, an
 > **Undo last build** button in the footer action row, and a **Batch: build a
 > whole bin** row (`binSelect`, `btnRefreshBins`, `btnBatchBuild`) under the
@@ -13,7 +17,7 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 ```
 ┌───────────────────────────────────────────────────────────┐
 │ Character Scenepacks  [Diagnostics][Records][Self-test] ↻ │  header
-│ Premiere Pro · hostscript v2.0.0                          │
+│ Premiere Pro · hostscript v3.0.0                          │
 ├───────────────────────────────────────────────────────────┤
 │ ① MAIN (CUT) SOURCE                                       │
 │ [ STEPS_SDR  ·  active           ▾ ] [Refresh] [Active]   │
@@ -73,11 +77,11 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 | Shortcut hint | one meta line under the bulk row | Documents the keyboard cursor without opening a help panel. |
 | Table row | checkbox, index, in→out TC, clip name, character chips | Click a row to select; chip `×` removes one character from that cut; `*` after the name means a marker segment was shortened to the clip. |
 | Markers row | prefix field, **Write markers**, **Clear**, **Undo marker write** | `Write markers` syncs one sequence marker per cut onto the Main (Cut) — `prefix + characters`, `prefix + (unlabelled)` or `prefix + (cleared)` — so the labelling survives in the project. `Clear` deletes only markers with that prefix; markers from other tools and the `SPB manifest` record are untouched. **Undo marker write** restores the exact marker set from before the last write (stored per sequence + prefix in an `SPB markers` marker on the Main (Cut)) and then disables itself; because it lives on the sequence, it survives closing the panel and opening the project on another machine. **Forget undo** deletes that history without touching the markers. The same prefix is used by **Scan cuts** to restore characters from markers, so changing it starts a separate, parallel set of markers. |
-| ③ Naming | root bin, per-character bin, pattern, policy, keep-previous-build, incremental rebuild, preview, roster | Preview line renders the exact bin path + sequence name the host will create, and follows typing without writing to the project. Roster chips show how many cuts each character owns. **Reset settings** restores every default and clears the roster (assignments are kept); settings and roster are written to the sequence only when a field is left or a control changes, and only if the payload actually changed. **Keep a copy of the previous build** clones the sequence into `<root>/_Previous builds` before a reuse-clear; **Rebuild only changed characters** skips characters whose manifest matches the current cuts, settings and source. |
+| ③ Naming | root bin, per-character bin, pattern, policy, keep-previous-build, incremental rebuild, preview, roster | Preview line renders the exact bin path + sequence name the host will create, and follows typing without writing to the project. Roster chips show how many cuts each character owns. **Reset settings** restores every default and clears the roster (assignments are kept); settings and roster are written to the sequence only when a field is left or a control changes, and only if the payload actually changed. **Keep a copy of the previous build** clones the sequence into `<root>/_Previous builds` before a reuse-clear; **Rebuild only changed characters** skips characters whose manifest matches the current cuts, settings and source. Under the roster sits the **reference editor**: `refName` (with the roster datalist), **Photo…**, **Save reference**, **Rename & bin** and **Remove photo**, plus a thumbnail preview line. Clicking a roster chip loads that character into the editor; a chip with a stored photo shows a 14 px thumbnail, one without is dashed. **Photo…** fills an empty name from the file name, and **Rename & bin** renames the character, its assignments and its bin (and the sequence inside it when it still has exactly the old name); the button is disabled until a chip is selected and the typed name differs. |
 | ④ Assembly | placement radios, handles toggle + frames, scene-safe toggle, audio mode | Handles and the scene-safe toggle are disabled while handles are off; the note under the row explains the active clamp rule. |
 | Header | host badge, Self-test, reload | Self-test builds and deletes a throwaway bin + sequence and logs one line per DOM call; see [SMOKE-TEST.md](SMOKE-TEST.md). |
 | Footer | progress bar, status, progress text, Validate, Cancel, Build, log | **Cancel** appears only while a build runs and stops it at the next character boundary (ExtendScript cannot be interrupted mid-call). Log keeps the last 300 lines, colour-coded `ok / warn / err`. |
-| Undo/redo | two buttons in ② plus `Ctrl/Cmd+Z` / `Ctrl+Shift+Z` | Covers assign, bulk, unassign, remove-character and import; disabled while a build runs. Roster additions are outside the history. |
+| Undo/redo | two buttons in ② plus `Ctrl/Cmd+Z` / `Ctrl+Shift+Z` | Covers assign, bulk, unassign, remove-character, character rename and import; disabled while a build runs. A snapshot carries the assignments, the roster and the reference photos, so undoing a rename puts the name, the assignments and the photo back together. Adding a character is captured by the next snapshot rather than being a step of its own. |
 
 ## States
 

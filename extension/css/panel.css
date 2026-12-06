@@ -190,6 +190,15 @@ input[type="number"] { width: 62px; }
 .roster .chip { font-size: 10.5px; line-height: 18px; padding: 0 4px 0 6px; }
 .roster .chip .count-badge { color: var(--muted); font-size: 9px; }
 
+/* ── character references (photo + name) ─────────────── */
+.roster .chip { cursor: pointer; }
+.roster .chip.sel { outline: 1px solid var(--accent); }
+.roster .chip.ref-none { border: 1px dashed var(--line); }
+.ref-wrap { margin-top: 8px; border-top: 1px dashed var(--line); padding-top: 7px; }
+.ref-thumb { width: 14px; height: 14px; border-radius: 50%; object-fit: cover; vertical-align: -3px; margin-right: 3px; background: var(--line); }
+.ref-thumb.lg { width: 32px; height: 32px; border-radius: 6px; vertical-align: middle; margin-right: 6px; border: 1px solid var(--line); }
+.ref-preview { display: flex; align-items: center; }
+
 /* ── radios ───────────────────────────────────────────── */
 .radio-list { display: flex; flex-direction: column; gap: 5px; }
 .radio { display: flex; gap: 7px; align-items: flex-start; font-size: 11.5px; cursor: pointer; }

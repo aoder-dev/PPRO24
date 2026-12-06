@@ -19,6 +19,7 @@ const ROOT = path.resolve(__dirname, '..');
 // Read the version instead of hard-coding it: a bump must not break the tests.
 const VERSION = require(path.join(ROOT, 'package.json')).version;
 const SETTINGS_KEY = 'scenepack.builder.settings.v1';
+const REFS_KEY = 'scenepack.builder.references.v1';
 const TPS = 254016000000;
 const FPS = 24;
 const FRAME = TPS / FPS;
@@ -112,6 +113,7 @@ async function boot(options) {
   const dom = new JSDOM(html, { url: 'http://localhost/', runScripts: 'outside-only', pretendToBeVisual: true });
   const window = dom.window;
   if (opts.settings) { window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(opts.settings)); }
+  if (opts.references) { window.localStorage.setItem(REFS_KEY, JSON.stringify(opts.references)); }
   const calls = [];
   window.__adobe_cep__ = {
     evalScript(script, callback) {
@@ -1084,6 +1086,234 @@ async function main() {
       d.getElementById('btnAddChar').click();
       const chips = Array.from(d.querySelectorAll('#charRoster .chip'), (c) => c.textContent);
       if (!chips.some((t) => t.indexOf('Lilith') >= 0)) { throw new Error('a valid name was not added'); }
+    });
+    app.window.close();
+  }
+
+  console.log('\nCharacter references (photo + name)');
+  {
+    // A 1x1 PNG. The panel stores whatever it reads as a data URL; jsdom cannot
+    // decode an image or draw to a canvas, so this also covers the fallback.
+    const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const app = await boot({
+      files: true,
+      openFile: { path: 'C:\\refs\\Lilith_ref.png', data: PNG_BASE64 },
+      settings: { characters: [] },
+      onEval: (script) => {
+        if (commandOf(script) === 'renameCharacterBin') {
+          const args = argsOf(script);
+          return JSON.stringify({
+            ok: true,
+            data: {
+              renamed: true, verified: true, sequenceRenamed: true,
+              path: 'Character Scenepacks / ' + args.to, sequenceCount: 1
+            }
+          });
+        }
+        return defaultEval(script);
+      }
+    });
+    const d = app.document;
+    app.window.Image = function FakeImage() {
+      const self = this;
+      Object.defineProperty(self, 'src', {
+        set() {
+          app.window.setTimeout(function () {
+            self.width = 64;
+            self.height = 64;
+            if (self.onload) { self.onload(); }
+          }, 0);
+        }
+      });
+    };
+
+    d.getElementById('btnScan').click();
+    await settle(app.window, 6);
+    d.getElementById('btnRefPhoto').click();
+    await settle(app.window, 8);
+
+    await ok('Photo… reads the file and fills the name from its file name', () => {
+      if (d.getElementById('refName').value !== 'Lilith') {
+        throw new Error('the name was not taken from the file: ' + d.getElementById('refName').value);
+      }
+      if (d.getElementById('refThumb').hidden !== false) { throw new Error('no photo preview was shown'); }
+      if (d.getElementById('logBody').textContent.indexOf('Reference photo ready') < 0) {
+        throw new Error('the pick was not reported');
+      }
+    });
+
+    await ok('Save reference stores the photo and adds the character', () => {
+      d.getElementById('btnRefSave').click();
+      const chip = Array.from(d.querySelectorAll('#charRoster .chip'))
+        .find((c) => c.textContent.indexOf('Lilith') === 0);
+      if (!chip) { throw new Error('the character was not added to the roster'); }
+      if (!chip.querySelector('img.ref-thumb')) { throw new Error('the chip shows no reference photo'); }
+      const stored = JSON.parse(app.window.localStorage.getItem(REFS_KEY) || '{}');
+      if (!stored.lilith || stored.lilith.photo.indexOf('data:image/png;base64,') !== 0) {
+        throw new Error('the photo was not stored: ' + JSON.stringify(stored));
+      }
+    });
+
+    await ok('refuses to save a reference without a photo', () => {
+      d.getElementById('charInput').value = 'Cinderella';
+      d.getElementById('btnAddChar').click();
+      const chip = Array.from(d.querySelectorAll('#charRoster .chip'))
+        .find((c) => c.textContent.indexOf('Cinderella') === 0);
+      chip.click();
+      d.getElementById('refName').value = 'Priscilla';
+      d.getElementById('btnRefSave').click();
+      if (d.getElementById('logBody').textContent.indexOf('Pick a photo first') < 0) {
+        throw new Error('the missing photo was not explained');
+      }
+      const chips = Array.from(d.querySelectorAll('#charRoster .chip'), (c) => c.textContent);
+      if (chips.some((t) => t.indexOf('Priscilla') === 0)) { throw new Error('a photoless reference was added'); }
+    });
+
+    await ok('Rename & bin moves the assignments, the photo and the bin', async () => {
+      d.getElementById('bulkChar').value = 'Lilith';
+      d.getElementById('btnBulkAssign').click();
+      const chip = Array.from(d.querySelectorAll('#charRoster .chip'))
+        .find((c) => c.textContent.indexOf('Lilith') === 0);
+      chip.click();
+      const field = d.getElementById('refName');
+      field.value = 'Lilith Prime';
+      field.dispatchEvent(new app.window.Event('input', { bubbles: true }));
+      d.getElementById('btnRefRename').click();
+      await settle(app.window, 8);
+
+      const row = d.querySelector('.cut-row[data-index="1"]');
+      if (row.textContent.indexOf('Lilith Prime') < 0) {
+        throw new Error('the cut assignment was not renamed: ' + row.textContent);
+      }
+      const call = app.calls.find((s) => s.indexOf('renameCharacterBin') >= 0);
+      if (!call) { throw new Error('the panel never asked the host to rename the bin'); }
+      const args = argsOf(call);
+      if (args.from !== 'Lilith' || args.to !== 'Lilith Prime') {
+        throw new Error('unexpected rename args: ' + JSON.stringify(args));
+      }
+      if (!args.options || args.options.rootBinName !== 'Character Scenepacks') {
+        throw new Error('the root bin name was not sent: ' + JSON.stringify(args.options));
+      }
+      if (args.sequenceFrom !== 'Lilith' || args.sequenceTo !== 'Lilith Prime') {
+        throw new Error('the sequence names were not sent: ' + JSON.stringify(args));
+      }
+      const stored = JSON.parse(app.window.localStorage.getItem(REFS_KEY) || '{}');
+      if (!stored['lilith prime'] || stored.lilith) {
+        throw new Error('the photo did not move with the name: ' + JSON.stringify(stored));
+      }
+      const report = d.getElementById('logBody').textContent;
+      if (report.indexOf('Renamed bin') < 0) { throw new Error('the bin rename was not reported'); }
+      if (report.indexOf('Renamed the sequence') < 0) {
+        throw new Error('the sequence rename was not reported');
+      }
+
+      // One Ctrl+Z puts the name, the assignments and the photo back together.
+      press(app.window, d.body, 'z', { ctrlKey: true });
+      const undone = Array.from(d.querySelectorAll('#charRoster .chip'))
+        .find((c) => c.textContent.indexOf('Lilith') === 0);
+      if (!undone) { throw new Error('undo did not restore the old character name'); }
+      if (!undone.querySelector('img.ref-thumb')) {
+        throw new Error('undo left the reference photo under the new name');
+      }
+      if (d.querySelector('.cut-row[data-index="1"]').textContent.indexOf('Lilith Prime') >= 0) {
+        throw new Error('undo did not restore the old assignment');
+      }
+      if (d.getElementById('refName').value !== '') {
+        throw new Error('the reference editor kept a name the roster no longer has: ' + d.getElementById('refName').value);
+      }
+      press(app.window, d.body, 'z', { ctrlKey: true, shiftKey: true });
+      const redone = Array.from(d.querySelectorAll('#charRoster .chip'))
+        .find((c) => c.textContent.indexOf('Lilith Prime') === 0);
+      if (!redone || !redone.querySelector('img.ref-thumb')) {
+        throw new Error('redo did not re-apply the rename and its photo');
+      }
+    });
+
+    await ok('refuses to rename onto an existing character', async () => {
+      const callsBefore = app.calls.filter((s) => s.indexOf('renameCharacterBin') >= 0).length;
+      const chip = Array.from(d.querySelectorAll('#charRoster .chip'))
+        .find((c) => c.textContent.indexOf('Lilith Prime') === 0);
+      chip.click();
+      const field = d.getElementById('refName');
+      field.value = 'Cinderella';
+      field.dispatchEvent(new app.window.Event('input', { bubbles: true }));
+      d.getElementById('btnRefRename').click();
+      await settle(app.window, 4);
+      if (d.getElementById('logBody').textContent.indexOf('already exists') < 0) {
+        throw new Error('the duplicate name was not refused');
+      }
+      const callsAfter = app.calls.filter((s) => s.indexOf('renameCharacterBin') >= 0).length;
+      if (callsAfter !== callsBefore) { throw new Error('a refused rename still called the host'); }
+      const chips = Array.from(d.querySelectorAll('#charRoster .chip'), (c) => c.textContent);
+      if (!chips.some((t) => t.indexOf('Cinderella') === 0)) { throw new Error('the existing character was renamed away'); }
+    });
+
+    await ok('Remove photo keeps the character and drops only the photo', () => {
+      const chip = Array.from(d.querySelectorAll('#charRoster .chip'))
+        .find((c) => c.textContent.indexOf('Lilith Prime') === 0);
+      chip.click();
+      d.getElementById('btnRefClear').click();
+      const after = Array.from(d.querySelectorAll('#charRoster .chip'))
+        .find((c) => c.textContent.indexOf('Lilith Prime') === 0);
+      if (!after) { throw new Error('the character was removed with its photo'); }
+      if (after.querySelector('img.ref-thumb')) { throw new Error('the chip still shows a photo'); }
+      const stored = JSON.parse(app.window.localStorage.getItem(REFS_KEY) || '{}');
+      if (stored['lilith prime']) { throw new Error('the photo stayed in storage: ' + JSON.stringify(stored)); }
+    });
+
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      files: true,
+      openFile: { path: 'C:\\refs\\huge.png', data: 'A'.repeat(500 * 1024) }
+    });
+    const d = app.document;
+    app.window.Image = function FakeImage() {
+      const self = this;
+      Object.defineProperty(self, 'src', {
+        set() {
+          app.window.setTimeout(function () {
+            self.width = 4000;
+            self.height = 4000;
+            if (self.onload) { self.onload(); }
+          }, 0);
+        }
+      });
+    };
+    d.getElementById('btnRefPhoto').click();
+    await settle(app.window, 8);
+    d.getElementById('btnRefSave').click();
+    await ok('refuses a photo larger than the storage budget', () => {
+      if (d.getElementById('logBody').textContent.indexOf('not a small') < 0) {
+        throw new Error('the oversized photo was not refused');
+      }
+      if (app.window.localStorage.getItem(REFS_KEY)) { throw new Error('the oversized photo was stored anyway'); }
+    });
+    app.window.close();
+  }
+
+  {
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      references: { lilith: { name: 'Lilith', photo: 'data:image/png;base64,AAAA', addedAt: '2026-12-01T00:00:00.000Z' } }
+    });
+    const d = app.document;
+    await ok('loads stored references at boot', () => {
+      const chip = Array.from(d.querySelectorAll('#charRoster .chip'))
+        .find((c) => c.textContent.indexOf('Lilith') === 0);
+      if (!chip || !chip.querySelector('img.ref-thumb')) {
+        throw new Error('the stored photo was not shown on the chip');
+      }
+    });
+    d.getElementById('btnDiagnostics').click();
+    await settle(app.window, 6);
+    await ok('diagnostics report the reference photos', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('references: 1 with photo') < 0) {
+        throw new Error('the references line is missing: ' + text.slice(-400));
+      }
     });
     app.window.close();
   }

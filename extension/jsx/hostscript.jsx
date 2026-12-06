@@ -33,7 +33,7 @@
  * ============================================================================
  */
 
-var SPB_VERSION = '2.0.0';
+var SPB_VERSION = '3.0.0';
 var SPB_TPS = 254016000000;   // Premiere's ticks per second
 var SPB_MEDIA = {};           // nodeId -> ProjectItem (live references)
 var SPB_DURATIONS = {};       // nodeId -> media duration in ticks
@@ -3765,6 +3765,105 @@ function spbApiBinSequences(args) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Character reference bins: rename an existing per-character bin
+ * -------------------------------------------------------------------------
+ * A character reference (photo + name) is authoritative for the bin name, so a
+ * renamed character moves its bin instead of leaving the old one behind and
+ * creating a second one at the next build. Lookup only: nothing is created, and
+ * a bin whose name is already taken is reported rather than merged.
+ */
+function spbApiRenameCharacterBin(args) {
+    spbEnsureProject();
+    var opts = spbNormalizeOptions(args.options);
+    var from = spbSanitizeName(args.from);
+    var to = spbSanitizeName(args.to);
+    var out = {
+        renamed: false, verified: false, conflict: false, sequenceRenamed: false,
+        from: from, to: to, path: '', sequenceCount: 0, reason: ''
+    };
+
+    if (!opts.perCharBin) {
+        out.reason = 'Per-character bins are off, so there is no character bin to rename.';
+        return out;
+    }
+    // Reject the RAW name before looking anything up: the build refuses a name
+    // Premiere cannot use, and sanitising "A/B" into "A-B" here would rename a
+    // bin to something nobody typed. A half-renamed project is worse than a
+    // clear error.
+    spbRejectBadNames([args.to]);
+    if (!from) {
+        out.reason = 'There is no previous name; the bin will be named at the next build.';
+        return out;
+    }
+    out.path = opts.rootBinName + ' / ' + to;
+    if (from === to) {
+        out.reason = 'The bin already carries that name.';
+        return out;
+    }
+
+    var root = spbFindBin(app.project.rootItem, opts.rootBinName);
+    if (!root) {
+        out.reason = 'There is no "' + opts.rootBinName + '" bin in this project yet.';
+        return out;
+    }
+    var source = spbFindBin(root, from);
+    if (!source) {
+        out.reason = 'There is no bin named "' + from + '"; the next build creates one as "' + to + '"';
+        return out;
+    }
+    var taken = spbFindBin(root, to);
+    if (taken && taken !== source) {
+        out.conflict = true;
+        out.reason = 'A bin named "' + to + '" already exists; merge or rename it first.';
+        return out;
+    }
+
+    try {
+        source.name = to;
+    } catch (e) {
+        throw new Error('Premiere refused to rename the bin "' + from + '": ' + spbMsg(e));
+    }
+    // Read the name back: a host that ignores the write must be reported, not
+    // assumed to have renamed anything.
+    var readBack = '';
+    try { readBack = spbItemName(source); } catch (e2) { readBack = ''; }
+    out.verified = readBack === to;
+    out.renamed = out.verified;
+    if (!out.renamed) {
+        out.reason = 'The bin did not report the new name back ("' + (readBack || 'blank') +
+            '"); check it in the project before building.';
+        return out;
+    }
+    // The sequence a build made is named from the same character. Renaming only
+    // the bin would leave the old sequence behind and make the next build a
+    // second one beside it, so rename the sequence too — but only when it still
+    // carries exactly the name the old character produced.
+    if (args.sequenceFrom && args.sequenceTo) {
+        var seqFrom = spbSanitizeName(args.sequenceFrom);
+        var seqTo = spbSanitizeName(args.sequenceTo);
+        if (seqFrom && seqTo && seqFrom !== seqTo) {
+            var oldSequence = spbFindChildSequence(source, seqFrom);
+            var takenSequence = spbFindChildSequence(source, seqTo);
+            if (oldSequence && !takenSequence) {
+                try {
+                    oldSequence.projectItem.name = seqTo;
+                    out.sequenceRenamed = spbItemName(oldSequence.projectItem) === seqTo;
+                } catch (e3) {
+                    out.sequenceRenamed = false;
+                }
+                if (!out.sequenceRenamed) {
+                    out.reason = (out.reason ? out.reason + ' ' : '') +
+                        'The bin was renamed but the sequence inside it was not; rename or remove "' +
+                        seqFrom + '" before the next build.';
+                }
+            }
+        }
+    }
+    out.sequenceCount = spbSequencesInBin(source).length;
+    return out;
+}
+
+/* ---------------------------------------------------------------------------
  * Entry point
  * ------------------------------------------------------------------------- */
 function spbInvoke(command, argsJson) {
@@ -3804,6 +3903,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'readBuildJournal') { data = spbApiReadBuildJournal(args); }
         else if (command === 'undoBuild') { data = spbApiUndoBuild(args); }
         else if (command === 'binSequences') { data = spbApiBinSequences(args); }
+        else if (command === 'renameCharacterBin') { data = spbApiRenameCharacterBin(args); }
         else { throw new Error('Unknown command "' + command + '".'); }
         return SPB_JSON.stringify({ ok: true, data: data });
     } catch (err) {

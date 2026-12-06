@@ -11,8 +11,8 @@ STEPS_SDR (Main Cut)                   Character Scenepacks /
  ├─ V1 cut 3  ─┘                        └─ Priscilla / Priscilla
 ```
 
-**Download:** [v2.0.0](https://github.com/aoder-dev/PPRO24/releases/tag/v2.0.0) —
-`com.scenepack.builder-2.0.0.zip`, plus `SHA256SUMS.txt` and a signed `.zxp`
+**Download:** [v3.0.0](https://github.com/aoder-dev/PPRO24/releases/tag/v3.0.0) —
+`com.scenepack.builder-3.0.0.zip`, plus `SHA256SUMS.txt` and a signed `.zxp`
 when the release has one. Unzip the archive into the CEP extensions folder as
 `com.scenepack.builder`; there is nothing to build. Tags of the form
 `v2.0.1-rc.1` are published as **pre-releases**: they are installable, but they
@@ -120,10 +120,22 @@ and a clearly-marked adapter skeleton for the 25.x+ port; see
     so 2,500 cuts do not build 15,000 nodes inside CEP's Chromium.
 15. **Knows when it is out of date** — one cached request to the public releases
     API offers a newer version as a one-line banner with a download button. A
-    pre-release is never offered, a failure is a single log line, and the panel is
-    never blocked. **Diagnostics** now also writes `SPB-diagnostics.txt` next to
-    the project (desktop, then temp folder, when the project is unsaved) as well
-    as copying it.
+       pre-release is never offered, a failure is a single log line, and the panel is
+   never blocked. **Diagnostics** now also writes `SPB-diagnostics.txt` next to
+   the project (desktop, then temp folder, when the project is unsaved) as well
+   as copying it.
+16. **Character references** — a photo plus a name per character. **Photo…**
+    reads a PNG/JPEG/WebP/GIF through the CEP file dialogs, shrinks it to a
+    card-sized thumbnail and keeps it in this panel's own storage (capped: 400 KB
+    per photo, 2 MB in total, 60 references); the name is filled from the file
+    name (`Lilith_ref.png` → `Lilith`), stays editable and becomes the roster
+    entry, so it travels with the project like any hand-typed character. The
+    thumbnail shows on the roster chip and on the cut table's character chips.
+    **Rename & bin** renames the character, every assignment, the existing
+    `<root>/<character>` bin and the sequence inside it (when that still carries
+    exactly the old name) in one step, and **Ctrl/Cmd+Z** undoes all of it
+    together. A bin whose name is already taken is reported, never merged, and a
+    host that ignores the rename is reported instead of assumed to have worked.
 
 ## Repository layout
 
@@ -190,12 +202,12 @@ Character Scenepack Builder**. Full steps:
 
 | Runtime | Status |
 |---|---|
-| Premiere Pro **2024 (24.x)** | The target. Every assertion below runs against a **stubbed** Premiere DOM; the field run on real hardware is still pending — [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md) is the runbook and the results template, and it is the gate for calling 2.0.0 field-verified. |
+| Premiere Pro **2024 (24.x)** | The target. Every assertion below runs against a **stubbed** Premiere DOM; the field run on real hardware is still pending — [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md) is the runbook and   the results template, and it is the gate for calling 3.0.0 field-verified. |
 | Premiere Pro **2025 (25.x)** | Expected to load (CEP 11, same panel runtime). Never run. |
 | Premiere Pro **2022–2023** | Not supported: `CSXS/manifest.xml` starts its host range at 24.0. |
 | **UXP** (25.2+) | Not supported. `extension/uxp/` is a skeleton only and is not in any release artifact. |
 
-- Verified in this repo (`tools/check.sh`): **183 host assertions + 79 panel
+- Verified in this repo (`tools/check.sh`): **200 host assertions + 88 panel
   assertions + 12 timecode checks**, jsdom booting the real `index.html`, plus a
   1,000-cut marker write and a 2,500-cut render. Every panel file parses, every
   version field agrees, and the release ZIP/sums are checked in CI.
@@ -221,14 +233,20 @@ Character Scenepack Builder**. Full steps:
   protocol, the build journal (record, restore, created-sequence delete,
   versioned-build refusal), bin listing, the chunked marker write (a re-write
   must not replace the snapshot with its own result), the diagnostics file
-  (project folder, sanitised name, desktop fallback) and 1,000-cut scale. The
-  panel suite covers boot/settings, scan and cut table, keyboard labelling,
-  review queue, Timeline selection, playhead sync, marker undo, marker-history
-  cleanup, incremental skipping, import merging, XML and plan export, name
-  validation, version skew, diagnostics (clipboard and file), shortcut targets,
-  the update banner (newer release, dismissal, prerelease, failure), the undo
-  button, a batch build over a bin, chunked marker writes and windowed rendering
-  of 2,500 cuts.
+  (project folder, sanitised name, desktop fallback), 1,000-cut scale, the
+  bin rename (success with read-back, name conflict, missing bin, per-character
+  bins off, illegal name, sequence rename when the name matches) and the
+  reference store (name from a photo path, size and total caps, rename
+  migration, corrupt-photo rejection). The panel suite covers boot/settings,
+  scan and cut table, keyboard labelling, review queue, Timeline selection,
+  playhead sync, marker undo, marker-history cleanup, incremental skipping,
+  import merging, XML and plan export, name validation, version skew,
+  diagnostics (clipboard and file), shortcut targets, the update banner (newer
+  release, dismissal, prerelease, failure), the undo button, a batch build over
+  a bin, chunked marker writes, windowed rendering of 2,500 cuts, and the
+  reference editor (photo pick with the name taken from the file, save, photo
+  removal, oversized refusal, rename with the bin arguments, duplicate refusal,
+  and one undo/redo step covering the name, the assignments and the photo).
 - **Not** verified: behaviour inside a real Premiere Pro 2024 session (no host
   available here). The Self-test now reports per-call rows plus the measured
   marker-comment limit, and `SPB-diagnostics.txt` records the environment for a

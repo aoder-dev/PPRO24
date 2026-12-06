@@ -152,6 +152,25 @@ written onto the new sequence ([3.8](#38-build-manifests-and-incremental-rebuild
 `complete` is false when any cut failed to plan or insert, so a partial build is
 never mistaken for a finished one.
 
+### `renameCharacterBin` → args `{from, to, sequenceFrom?, sequenceTo?, options}`
+```json
+{"renamed":true,"verified":true,"conflict":false,"sequenceRenamed":true,
+ "from":"Lilith","to":"Lilith Prime","path":"Character Scenepacks / Lilith Prime",
+ "sequenceCount":1,"reason":""}
+```
+
+Moves an existing per-character bin after its character reference was renamed.
+It is **lookup only**: `spbFindBin` never creates a bin, so a rename on a project
+with no build yet reports `There is no bin named …` instead of making one. The
+raw `to` name is rejected by `spbRejectBadNames` before anything is touched (a
+sanitised `A/B` → `A-B` would rename a bin to something nobody typed), a bin
+whose target name is taken comes back as `conflict: true` and is left alone, and
+the new name is **read back** — a host that ignores the write reports
+`renamed: false`, never a fake success. `sequenceFrom`/`sequenceTo` are the old
+and new pattern expansions: when the bin still holds a sequence with exactly the
+old name it is renamed too, so the next build does not create a second sequence
+beside it. A hand-named sequence never matches and is left as it is.
+
 ### `writeMarkers` → args `{sequenceId, prefix, mode:"sync"|"add", clearUnassigned, markUnlabelled, onConflict:"preserve"|"replace", colorIndex, previous:[{start,name}], cuts:[{index,start,end,clipName,characters:[…]}]}`
 Writes the assignment of every cut as a **sequence marker** on the Main (Cut),
 named `prefix + characters.join(', ')` at the cut start, so the labelling lives
@@ -528,9 +547,11 @@ re-cut sequence is never restored onto the wrong edit. On scan the merge order
 is: the panel's previous in-memory remap (lowest) → markers → saved session
 (highest). The remap only carries a label across a re-scan when the cut still
 starts on the same frame; falling back to the old row number would label a
-different shot after a re-cut. Undo/redo is a 40-step stack of assignment
-snapshots held in the panel; roster edits (`Add`/`remove character`) are not part
-of it. Marker writes keep their own one-step snapshot (see 3.10).
+different shot after a re-cut. Undo/redo is a 40-step stack of snapshots held in
+the panel; a snapshot carries the assignments, the roster and the reference
+photos, so a character rename undoes as one step. Adding a character is not a
+step of its own (the next edit's snapshot contains it), and marker writes keep
+their own one-step snapshot (see 3.10).
 
 ### 3.8 Build manifests and incremental rebuild
 
@@ -643,7 +664,34 @@ failed write is reported once, not on every keystroke. The panel only reads the
 record when the selected sequence actually changes, so a refresh never clobbers
 edits made in the panel.
 
-### 3.12 Final Cut Pro XML export
+### 3.12 Character references (photo + name)
+
+A character reference is a photo plus the name its bin should carry. The name is
+the roster entry, so it travels with the project through `SPB settings` exactly
+like a hand-typed character. The **photo does not**: `SPB settings` is capped at
+16,000 characters (measured by the self-test), so photos live in their own
+`localStorage` key, `scenepack.builder.references.v1`:
+
+```
+{ [lowercased name]: {name, photo: "data:image/png;base64,…", addedAt} }
+```
+
+- A photo is read through `window.cep.fs` (`showOpenDialog` → `readFile(path,
+  'Base64')`), downscaled to 128 px on a canvas when the host has one, and kept
+  as a JPEG data URL. A host without a canvas (or a headless test) keeps the
+  original data URL and the cap decides.
+- Caps are checked **before** anything is written: 400 KB per photo, 2 MB in
+  total, 60 references. `localStorage` refuses the whole key rather than one
+  value, so the panel reports the refusal instead of losing the map, and it
+  keeps the previous map in memory when the write fails.
+- Only `data:image/(png|jpeg|webp|gif);base64,…` is accepted, on load and on
+  save, so a hand-edited or corrupt record can never put an `http:`,
+  `javascript:` or `file:` URL into an `<img src>`.
+- A photo is keyed by the character name. Renaming moves it (`renameReference`),
+  removing the character or **Reset settings** drops it, and the undo snapshot
+  carries it, so no orphan photo can be left behind by any of those paths.
+
+### 3.13 Final Cut Pro XML export
 
 For handing the edit to Resolve/FCP the panel calls `Sequence.exportAsFinalCutProXML(path)`
 (project-wide: `app.project.exportFinalCutProXML(path, 1)`). The call returns

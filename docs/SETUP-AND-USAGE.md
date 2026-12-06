@@ -133,7 +133,7 @@ which ones, and `-Remove -AlsoResetDebugMode` to undo them later.
 
 1. Open a project and a sequence.
 2. **Window ▸ Extensions ▸ Character Scenepack Builder**.
-3. The header should read `Premiere Pro · hostscript v2.0.0`, with no banner
+3. The header should read `Premiere Pro · hostscript v3.0.0`, with no banner
    underneath. A banner naming two versions means a half-updated install (see
    §7); `Host not connected` also means the JSX failed to evaluate, see §7.
 4. Remote debugging (optional): with the panel open, browse
@@ -228,6 +228,30 @@ and reopening it keeps the labelling; **Undo**/**Redo** (`Ctrl/Cmd+Z`,
 Bins are never deleted, and a character with no assigned cuts is skipped (never
 created empty).
 
+### Character references (photo + name)
+
+A reference is a photo plus the name its bin should carry — useful when several
+characters look alike and you label faster by sight than by name.
+
+1. In **③ Bins & sequence names**, press **Photo…** and pick a PNG, JPEG, WebP or
+   GIF. The photo is shrunk to a card-sized thumbnail and the name is filled from
+   the file name (`Lilith_ref.png` → `Lilith`); type over it if you prefer.
+2. Press **Save reference**. The name joins the roster (if it was not there yet)
+   and its thumbnail appears on the chip and next to the character in the cut
+   table.
+3. To change one, click its chip, edit the name and press **Rename & bin**: the
+   character, every assignment, the existing `<root>/<character>` bin and the
+   sequence inside it (when it still has exactly the old name) are renamed
+   together, and `Ctrl/Cmd+Z` undoes the lot. If the new bin name is already
+   taken the panel says so and changes nothing in the project.
+4. **Remove photo** drops the picture and keeps the character; removing the
+   character, or **Reset settings**, drops the picture too.
+
+Photos stay on this machine (capped at 400 KB each, 2 MB in total and 60
+references). The names travel with the project in the `SPB settings` marker, so
+opening the project elsewhere keeps the roster and the naming — only the
+pictures have to be added again there.
+
 ## 6. Handling the edge cases
 
 | Situation | What the panel does |
@@ -258,6 +282,8 @@ created empty).
 | Banner: panel and hostscript versions differ | A copied install is half-updated. Re-run `tools/install-cep.sh` (or copy `extension/` again), then press ↻ in the header. |
 | A character name is refused | Premiere cannot use it as a bin/sequence name: `/ \ : * ? " < > |`, a trailing dot or space, a Windows device name (`CON`, `NUL`, `COM1`…) or more than 64 characters. Rename it and add it again. |
 | "Settings could not be stored on the sequence" | The record exceeded the marker comment limit (a very large roster). Trim the roster or the naming pattern; the panel keeps working from its local copy. |
+| Reference photo was not saved | The photo is above 400 KB after shrinking, the 2 MB reference budget is full, or this host build has no file dialogs. The log names the limit; remove a reference or pick a smaller image. |
+| "Bin not renamed" after a rename | The project has no `<root>/<character>` bin yet (it will be created with the new name), a bin with the new name already exists, or the host refused the write. The roster rename has already been saved either way. |
 | Reporting a bug | Press **Diagnostics**: both versions, project/sequence, scan summary, settings and the last log lines are copied to the clipboard (or printed into the activity log when the clipboard is unavailable). |
 
 ## 8. Uninstall
