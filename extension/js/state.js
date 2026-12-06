@@ -219,11 +219,42 @@
    * Compares two dotted versions ("1.10.0" > "1.9.9"). Returns -1, 0 or 1.
    * A prerelease suffix sorts before the release it belongs to, and anything
    * unparseable compares equal so a bad tag can never offer a fake update.
+   *
+   * Prerelease identifiers are compared the way semver defines it: numeric
+   * identifiers compare as numbers, so `rc.10` is newer than `rc.9`. A plain
+   * string comparison would order "rc.10" before "rc.9" and stop offering the
+   * tenth release candidate to anyone on the ninth.
    */
+  function comparePre(left, right) {
+    if (left === right) { return 0; }
+    // A version with no prerelease is newer than any prerelease of the same core.
+    if (!left) { return 1; }
+    if (!right) { return -1; }
+    var a = left.split('.'), b = right.split('.');
+    var len = Math.max(a.length, b.length);
+    for (var i = 0; i < len; i++) {
+      var x = a[i], y = b[i];
+      // A shorter identifier list is lower: 1.0.0-rc < 1.0.0-rc.1
+      if (x === undefined) { return -1; }
+      if (y === undefined) { return 1; }
+      var nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+      if (nx && ny) {
+        var dx = Number(x), dy = Number(y);
+        if (dx !== dy) { return dx < dy ? -1 : 1; }
+      } else if (nx !== ny) {
+        // Numeric identifiers always have lower precedence than alphanumeric.
+        return nx ? -1 : 1;
+      } else if (x !== y) {
+        return x < y ? -1 : 1;
+      }
+    }
+    return 0;
+  }
+
   function compareVersions(a, b) {
     function parse(value) {
       var match = String(value == null ? '' : value).replace(/^v/i, '')
-        .match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?/);
+        .match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?$/);
       if (!match) { return null; }
       return { parts: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] || '' };
     }
@@ -232,10 +263,7 @@
     for (var i = 0; i < 3; i++) {
       if (left.parts[i] !== right.parts[i]) { return left.parts[i] < right.parts[i] ? -1 : 1; }
     }
-    if (left.pre === right.pre) { return 0; }
-    if (!left.pre) { return 1; }
-    if (!right.pre) { return -1; }
-    return left.pre < right.pre ? -1 : 1;
+    return comparePre(left.pre, right.pre);
   }
 
   function pad2(n) { return (n < 10 ? '0' : '') + n; }

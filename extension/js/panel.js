@@ -131,8 +131,23 @@
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
   }
 
+  /**
+   * Relative luminance of a host skin colour.
+   *
+   * CEP's appSkinInfo reports 0-255 channels; UXP and some hosts report the
+   * same fields as 0-1 floats. Dividing a 0-1 colour by 255 always yields ~0,
+   * which pins the panel to the dark theme with no way to notice. Detect the
+   * scale instead of assuming one, and fall back to a mid value for a colour
+   * that cannot be read at all (so the host default wins rather than a guess).
+   */
   function luminanceRgb(color) {
-    return (0.2126 * (color.red || 0) + 0.7152 * (color.green || 0) + 0.0722 * (color.blue || 0)) / 255;
+    if (!color) { return 0.5; }
+    var r = Number(color.red), g = Number(color.green), b = Number(color.blue);
+    if (!isFinite(r) || !isFinite(g) || !isFinite(b)) { return 0.5; }
+    // Any channel above 1 can only be a 0-255 scale.
+    var max = Math.max(r, g, b);
+    var scale = (max <= 1 && max > 0) ? 1 : 255;
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / scale;
   }
 
   function applyTheme() {
@@ -470,18 +485,40 @@
   }
 
   /* ── scanning ────────────────────────────────────────────────────────── */
+  /**
+   * Carries labels across a re-scan of the same sequence.
+   *
+   * Matching is by tick position within half a frame rather than by an exact
+   * frame bucket: a re-scan of an unchanged sequence can report a start a few
+   * ticks off (rounding inside Premiere), and an exact bucket turned that into
+   * "your labels were lost". A cut that genuinely moved further than that still
+   * loses its labels, which is the point — markers and the saved session are the
+   * proper restore paths for a re-cut sequence.
+   */
   function remapAssignments(oldCuts, oldAssignments, newCuts, newFps) {
     var out = {};
     if (!oldCuts || !oldCuts.length) { return out; }
     var frame = Math.max(1, TC.frameTicks(newFps || 25));
+    var tol = Math.max(1, Math.round(frame / 2));
+    // Bucketed by whole frames, then probed one bucket either side, so the
+    // scan stays linear instead of comparing every cut against every cut.
     var byStart = {};
-    oldCuts.forEach(function (cut) { byStart[Math.round(cut.start / frame)] = cut.index; });
-    // Only a cut that still starts at the same frame keeps its labels. Falling
-    // back to the old row number would silently label a different shot after a
-    // re-cut; markers and the saved session are the proper restore paths.
+    oldCuts.forEach(function (cut) {
+      var key = Math.round(cut.start / frame);
+      if (!byStart[key]) { byStart[key] = []; }
+      byStart[key].push(cut);
+    });
     newCuts.forEach(function (cut) {
-      var oldIndex = byStart[Math.round(cut.start / frame)];
-      var names = (oldIndex === undefined) ? null : oldAssignments[oldIndex];
+      var key = Math.round(cut.start / frame);
+      var best = null, bestDelta = Infinity;
+      [key - 1, key, key + 1].forEach(function (k) {
+        (byStart[k] || []).forEach(function (old) {
+          var delta = Math.abs(old.start - cut.start);
+          if (delta < bestDelta) { best = old; bestDelta = delta; }
+        });
+      });
+      if (!best || bestDelta > tol) { return; }
+      var names = oldAssignments[best.index];
       if (names && names.length) { out[cut.index] = names.slice(); }
     });
     return out;
@@ -1443,6 +1480,7 @@
     var aborted = false;
 
     state.cancelRequested = false;
+    buildTouched = false;
     $('btnCancelBuild').hidden = false;
     $('btnCancelBuild').disabled = false;
 
@@ -1544,6 +1582,7 @@
       payload.forEach(function (entry, i) {
         chain = chain.then(function () {
           if (state.cancelRequested) { return; }
+          buildTouched = true;
           setProgress(i / total, 'Building ' + entry.character + ' (' + (i + 1) + '/' + total + ')');
           setStatus('Building ' + entry.character + '\u2026');
           return host.call('buildCharacter', {
@@ -1595,7 +1634,10 @@
         log('Finished: ' + inserted + ' clip(s) inserted, ' + skipped + ' skipped' +
           (skippedUnchanged ? ', ' + skippedUnchanged + ' unchanged character(s) left as they were' : '') + '.', 'ok');
       } else {
+        // Every character failed. The journal recorded sequences that the build
+        // then did not create, and Undo would delete them — drop it.
         setStatus('Nothing was built', 'warn');
+        if (buildTouched) { discardUnusedJournal(sequenceId, 'the build created nothing'); }
       }
       setBusy(false);
     }).catch(function (err) {
@@ -1729,6 +1771,15 @@
    */
   var buildJournal = null;
 
+  /**
+   * True once at least one character of the current build has actually been
+   * attempted. The journal is written before the first insert so that an undo
+   * exists, which also means a build cancelled at the confirmation prompt or
+   * skipped as "nothing to rebuild" would otherwise leave a record claiming
+   * sequences it never created — and Undo would then delete them.
+   */
+  var buildTouched = false;
+
   function refreshBuildJournal() {
     var button = $('btnUndoBuild');
     if (!button) { return; }
@@ -1749,6 +1800,23 @@
     }).catch(function () {
       buildJournal = null;
       button.disabled = true;
+    });
+  }
+
+  /**
+   * Drops a journal that was written for a build which then did nothing, so
+   * "Undo last build" cannot delete a sequence the user created by hand.
+   */
+  function discardUnusedJournal(sequenceId, reason) {
+    host.call('clearBuildJournal', { sequenceId: sequenceId }).then(function (res) {
+      if (res && res.cleared) {
+        log('The unused undo record was removed (' + reason + ').', '');
+      }
+      refreshBuildJournal();
+    }).catch(function () {
+      // Not fatal: the record is only a convenience, and refreshBuildJournal
+      // will simply keep offering it.
+      refreshBuildJournal();
     });
   }
 
@@ -1796,6 +1864,46 @@
     });
   }
 
+  /**
+   * Reads the `SPB manifest` off the selected sequence and prints it.
+   *
+   * The host has exposed readManifest since 1.0, but nothing in the panel ever
+   * called it, so the only way to see what a build recorded was to open the
+   * Markers panel and read JSON out of a marker comment by hand.
+   */
+  function showBuildInfo() {
+    var sequenceId = $('seqSelect') ? $('seqSelect').value : '';
+    if (!sequenceId) { log('Choose a sequence first.', 'err'); return; }
+    host.call('readManifest', { sequenceId: sequenceId }).then(function (res) {
+      // The user can switch sequences while this round-trip is in flight; the
+      // answer then belongs to the sequence they left, not the one on screen.
+      if ($('seqSelect') && $('seqSelect').value !== sequenceId) {
+        log('Build info arrived for a sequence that is no longer selected; showing it anyway ' +
+          'for "' + (res && res.sequenceName ? res.sequenceName : sequenceId) + '".', '');
+      }
+      if (!res || !res.manifest) {
+        log('No build has been recorded on "' + (res && res.sequenceName ? res.sequenceName : sequenceId) +
+          '": build a scenepack here first.', 'warn');
+        return;
+      }
+      var m = res.manifest;
+      log('Build info for "' + (res.sequenceName || sequenceId) + '":', 'ok');
+      log('  character: ' + (m.character || '?') + ' \u00b7 ' + (m.cutCount || 0) + ' cut(s) \u00b7 ' +
+        TC.humanDuration(m.durationTicks || 0), '');
+      log('  built ' + String(m.builtAt || 'unknown').replace('T', ' ').slice(0, 19) +
+        ' from "' + (m.sourceName || '?') + '"', '');
+      log('  verified: ' + (m.verified ? 'yes' : 'no') + ' \u00b7 complete: ' +
+        (m.complete ? 'yes' : 'no'), m.complete ? '' : 'warn');
+      (m.problems || []).forEach(function (p) { log('    ' + p, 'warn'); });
+      if (!m.complete && !(m.problems || []).length) {
+        log('    the record predates the problem list, or the build was interrupted before it finished.',
+          'warn');
+      }
+    }).catch(function (err) {
+      log('Could not read the build record: ' + err.message, 'warn');
+    });
+  }
+
   /* ── batch build across a bin ─────────────────────────────────────────── */
   /*
    * A bin of Main (Cut) sequences is built by replaying each sequence's own
@@ -1821,6 +1929,10 @@
         select.appendChild(empty);
       }
       if (previous) { select.value = previous; }
+      if (res.truncated) {
+        log('The bin list stops at 6 levels of nesting: ' + res.truncated +
+          ' deeper bin(s) are not shown. Use a shallower bin for Batch build.', 'warn');
+      }
     }).catch(function (err) {
       log('Could not read the project bins: ' + err.message, 'warn');
     });
@@ -1832,6 +1944,7 @@
     var vtIndex = Number($('videoTrackSelect').value || 0);
     var opts = collectOptions();
     var results = [];
+    var recorded = [];
 
     state.cancelRequested = false;
     $('btnCancelBuild').hidden = false;
@@ -1876,6 +1989,12 @@
               if (!journal.available && journal.reason) {
                 log('  ' + seq.name + ': undo not available \u2014 ' + journal.reason, 'warn');
               }
+              // Each sequence in the bin carries its own journal, but "Undo last
+              // build" only ever reads the one on the sequence in the picker. Say
+              // which sequence it is so the button is not mistaken for a batch
+              // undo, and name the sequences that can be undone from their own
+              // picker entry.
+              if (journal.available) { recorded.push(seq.name); }
               var inserted = 0, failed = 0, built = 0;
               var inner = Promise.resolve();
               plan.forEach(function (entry) {
@@ -1917,6 +2036,10 @@
       log('Batch finished: ' + ok + '/' + results.length + ' sequence(s) built, ' +
         inserted + ' clip(s) inserted' + (state.cancelRequested ? ' (cancelled)' : '') + '.',
         ok === results.length ? 'ok' : 'warn');
+      if (recorded.length) {
+        log('  Undo records were written on ' + recorded.length + ' sequence(s): ' + recorded.join(', ') +
+          '. "Undo last build" reverts the sequence in the picker \u2014 pick one of these to undo it.', '');
+      }
       setStatus('Batch finished', ok === results.length ? 'ok' : 'warn');
       setProgress(1, state.cancelRequested ? 'Cancelled' : 'Done');
       return refreshSequences().catch(function () { return null; });
@@ -2024,14 +2147,21 @@
     return requestJson(UPDATE_URL, 6000).then(function (release) {
       // A prerelease is for testers: never offer it as an update.
       var version = (release && release.prerelease) ? '' : String((release && release.tag_name) || '').replace(/^v/i, '');
+      var previous = (cached && cached.dismissedVersion) || '';
       var info = {
         version: version,
         url: (release && release.html_url) || '',
-        checkedAt: now,
-        dismissedVersion: (cached && cached.dismissedVersion) || ''
+        // Stamped when the answer arrived, not when the request left: a slow
+        // request would otherwise write a cache entry that is already stale.
+        checkedAt: new Date().getTime(),
+        // A dismissal only silences the version it named. Once a newer release
+        // exists, the old dismissal must not keep hiding the banner forever.
+        dismissedVersion: (previous && version && version !== previous) ? '' : previous
       };
       writeUpdateCache(info);
-      if (version && S.compareVersions(version, PANEL_VERSION) > 0) { showUpdateBanner(info); }
+      if (version && S.compareVersions(version, PANEL_VERSION) > 0 && info.dismissedVersion !== version) {
+        showUpdateBanner(info);
+      }
       return info;
     }).catch(function (err) {
       log('Update check skipped: ' + err.message, '');
@@ -2045,20 +2175,28 @@
    * history, settings). This lists them across the project and offers to drop
    * them from the scanned sequence, so invisible state stays auditable.
    */
+  /** A sequence carries panel data of some kind (the build record included). */
+  function hasRecords(row) {
+    return !!(row && (row.hasManifest || row.hasMarkerMemory || row.hasSettings || row.hasBuildJournal));
+  }
+
   function projectRecords() {
     if (!state.sequences.length) { log('No sequences to inspect.', 'warn'); return; }
     setBusy(true);
     setStatus('Reading project records\u2026');
     host.call('projectRecords', {}).then(function (res) {
+      // The host counts characters, not bytes. Calling that "KB" overstated the
+      // size (and made a 14,000-char record look like 13.7 KB of project data).
       log('Project records: ' + res.withRecords + ' of ' + res.sequenceCount +
-        ' sequence(s) carry panel data (' + (res.totalBytes / 1024).toFixed(1) + ' KB).',
+        ' sequence(s) carry panel data (' + res.totalBytes.toLocaleString() + ' character(s)).',
         res.withRecords ? 'ok' : '');
       res.sequences.forEach(function (row) {
-        if (!row.hasManifest && !row.hasMarkerMemory && !row.hasSettings) { return; }
+        if (!hasRecords(row)) { return; }
         var bits = [];
         if (row.hasManifest) { bits.push('manifest'); }
         if (row.hasMarkerMemory) { bits.push('marker history'); }
         if (row.hasSettings) { bits.push('settings'); }
+        if (row.hasBuildJournal) { bits.push('build record'); }
         log('  ' + row.name + ': ' + bits.join(', ') + ' \u00b7 ' + row.recordsBytes + ' B' +
           (row.error ? ' \u00b7 ' + row.error : ''), row.error ? 'warn' : '');
       });
@@ -2068,14 +2206,14 @@
       if (sequenceId) {
         res.sequences.forEach(function (r) { if (r.sequenceId === sequenceId) { row = r; } });
       }
-      if (!row || (!row.hasManifest && !row.hasMarkerMemory && !row.hasSettings)) {
+      if (!row || !hasRecords(row)) {
         setBusy(false);
         setStatus('Records listed', 'ok');
         return;
       }
       var go = typeof window.confirm === 'function'
         ? window.confirm('Delete the stored settings and marker history for "' + row.name + '"?\n\n' +
-          'The markers on the timeline and the build manifest are not touched.')
+          'The markers on the timeline, the build manifest and the last-build undo record are not touched.')
         : false;
       if (!go) {
         setBusy(false);
@@ -2103,20 +2241,55 @@
      reload and a project opened on another machine. This cache only saves a
      host round-trip when the button is repainted. */
   var markerMemoryCache = {};
+  // The store itself lives on the sequence now, so this is only a paint cache —
+  // but a long session across many sequences would still accumulate one entry
+  // per sequence + prefix and never release any of them.
+  var MARKER_CACHE_LIMIT = 8;
+  // Recency order, oldest first. Object key order only tracks insertion, so
+  // re-reading an existing entry would otherwise not mark it as recently used
+  // and the entry the panel is showing could be evicted out from under it.
+  var markerCacheOrder = [];
 
   function markerMemoryKey(sequenceId, prefix) {
     return String(sequenceId || '') + '|' + String(prefix == null ? '' : prefix);
   }
 
+  function touchMarkerCache(key) {
+    var at = markerCacheOrder.indexOf(key);
+    if (at >= 0) { markerCacheOrder.splice(at, 1); }
+    markerCacheOrder.push(key);
+  }
+
+  function pruneMarkerCache(keepKey) {
+    var keys = Object.keys(markerMemoryCache);
+    if (keys.length <= MARKER_CACHE_LIMIT) { return; }
+    // Evict least-recently-used first, never the entry being written.
+    for (var i = 0; i < markerCacheOrder.length && Object.keys(markerMemoryCache).length > MARKER_CACHE_LIMIT; i++) {
+      var key = markerCacheOrder[i];
+      if (key !== keepKey && markerMemoryCache[key]) { delete markerMemoryCache[key]; }
+    }
+    markerCacheOrder = markerCacheOrder.filter(function (k) { return !!markerMemoryCache[k]; });
+  }
+
   function cachedMarkerMemory(sequenceId, prefix) {
     if (!sequenceId) { return null; }
-    return markerMemoryCache[markerMemoryKey(sequenceId, prefix)] || null;
+    var key = markerMemoryKey(sequenceId, prefix);
+    var hit = markerMemoryCache[key] || null;
+    // A read counts as a use: this is what keeps the visible entry alive.
+    if (hit) { touchMarkerCache(key); }
+    return hit;
   }
 
   function setCachedMarkerMemory(sequenceId, prefix, memory) {
     var key = markerMemoryKey(sequenceId, prefix);
-    if (memory) { markerMemoryCache[key] = memory; }
-    else { delete markerMemoryCache[key]; }
+    if (memory) {
+      markerMemoryCache[key] = memory;
+      touchMarkerCache(key);
+      pruneMarkerCache(key);
+    } else {
+      delete markerMemoryCache[key];
+      markerCacheOrder = markerCacheOrder.filter(function (k) { return k !== key; });
+    }
   }
 
   function loadMarkerMemory(sequenceId, prefix) {
@@ -2945,6 +3118,7 @@
     on($('btnForgetMarkers'), 'click', forgetMarkerMemory);
     on($('btnDiagnostics'), 'click', diagnostics);
     on($('btnRecords'), 'click', projectRecords);
+    on($('btnBuildInfo'), 'click', showBuildInfo);
     on($('btnResetSettings'), 'click', resetSettings);
     on($('btnKeepProjectSettings'), 'click', keepProjectSettings);
     on($('btnUseMySettings'), 'click', useLocalSettings);

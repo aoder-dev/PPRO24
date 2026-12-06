@@ -123,7 +123,18 @@ async function boot(options) {
     },
     getSystemPath() { return 'file:///C:/extension'; },
     getHostEnvironment() {
-      return JSON.stringify({ appSkinInfo: { panelBackgroundColor: { color: { red: 35, green: 35, blue: 35 } } } });
+      // appSkinInfo.channelStyle lets a test pick the 0-255 scale CEP uses or
+      // the 0-1 float scale some hosts report; the panel must handle both.
+      const style = opts.channelStyle || 'byte';
+      const toChannel = (v) => (style === 'float' ? v / 255 : v);
+      const base = opts.panelColor || (opts.lightSkin ? { red: 235, green: 235, blue: 235 } : { red: 35, green: 35, blue: 35 });
+      return JSON.stringify({
+        appSkinInfo: {
+          panelBackgroundColor: {
+            color: { red: toChannel(base.red), green: toChannel(base.green), blue: toChannel(base.blue) }
+          }
+        }
+      });
     },
     addEventListener() {},
     getExtensionId() { return 'com.scenepack.builder.panel'; }
@@ -754,6 +765,68 @@ async function main() {
       if (restore.indexOf('kept by hand') < 0) { throw new Error('the stored snapshot was not sent: ' + restore); }
       if (d.getElementById('logBody').textContent.indexOf('Restored 1 marker(s)') < 0) {
         throw new Error('the restore result was not logged');
+      }
+    });
+    app.window.close();
+  }
+
+  /*
+   * The paint cache is bounded because the host store is per sequence, but a
+   * bounded cache must not evict the entry the panel is currently showing.
+   */
+  console.log('\nMarker memory cache stays bounded');
+  {
+    const sequences = [];
+    for (let i = 0; i < 14; i++) { sequences.push({ name: 'S' + i, sequenceId: 'seq' + i, fps: FPS, videoTracks: 2, audioTracks: 1 }); }
+    const app = await boot({
+      settings: { characters: ['Lilith'] },
+      onEval: (script) => {
+        if (commandOf(script) === 'getSequences') {
+          return JSON.stringify({ ok: true, data: { sequences: sequences, activeSequenceId: 'seq0' } });
+        }
+        if (commandOf(script) === 'readMarkerMemory') {
+          const args = argsOf(script);
+          return JSON.stringify({
+            ok: true,
+            data: {
+              sequenceId: args.sequenceId, prefix: 'Char: ',
+              memory: {
+                prefix: 'Char: ',
+                previous: [],
+                snapshot: [{ start: 0, name: 'Char: ' + args.sequenceId, comments: '' }],
+                savedAt: '2026-12-05T00:00:00.000Z'
+              }
+            }
+          });
+        }
+        return defaultEval(script);
+      }
+    });
+    const d = app.document;
+    await settle(app.window, 6);
+
+    const pick = d.getElementById('seqSelect');
+    for (let i = 1; i < 12; i++) {
+      pick.value = 'seq' + i;
+      pick.dispatchEvent(new app.window.Event('change'));
+      await settle(app.window, 3);
+    }
+    // Go back to the first one: reading it again must count as a use.
+    pick.value = 'seq0';
+    pick.dispatchEvent(new app.window.Event('change'));
+    await settle(app.window, 4);
+
+    await ok('offers undo for the sequence revisited last', () => {
+      if (d.getElementById('btnUndoMarkers').disabled) {
+        throw new Error('the recently-read entry was evicted out of the cache');
+      }
+    });
+    await ok('revisiting a sequence re-reads it from the host', () => {
+      // Every picker change re-reads: the cache is a paint aid, never a reason
+      // to skip the host, so a stale snapshot cannot survive a round trip.
+      const reads = app.calls.filter((s) => commandOf(s) === 'readMarkerMemory');
+      if (reads.length < 12) {
+        throw new Error('only ' + reads.length + ' reads for 12 sequence changes');
       }
     });
     app.window.close();
@@ -1832,6 +1905,47 @@ async function main() {
       }
     });
     app.window.close();
+  }
+
+  /*
+   * The theme branch read host skin colours as 0-255 only. A host that reports
+   * 0-1 floats made every channel divide to ~0, so the panel was always dark
+   * and could never switch to the light theme. Both scales are cheap to prove.
+   */
+  console.log('\nTheme from the host skin');
+  {
+    const themes = [];
+    for (const style of ['byte', 'float']) {
+      for (const light of [false, true]) {
+        const app = await boot({ channelStyle: style, lightSkin: light });
+        await settle(app.window, 2);
+        themes.push({
+          style, light,
+          theme: app.document.body.getAttribute('data-theme')
+        });
+        app.window.close();
+      }
+    }
+    await ok('reads a dark 0-255 skin as dark', () => {
+      const hit = themes.find((t) => t.style === 'byte' && !t.light);
+      if (hit.theme !== 'dark') { throw new Error('got ' + hit.theme); }
+    });
+    await ok('reads a light 0-255 skin as light', () => {
+      const hit = themes.find((t) => t.style === 'byte' && t.light);
+      if (hit.theme !== 'light') { throw new Error('got ' + hit.theme); }
+    });
+    await ok('reads a 0-1 float skin on the same scale as 0-255', () => {
+      const byte = themes.find((t) => t.style === 'byte' && !t.light);
+      const flt = themes.find((t) => t.style === 'float' && !t.light);
+      if (flt.theme !== byte.theme) {
+        throw new Error('float skin read as ' + flt.theme + ', byte skin as ' + byte.theme);
+      }
+      const byteLight = themes.find((t) => t.style === 'byte' && t.light);
+      const fltLight = themes.find((t) => t.style === 'float' && t.light);
+      if (fltLight.theme !== byteLight.theme) {
+        throw new Error('a light float skin read as ' + fltLight.theme + ', byte as ' + byteLight.theme);
+      }
+    });
   }
 
   console.log('\n' + checks + ' panel checks passed.');

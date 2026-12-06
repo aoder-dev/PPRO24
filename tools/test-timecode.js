@@ -168,9 +168,39 @@ ok('humanDuration boundaries', () => {
   assert.strictEqual(TC.humanDuration(0), '0.0s');
   assert.strictEqual(TC.humanDuration(TPS * 3.2), '3.2s');
   assert.strictEqual(TC.humanDuration(Math.round(TPS * 59.9)), '59.9s');
+  // 59.96s rounds to "60.0s" in one decimal, which is not a duration anyone
+  // should read: the switch to m:ss happens there, not at a whole minute.
+  assert.strictEqual(TC.humanDuration(Math.round(TPS * 59.96)), '1:00');
   assert.strictEqual(TC.humanDuration(TPS * 60), '1:00');
   assert.strictEqual(TC.humanDuration(TPS * 61), '1:01');
+  assert.strictEqual(TC.humanDuration(TPS * 119.7), '2:00');
   assert.strictEqual(TC.humanDuration(TPS * 3661), '61:01');
+});
+
+ok('humanDuration survives nonsense instead of printing NaN', () => {
+  assert.strictEqual(TC.humanDuration(NaN), '0.0s');
+  assert.strictEqual(TC.humanDuration(Infinity), '0.0s');
+  assert.strictEqual(TC.humanDuration(-5 * TPS), '0.0s');
+});
+
+ok('timecodeToTicks rejects fields that cannot exist', () => {
+  // 99:99:99:99 used to be accepted and turned into a cut far off the timeline.
+  assert.strictEqual(TC.timecodeToTicks('99:99:99:99', 24), -1, 'minutes/seconds out of range');
+  assert.strictEqual(TC.timecodeToTicks('00:60:00:00', 24), -1, '60 minutes');
+  assert.strictEqual(TC.timecodeToTicks('00:00:60:00', 24), -1, '60 seconds');
+  assert.strictEqual(TC.timecodeToTicks('00:00:00:24', 24), -1, 'frame 24 at 24 fps');
+  assert.strictEqual(TC.timecodeToTicks('00:00:00:23', 24), TC.framesToTicks(23, 24));
+  const ticks = TC.timecodeToTicks('01:23:45:06', 24);
+  assert.ok(ticks > 0, 'a valid timecode still parses');
+});
+
+ok('timecodeToTicks rejects the dropped numbers in drop-frame', () => {
+  // 00:01:00;00 and ;01 are skipped at 29.97: they are not real positions.
+  assert.strictEqual(TC.timecodeToTicks('00:01:00;00', 29.97), -1);
+  assert.strictEqual(TC.timecodeToTicks('00:01:00;01', 29.97), -1);
+  assert.ok(TC.timecodeToTicks('00:01:00;02', 29.97) >= 0, ';02 is the first real frame');
+  // Every tenth minute keeps 00 and 01.
+  assert.ok(TC.timecodeToTicks('00:10:00;00', 29.97) >= 0, 'the tenth minute is not skipped');
 });
 
 console.log('\n' + checks + ' timecode checks, ' +

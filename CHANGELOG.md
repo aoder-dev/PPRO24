@@ -6,6 +6,72 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Build info button.** Reads the `SPB manifest` off the selected sequence and
+  prints the character, cut count, duration, build time, source and verification
+  state. The host has exposed `readManifest` since 1.0, but nothing in the panel
+  ever called it — the only way to see what a build recorded was to open the
+  Markers panel and read JSON out of a marker comment by hand.
+- The manifest now records **why** a build came out incomplete (`problems`), plus
+  `requestedCuts` and `insertedCount`, so "verified: no" is actionable.
+- `clearBuildJournal` command, used to drop an undo record for a build that
+  created nothing.
+- `_Previous builds` is now **pruned to three copies per sequence**. Every copy
+  is a full sequence of clip references, so an unbounded bin made the `.prproj`
+  grow on every rebuild. Copies renamed by hand are never touched.
+
+### Changed
+
+- **`npm run check` runs on Windows.** The checks moved from `tools/check.sh` to
+  `tools/check.js` (Node only); the shell script is now a one-line shim, and CI
+  and the release workflow call the Node runner. Premiere Pro is Windows/macOS
+  only, so the previous bash-only runner could not be used where the panel is
+  actually installed.
+- The marker-history record keeps the newest **eight prefixes** instead of
+  growing one entry per prefix ever written.
+- The records report counts the build record as panel data and reports sizes in
+  characters rather than labelling a character count "KB".
+- `Docs`: `check.sh` references updated to `check.js`.
+
+### Fixed
+
+- **`compareVersions` sorted `rc.10` before `rc.9`.** Prerelease identifiers were
+  compared as text, so the tenth release candidate was never offered to anyone
+  on the ninth — and the release workflow only allows `-rc.<n>` tags.
+- **Diagnostics never wrote next to the project.** `app.project.path` is the
+  `.prproj` file, and a `Folder` built from a file path never exists, so the
+  "beside the project" branch silently fell through to the desktop every time.
+  The test fixture asserted the broken behaviour because its `Folder` stub
+  claimed every path existed.
+- **A source mark at tick 0 was treated as no mark.** An untrimmed master clip
+  reports in point 0, which captured as "absent", so `spbRestoreMarks` cleared it
+  and every build mutated the source clips it touched.
+- **Master clip marks were not restored when the insert loop threw.** The restore
+  ran after the loop with no `finally`, so an unexpected error left the project
+  holding the build's in/out points permanently.
+- **`humanDuration` could print `60.0s`.** The m:ss switch happened at a whole
+  minute rather than where the one-decimal form would read 60.0.
+- **`timecodeToTicks` accepted impossible timecode.** `99:99:99:99` became a cut
+  far off the timeline; minutes, seconds, frame numbers and the dropped numbers
+  of drop-frame timecode are now rejected.
+- **An `audioSampleRate` mismatch warned on every build.** A freshly created
+  sequence can report 0, and that was compared against the source rate.
+- **Clearing marker history destroyed the build record.** The `markers` scope
+  included `SPB build`, so a cleanup action silently removed the last build's
+  undo; only `scope: all` drops it now.
+- A sequence change made while `readManifest` was in flight is reported instead
+  of being attributed to the wrong sequence.
+- The previous-build prune grouped multi-word character names correctly and
+  reports copies it could not delete instead of leaving them silently.
+- Rescanning an unchanged sequence no longer loses labels to sub-frame rounding
+  in the reported cut start (half-frame tolerance, as the import path already had).
+- The panel reads host skin colours on both scales: CEP reports 0-255 channels
+  but some hosts report 0-1 floats, and dividing those by 255 pinned the panel to
+  the dark theme forever.
+- The update banner no longer stays dismissed after a newer release appears, and
+  its cache is stamped when the answer arrives rather than when the request left.
+
 ## [2.0.0] - 2026-12-05
 
 ### Added

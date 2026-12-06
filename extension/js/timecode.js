@@ -70,22 +70,36 @@
     if (!m) return -1;
     var nominal = Math.max(1, Math.round(fps || 25));
     var hh = +m[1], mm = +m[2], ss = +m[3], ff = +m[4];
-    var frames = (hh * 3600 + mm * 60 + ss) * nominal + ff;
+    // A field out of range is a typo in an imported file, not a position.
+    if (mm > 59 || ss > 59 || ff >= nominal) { return -1; }
+    var dropFrames = 0;
     if (isDropFrame(fps)) {
+      dropFrames = Math.round((fps || 30) * 0.066666);
+      // Drop-frame timecode has no frame numbers below the drop count at the
+      // start of a minute that is not a multiple of ten.
+      if (ss === 0 && ff < dropFrames && (mm % 10) !== 0) { return -1; }
+    }
+    var frames = (hh * 3600 + mm * 60 + ss) * nominal + ff;
+    if (dropFrames) {
       // Drop-frame timecode skips numbers, not actual frames. Undo the skip
       // so the result is the same frame index framesToTimecode() started from:
       // 2 frames per minute (4 at 59.94), except every 10th minute.
-      var dropFrames = Math.round((fps || 30) * 0.066666);
       var totalMinutes = hh * 60 + mm;
       frames -= dropFrames * (totalMinutes - Math.floor(totalMinutes / 10));
     }
-    return framesToTicks(frames, fps);
+    return frames < 0 ? -1 : framesToTicks(frames, fps);
   }
 
   /** Compact duration for meta lines: "3.2s", "1:04", "12:03" */
   function humanDuration(ticks) {
     var secs = ticks / TICKS_PER_SECOND;
-    if (secs < 60) return secs.toFixed(1) + 's';
+    if (!isFinite(secs) || secs < 0) { secs = 0; }
+    // The sub-minute form prints exactly one decimal, so the switch to m:ss has
+    // to happen where that decimal would read "60.0" — not at a whole minute.
+    // Rounding to tenths first also keeps 59.9s reading "59.9s" (a plain
+    // Math.round(secs) < 60 test turned it into "1:00").
+    var tenths = Math.round(secs * 10);
+    if (tenths < 600) { return (tenths / 10).toFixed(1) + 's'; }
     var total = Math.round(secs);
     var m = Math.floor(total / 60);
     var s = total % 60;

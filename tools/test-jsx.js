@@ -69,6 +69,8 @@ function makeMedia(name, mediaPath, nodeId, frames) {
     isSequence() { return false; },
     getMediaPath() { return mediaPath; },
     getProjectMetadata() { return ''; },                    // force the getOutPoint path
+    // Only an absent mark is null. A mark at tick 0 is a real Time object, which
+    // is the distinction the build used to collapse (and then clear).
     getInPoint() { return item._in === null ? null : { ticks: item._in }; },
     getOutPoint() { return { ticks: item._out === null ? item.durationTicks : item._out }; },
     setInPoint(ticks) { item._in = ticks; return true; },
@@ -702,6 +704,47 @@ console.log('\nContiguous build');
   });
 }
 
+/* ── 6b. a source mark at tick 0 is a mark, not the absence of one ───── */
+console.log('\nSource marks at tick 0');
+{
+  // An untrimmed master clip reports an in point of exactly 0. Treating that
+  // as "no mark" made the build clear the in point and leave the clip mutated.
+  const project = makeProject();
+  buildSourceSequence(project, {
+    clips: [{ start: 0, frames: 30, in: 0, out: 20, audio: false }]
+  });
+  // The layout builder only puts the media item in the root bin, so reach it there.
+  const media = project.rootItem._children.find((c) => c.nodeId === 'node-media-1');
+  assert.ok(media, 'the fixture media item is in the root bin');
+  // A clip with in:0 reports a real mark at tick 0, not an absent one.
+  media._in = 0;
+
+  const cuts = [{
+    index: 1, start: 0, end: f(20), clipName: 'shot 1',
+    mediaId: media.nodeId, mediaPath: media.getMediaPath(),
+    mediaDuration: media.durationTicks, inPoint: 0, outPoint: f(20)
+  }];
+  const res = invoke(loadHost(project), 'buildCharacter', {
+    sourceSequenceId: 'src',
+    character: 'Zero',
+    cuts,
+    options: {
+      rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+      existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+      handles: { enabled: false, frames: 0 }
+    }
+  });
+
+  ok('the build succeeds with an in mark of 0', () => {
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.data.inserted, 1);
+  });
+  ok('the in mark of 0 is restored, not cleared', () => {
+    assert.strictEqual(media._in, 0,
+      'in mark is ' + media._in + ' (null means the build cleared a mark the user had)');
+  });
+}
+
 /* ── 7. handles, timecode placement, linked audio ───────────────────── */
 console.log('\nHandles, timecode placement, audio');
 {
@@ -865,6 +908,38 @@ console.log('\nPanel modules (timecode.js, state.js)');
     assert.strictEqual(TC.humanDuration(TC.TICKS_PER_SECOND * 119.7), '2:00');
     assert.strictEqual(TC.humanDuration(TC.TICKS_PER_SECOND * 61.2), '1:01');
     assert.strictEqual(TC.humanDuration(TC.TICKS_PER_SECOND * 3.2), '3.2s');
+  });
+  /*
+   * The update banner is the only user of compareVersions, and a mistake there
+   * is invisible until a release: an rc.10 that sorts below rc.9 is simply
+   * never offered. These cases are the whole contract.
+   */
+  ok('orders release versions numerically', () => {
+    assert.strictEqual(S.compareVersions('1.10.0', '1.9.9'), 1);
+    assert.strictEqual(S.compareVersions('1.9.9', '1.10.0'), -1);
+    assert.strictEqual(S.compareVersions('2.0.0', '2.0.0'), 0);
+    assert.strictEqual(S.compareVersions('v2.0.0', '2.0.0'), 0, 'a leading v is tolerated');
+    assert.strictEqual(S.compareVersions('2.0.1', '2.0.0'), 1);
+  });
+  ok('sorts a prerelease below its own release', () => {
+    assert.strictEqual(S.compareVersions('2.0.1-rc.1', '2.0.1'), -1);
+    assert.strictEqual(S.compareVersions('2.0.1', '2.0.1-rc.1'), 1);
+    assert.strictEqual(S.compareVersions('2.0.0-rc.99', '2.0.1-rc.1'), -1, 'core wins before pre');
+  });
+  ok('compares prerelease identifiers as numbers, not text', () => {
+    // The bug this replaced: string order put "rc.10" before "rc.9", so the
+    // tenth release candidate was never offered to anyone on the ninth.
+    assert.strictEqual(S.compareVersions('2.0.1-rc.10', '2.0.1-rc.9'), 1);
+    assert.strictEqual(S.compareVersions('2.0.1-rc.9', '2.0.1-rc.10'), -1);
+    assert.strictEqual(S.compareVersions('2.0.1-rc.2', '2.0.1-rc.10'), -1);
+    assert.strictEqual(S.compareVersions('2.0.1-rc.1', '2.0.1-rc.1'), 0);
+    assert.strictEqual(S.compareVersions('2.0.1-alpha', '2.0.1-beta'), -1, 'text identifiers still order');
+    assert.strictEqual(S.compareVersions('2.0.1-rc', '2.0.1-rc.1'), -1, 'a prefix sorts below its own .1');
+  });
+  ok('compares equal rather than guessing on an unparseable version', () => {
+    assert.strictEqual(S.compareVersions('banana', '2.0.0'), 0);
+    assert.strictEqual(S.compareVersions('', '2.0.0'), 0);
+    assert.strictEqual(S.compareVersions('2.0', '2.0.0'), 0, 'a short version is not an update');
   });
   ok('expands the same naming tokens as the host', () => {
     assert.strictEqual(S.formatSequenceName('{character}', { character: 'Lilith' }), 'Lilith');
@@ -1422,6 +1497,50 @@ console.log('\nPrevious build backup');
     });
     assert.strictEqual(plain.data.backup, null);
   });
+
+  /*
+   * Retention: every copy is a full sequence of clip references, so an
+   * unbounded bin makes the .prproj grow on every rebuild. Copies are pruned
+   * per sequence name, and never below the newest few.
+   */
+  const buildWithBackup = () => invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character: 'Lilith', cuts,
+    options: Object.assign({}, base, { keepPreviousBuild: true })
+  });
+  const prevBin = project.rootItem._children
+    .find((b) => b.name === 'Character Scenepacks')
+    ._children.find((b) => b.name === '_Previous builds');
+
+  buildWithBackup();
+  buildWithBackup();
+  ok('keeps three copies of the same sequence', () => {
+    assert.strictEqual(prevBin._children.length, 3, 'copies: ' + prevBin._children.map((c) => c.name).join(', '));
+  });
+
+  const overflow = buildWithBackup();
+  ok('drops the oldest copy once the limit is reached', () => {
+    assert.strictEqual(overflow.ok, true, overflow.error);
+    assert.strictEqual(prevBin._children.length, 3, 'copies: ' + prevBin._children.map((c) => c.name).join(', '));
+    assert.match(overflow.data.warnings.join(' '), /Removed 1 older copy/);
+  });
+  ok('the newest copy survives the prune', () => {
+    const names = prevBin._children.map((c) => c.name);
+    assert.ok(names.indexOf(overflow.data.backup.name) >= 0, 'the copy just made was pruned');
+  });
+  ok('a copy renamed by hand is left alone', () => {
+    // A name without our " <YYYY-MM-DD HH:mm>" stamp is not ours to delete.
+    const stray = project.rootItem._children
+      .find((b) => b.name === 'Character Scenepacks')
+      ._children.find((b) => b.name === '_Previous builds');
+    const before = stray._children.length;
+    const keep = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Lilith', cuts,
+      options: Object.assign({}, base, { keepPerCharacter: true, keepPreviousBuild: true })
+    });
+    assert.strictEqual(keep.ok, true, keep.error);
+    const names = stray._children.map((c) => c.name);
+    assert.ok(names.length >= Math.min(3, before), 'the bin was emptied unexpectedly: ' + names.join(', '));
+  });
 }
 
 /* ── 20. source audit ───────────────────────────────────────────────── */
@@ -1931,6 +2050,27 @@ console.log('\nVerification order and rebuild safety');
     assert.strictEqual(broken.data.manifest.verified, false);
     assert.strictEqual(broken.data.manifest.complete, false);
   });
+  ok('the manifest says why a build came out incomplete', () => {
+    // "verified: no" without a reason is a dead end for the user.
+    assert.ok(Array.isArray(broken.data.manifest.problems), 'no problem list on the manifest');
+    assert.ok(broken.data.manifest.problems.length > 0, 'the list is empty');
+    const text = broken.data.manifest.problems.join(' ');
+    assert.ok(text.length > 0);
+    assert.strictEqual(typeof broken.data.manifest.insertedCount, 'number');
+    assert.strictEqual(typeof broken.data.manifest.requestedCuts, 'number');
+  });
+  ok('a clean build records no problems', () => {
+    const good = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src',
+      character: 'Clean',
+      cuts: [{ index: 1, start: 0, end: f(17), clipName: 'one', mediaId: 'node-media-1', mediaPath: '/media/STEPS.mov', mediaDuration: f(100), inPoint: f(3), outPoint: f(20) }],
+      options,
+      videoTrackIndex: 0
+    });
+    assert.strictEqual(good.ok, true, good.error);
+    assert.strictEqual(good.data.manifest.complete, true);
+    assert.deepStrictEqual(Array.from(good.data.manifest.problems), []);
+  });
   ok('never reports a failed build as unchanged', () => {
     const again = invoke(ctx, 'validateJob', {
       sourceSequenceId: 'src',
@@ -2388,6 +2528,69 @@ console.log('\nProject records');
     assert.strictEqual(invoke(ctx, 'readManifest', { sequenceId: built.data.sequenceId }).data.manifest, null);
   });
 
+  /*
+   * The build journal is what "Undo last build" reads. Clearing undo history
+   * must not destroy it, and an abandoned record must be removable on its own.
+   */
+  ok('clearing marker history leaves the build record alone', () => {
+    const journaled = makeProject();
+    buildSourceSequence(journaled);
+    const host = loadHost(journaled);
+    const cutList = invoke(host, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' }).data.cuts;
+    const began = invoke(host, 'beginBuild', {
+      sourceSequenceId: 'src', characters: ['Lilith'],
+      options: { rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}', existingPolicy: 'reuse' }
+    });
+    assert.strictEqual(began.ok, true, began.error);
+    assert.strictEqual(began.data.available, true, 'the build should be undoable');
+
+    // "Clear the panel records" historically also removed the undo record.
+    invoke(host, 'clearRecords', { sequenceId: 'src', scope: 'panel' });
+    assert.strictEqual(
+      invoke(host, 'readBuildJournal', { sequenceId: 'src' }).data.available, true,
+      'clearing the marker history removed the build record');
+
+    // Scope "all" is the documented way to drop everything.
+    invoke(host, 'clearRecords', { sequenceId: 'src', scope: 'all' });
+    assert.strictEqual(
+      invoke(host, 'readBuildJournal', { sequenceId: 'src' }).data.available, false,
+      'scope all should have removed the build record');
+    assert.ok(cutList.length > 0);
+  });
+
+  ok('an unused build record can be dropped on its own', () => {
+    const p2 = makeProject();
+    buildSourceSequence(p2);
+    const host = loadHost(p2);
+    invoke(host, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' });
+    invoke(host, 'beginBuild', {
+      sourceSequenceId: 'src', characters: ['Lilith'],
+      options: { rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}', existingPolicy: 'reuse' }
+    });
+    const cleared = invoke(host, 'clearBuildJournal', { sequenceId: 'src' });
+    assert.strictEqual(cleared.ok, true, cleared.error);
+    assert.strictEqual(cleared.data.cleared, true);
+    assert.strictEqual(invoke(host, 'readBuildJournal', { sequenceId: 'src' }).data.available, false);
+    // Calling it again is not an error, it just reports there was nothing.
+    const again = invoke(host, 'clearBuildJournal', { sequenceId: 'src' });
+    assert.strictEqual(again.ok, true, again.error);
+    assert.strictEqual(again.data.had, false);
+  });
+
+  ok('the records report counts the build record', () => {
+    const p3 = makeProject();
+    buildSourceSequence(p3);
+    const host = loadHost(p3);
+    invoke(host, 'scanSequence', { sequenceId: 'src', videoTrackIndex: 0, mode: 'clips' });
+    invoke(host, 'beginBuild', {
+      sourceSequenceId: 'src', characters: ['Lilith'],
+      options: { rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}', existingPolicy: 'reuse' }
+    });
+    const rows = invoke(host, 'projectRecords').data.sequences;
+    const src = rows.find((r) => r.sequenceId === 'src');
+    assert.strictEqual(src.hasBuildJournal, true, 'the build record is invisible to the report');
+  });
+
   ok('a sequence with no records is reported, not skipped', () => {
     const empty = invoke(ctx, 'projectRecords');
     assert.strictEqual(empty.data.sequences.length, 2);
@@ -2509,22 +2712,37 @@ console.log('\nDiagnostics file');
 {
   const project = makeProject();
   buildSourceSequence(project);
-  project.path = '/tmp/proj';
+  // app.project.path is the .prproj FILE, never a folder. The fixture has to
+  // model that or the old bug (writing "next to the project" silently fell
+  // through to the desktop) is invisible here.
+  project.path = '/tmp/proj/STEPS.prproj';
 
   const writes = [];
+  const DIRECTORIES = ['/tmp/proj', '/home/user/Desktop', '/tmp', '/readonly'];
+  const READONLY = ['/readonly'];
+
+  /* ExtendScript: new Folder(path).exists is false for a file path, and
+   * new File(path).parent gives the containing folder. */
   function FakeFolder(p) {
-    this.fsName = String(p);
-    this.exists = true;
+    this.fsName = String(p == null ? '' : p);
+    this.exists = DIRECTORIES.indexOf(this.fsName) >= 0;
   }
-  FakeFolder.desktop = { fsName: '/home/user/Desktop', exists: true };
-  FakeFolder.temp = { fsName: '/tmp', exists: true };
+  FakeFolder.desktop = new FakeFolder('/home/user/Desktop');
+  FakeFolder.temp = new FakeFolder('/tmp');
   function FakeFile(p) {
     this.fsName = String(p);
     this.encoding = '';
     this.length = 0;
     this._open = false;
+    const cut = this.fsName.lastIndexOf('/');
+    const dir = cut > 0 ? this.fsName.substring(0, cut) : '/';
+    this.parent = new FakeFolder(dir);
   }
-  FakeFile.prototype.open = function (mode) { this._open = mode === 'w'; return this._open; };
+  FakeFile.prototype.open = function (mode) {
+    if (READONLY.indexOf(this.parent.fsName) >= 0) { return false; }
+    this._open = mode === 'w';
+    return this._open;
+  };
   FakeFile.prototype.write = function (text) {
     writes.push({ path: this.fsName, text: String(text) });
     this.length = String(text).length;
@@ -2534,7 +2752,7 @@ console.log('\nDiagnostics file');
 
   const ctx = loadHost(project, { Folder: FakeFolder, File: FakeFile });
   const res = invoke(ctx, 'writeDiagnostics', { text: 'hello world', fileName: 'SPB-diagnostics.txt' });
-  ok('writes the report next to the project', () => {
+  ok('writes the report next to the project file, not on the desktop', () => {
     assert.strictEqual(res.ok, true, res.error);
     assert.strictEqual(res.data.where, 'project');
     assert.strictEqual(res.data.path, '/tmp/proj/SPB-diagnostics.txt');
@@ -2557,6 +2775,24 @@ console.log('\nDiagnostics file');
     const fallback = invoke(host2, 'writeDiagnostics', { text: 'x' });
     assert.strictEqual(fallback.data.where, 'desktop');
     assert.strictEqual(fallback.data.path, '/home/user/Desktop/SPB-diagnostics.txt');
+  });
+  ok('falls back when the project folder no longer exists', () => {
+    const moved = makeProject();
+    buildSourceSequence(moved);
+    moved.path = '/gone/away/STEPS.prproj';
+    const host3 = loadHost(moved, { Folder: FakeFolder, File: FakeFile });
+    const fallback = invoke(host3, 'writeDiagnostics', { text: 'x' });
+    assert.strictEqual(fallback.ok, true, fallback.error);
+    assert.strictEqual(fallback.data.where, 'desktop');
+  });
+  ok('reports a read-only folder instead of claiming success', () => {
+    const ro = makeProject();
+    buildSourceSequence(ro);
+    ro.path = '/readonly/STEPS.prproj';
+    const host4 = loadHost(ro, { Folder: FakeFolder, File: FakeFile });
+    const refused = invoke(host4, 'writeDiagnostics', { text: 'x' });
+    assert.strictEqual(refused.ok, false);
+    assert.match(refused.error, /read-only|clipboard/i);
   });
 }
 

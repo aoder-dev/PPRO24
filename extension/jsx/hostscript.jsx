@@ -384,7 +384,10 @@ function spbCompareSettings(sourceSequence, targetSequence) {
         w = numeric[i][2](want[numeric[i][1]]);
         g = numeric[i][2](got[numeric[i][1]]);
         out[numeric[i][0]] = { want: w, got: g };
-        if (Math.abs(w - g) > 0.001) {
+        // Only compare values that were actually reported. A freshly created
+        // sequence can answer 0 for audio fields; warning that "audioSampleRate
+        // is 0, Main (Cut) is 48000" on every build is noise, not a mismatch.
+        if (w && g && Math.abs(w - g) > 0.001) {
             out.mismatches.push(numeric[i][0] + ' is ' + g + ', Main (Cut) is ' + w);
         }
     }
@@ -867,6 +870,65 @@ function spbStampLabel() {
         ' ' + spbPad2(now.getHours()) + ':' + spbPad2(now.getMinutes());
 }
 
+/* How many preserved builds to keep per character before deleting the oldest.
+ * Each copy is a full sequence holding every clip reference, so leaving them
+ * all behind makes the .prproj grow on every single rebuild. */
+var SPB_PREVIOUS_BUILD_LIMIT = 3;
+
+/**
+ * Drops the oldest copies in _Previous builds, keeping `limit` per sequence
+ * name. Names end in " <YYYY-MM-DD HH:mm>", so sorting by name sorts by age.
+ * Returns { removed, failed } — a host that refuses deletion is reported, not
+ * swallowed, because a silently-growing bin is exactly the problem.
+ */
+function spbPrunePreviousBuilds(dir, limit) {
+    var out = { removed: 0, failed: 0, names: [], skipped: 0 };
+    var children = null, i, name, byBase = {}, bases;
+    try { children = dir.children; } catch (e) { return out; }
+    if (!children) { return out; }
+    for (i = 0; i < children.numItems; i++) {
+        if (spbIsBin(children[i])) { continue; }
+        name = spbItemName(children[i]);
+        var split = name.lastIndexOf(' ');
+        if (split <= 0) {
+            // Not one of ours (no " <YYYY-MM-DD HH:mm>" stamp): never delete a
+            // copy the user made or renamed by hand.
+            out.skipped++;
+            continue;
+        }
+        // "Main Cut 2026-12-05 01:53" -> base "Main Cut": drop the time, then
+        // the date, so multi-word character names group correctly.
+        var base = name.substring(0, split).replace(/ \d{4}-\d{2}-\d{2}$/, '');
+        if (!base) { out.skipped++; continue; }
+        if (!byBase[base]) { byBase[base] = []; }
+        byBase[base].push({ name: name, item: children[i] });
+    }
+    bases = [];
+    for (var k in byBase) { if (byBase.hasOwnProperty(k)) { bases.push(k); } }
+    for (i = 0; i < bases.length; i++) {
+        var group = byBase[bases[i]];
+        if (group.length <= limit) { continue; }
+        group.sort(function (a, b) { return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0); });
+        var extra = group.length - limit;
+        for (var j = 0; j < extra; j++) {
+            var target = group[j].item;
+            var gone = false;
+            // ProjectItem.deleteBin() is for bins; a sequence needs the project's
+            // own delete. Try a sequence first, then the item, then give up.
+            var seq = spbSequenceForItem(target);
+            if (seq) {
+                try { gone = (app.project.deleteSequence(seq) !== false); } catch (eSeq) { gone = false; }
+            }
+            if (!gone) {
+                try { gone = (target.remove ? (target.remove() !== false) : false); } catch (eItem) { gone = false; }
+            }
+            if (gone) { out.removed++; }
+            else { out.failed++; out.names.push(group[j].name); }
+        }
+    }
+    return out;
+}
+
 /**
  * Clones a sequence that is about to be emptied into <root>/_Previous builds,
  * so "Reuse & rebuild" stops being the tool's only irreversible action.
@@ -896,6 +958,15 @@ function spbBackupSequence(sequence, rootBinName, seqName, warnings) {
         if (clone.projectItem && clone.projectItem.moveBin) { clone.projectItem.moveBin(dir); }
     } catch (e4) {
         warnings.push('The copy was made but could not be moved into _Previous builds (' + spbMsg(e4) + ').');
+    }
+    var pruned = spbPrunePreviousBuilds(dir, SPB_PREVIOUS_BUILD_LIMIT);
+    if (pruned.removed) {
+        warnings.push('Removed ' + pruned.removed + ' older copy(ies) from _Previous builds (keeping ' +
+            SPB_PREVIOUS_BUILD_LIMIT + ' per sequence).');
+    }
+    if (pruned.failed) {
+        warnings.push(pruned.failed + ' older copy(ies) in _Previous builds could not be removed; ' +
+            'delete them by hand to keep the project small (' + pruned.names.join(', ') + ').');
     }
     return { name: label, path: rootLabel + ' / _Previous builds / ' + label };
 }
@@ -1167,16 +1238,20 @@ function spbCaptureMarks(item) {
     var rec = { inTicks: 0, outTicks: 0, hasIn: false, hasOut: false };
     try {
         var inPoint = item.getInPoint();
+        // Tick 0 is a real in point (an untrimmed clip), so presence is tested
+        // against null/undefined rather than truthiness. Treating 0 as "no
+        // mark" made spbRestoreMarks() clear the in point of every untrimmed
+        // master clip after a build.
         if (inPoint !== null && inPoint !== undefined) {
             rec.inTicks = spbTicks(inPoint);
-            rec.hasIn = rec.inTicks > 0;
+            rec.hasIn = true;
         }
     } catch (e) { /* no in point */ }
     try {
         var outPoint = item.getOutPoint();
         if (outPoint !== null && outPoint !== undefined) {
             rec.outTicks = spbTicks(outPoint);
-            rec.hasOut = rec.outTicks > 0;
+            rec.hasOut = true;
         }
     } catch (e2) { /* no out point */ }
     return rec;
@@ -1953,11 +2028,36 @@ function spbWriteMarkerMemoryStore(sequence, store) {
  * timeline.
  */
 var SPB_MARKER_MEMORY_LIMIT = 500;
+/* One store lives on a sequence and holds an entry per marker prefix. Changing
+ * the prefix repeatedly used to add an entry forever; only the newest few are
+ * worth keeping, and each one costs a full undo snapshot. */
+var SPB_MARKER_MEMORY_PREFIX_LIMIT = 8;
 
 function spbCapList(list, limit) {
     if (!list) { return { list: [], dropped: 0 }; }
     if (list.length <= limit) { return { list: list, dropped: 0 }; }
     return { list: list.slice(list.length - limit), dropped: list.length - limit };
+}
+
+/** Keeps the newest `limit` prefix entries, by savedAt; never throws. */
+function spbPruneMemoryStore(store, limit, keepPrefix) {
+    var keys = [], i;
+    for (var k in store.entries) {
+        if (store.entries.hasOwnProperty(k)) { keys.push(k); }
+    }
+    if (keys.length <= limit) { return 0; }
+    keys.sort(function (a, b) {
+        var sa = (store.entries[a] && store.entries[a].savedAt) || '';
+        var sb = (store.entries[b] && store.entries[b].savedAt) || '';
+        return sa < sb ? -1 : (sa > sb ? 1 : 0);
+    });
+    var dropped = 0;
+    for (i = 0; i < keys.length && keys.length - dropped > limit; i++) {
+        if (keys[i] === keepPrefix) { continue; }
+        delete store.entries[keys[i]];
+        dropped++;
+    }
+    return dropped;
 }
 
 function spbReadMarkerMemory(sequence, prefix) {
@@ -1990,6 +2090,9 @@ function spbWriteMarkerMemory(sequence, prefix, entry) {
         savedAt: entry.savedAt || new Date().toISOString(),
         truncated: { previous: previous.dropped, snapshot: snapshot.dropped }
     };
+    // Each prefix carries its own undo snapshot, so an ever-changing prefix must
+    // not grow the record without bound.
+    spbPruneMemoryStore(store, SPB_MARKER_MEMORY_PREFIX_LIMIT, prefix);
     return {
         saved: spbWriteMarkerMemoryStore(sequence, store),
         truncated: { previous: previous.dropped, snapshot: snapshot.dropped },
@@ -2205,7 +2308,10 @@ function spbApiClearRecords(args) {
     if (scope === 'all' || scope === 'markers' || scope === 'panel') { names.push(SPB_MARKER_MEMORY); }
     if (scope === 'all' || scope === 'settings' || scope === 'panel') { names.push(SPB_SETTINGS_MARKER); }
     if (scope === 'all' || scope === 'manifest') { names.push(SPB_MANIFEST_MARKER); }
-    if (scope === 'all' || scope === 'markers' || scope === 'panel') { names.push(SPB_BUILD_JOURNAL); }
+    // The build journal is what "Undo last build" reads. Clearing undo history
+    // must not silently destroy the record of the last build, so it is only
+    // dropped by an explicit "all".
+    if (scope === 'all') { names.push(SPB_BUILD_JOURNAL); }
 
     var removed = [], i, marker;
     for (i = 0; i < names.length; i++) {
@@ -3020,28 +3126,34 @@ function spbApiBuildCharacter(args) {
     var inserted = 0;
     var i, step, item, key, okVideo;
 
-    for (i = 0; i < plan.steps.length; i++) {
-        step = plan.steps[i];
-        item = step.item;
-        key = step.mediaId || ('k' + i);
-        if (!backedUp[key]) {
-            backedUp[key] = true;
-            backups.push({ item: item, rec: spbCaptureMarks(item) });
+    try {
+        for (i = 0; i < plan.steps.length; i++) {
+            step = plan.steps[i];
+            item = step.item;
+            key = step.mediaId || ('k' + i);
+            if (!backedUp[key]) {
+                backedUp[key] = true;
+                backups.push({ item: item, rec: spbCaptureMarks(item) });
+            }
+            try {
+                item.setInPoint(step.inPoint, 4);
+                item.setOutPoint(step.outPoint, 4);
+                okVideo = vTrack.overwriteClip(item, step.insertAt);
+                if (okVideo === false) { throw new Error('Premiere refused the overwrite on V1.'); }
+                if (aTrack) { aTrack.overwriteClip(item, step.insertAt); }
+                inserted++;
+            } catch (err) {
+                failures.push({ index: step.index, reason: 'Insert failed: ' + spbMsg(err) });
+            }
         }
-        try {
-            item.setInPoint(step.inPoint, 4);
-            item.setOutPoint(step.outPoint, 4);
-            okVideo = vTrack.overwriteClip(item, step.insertAt);
-            if (okVideo === false) { throw new Error('Premiere refused the overwrite on V1.'); }
-            if (aTrack) { aTrack.overwriteClip(item, step.insertAt); }
-            inserted++;
-        } catch (err) {
-            failures.push({ index: step.index, reason: 'Insert failed: ' + spbMsg(err) });
+    } finally {
+        // Put the master clips' source marks back the way we found them, even if
+        // something above threw past the per-step catch. Without this the
+        // project keeps the build's in/out points on every master clip.
+        for (i = 0; i < backups.length; i++) {
+            try { spbRestoreMarks(backups[i].item, backups[i].rec); } catch (eRestore) { /* best effort */ }
         }
     }
-
-    // Put the master clips' source marks back the way we found them.
-    for (i = 0; i < backups.length; i++) { spbRestoreMarks(backups[i].item, backups[i].rec); }
 
     var sequenceEnd = 0;
     try { sequenceEnd = spbTicks(sequence.end); } catch (e4) { /* unknown */ }
@@ -3061,6 +3173,18 @@ function spbApiBuildCharacter(args) {
             ' problem(s): ' + verification.issues[0].detail);
     }
 
+    // Why a build did not come out clean. The manifest already said "verified:
+    // no"; without the reason, "Build info" could only repeat that fact.
+    var failureReasons = [];
+    for (var fr = 0; fr < Math.min(failures.length, 20); fr++) {
+        failureReasons.push('cut #' + failures[fr].index + ': ' + failures[fr].reason);
+    }
+    if (!verification.ok && verification.issues.length) {
+        for (var vr = 0; vr < Math.min(verification.issues.length, 20); vr++) {
+            failureReasons.push(verification.issues[vr].detail);
+        }
+    }
+
     var manifest = {
         schema: 'character-scenepacks/manifest',
         version: 1,
@@ -3073,9 +3197,13 @@ function spbApiBuildCharacter(args) {
         optionsKey: spbOptionsKey(opts),
         signature: spbSignatureOf(args.cuts || []),
         cutCount: plan.steps.length,
+        requestedCuts: (args.cuts || []).length,
+        insertedCount: inserted,
         durationTicks: sequenceEnd,
         verified: verification.ok,
-        complete: verification.ok && failures.length === 0 && inserted === plan.steps.length
+        complete: verification.ok && failures.length === 0 && inserted === plan.steps.length,
+        // Empty on a clean build; a short, human-readable list otherwise.
+        problems: failureReasons
     };
     spbWriteManifest(sequence, manifest);
 
@@ -3368,10 +3496,15 @@ function spbApiWriteDiagnostics(args) {
     var folder = null, where = '';
     if (projectPath) {
         try {
-            folder = new Folder(projectPath);
-            if (!folder || !folder.exists) { folder = null; }
+            // app.project.path is the .prproj FILE, so the report belongs in its
+            // parent folder. Constructing a Folder from the file path yields a
+            // non-existent folder, which used to make this branch silently fall
+            // through to the desktop every single time.
+            var projectFile = new File(projectPath);
+            var parent = null;
+            try { parent = projectFile.parent; } catch (eParent) { parent = null; }
+            if (parent && parent.exists) { folder = parent; where = 'project'; }
         } catch (e1) { folder = null; }
-        if (folder) { where = 'project'; }
     }
     if (!folder) {
         try { if (Folder.desktop && Folder.desktop.exists) { folder = Folder.desktop; where = 'desktop'; } } catch (e2) { folder = null; }
@@ -3413,6 +3546,11 @@ var SPB_BUILD_JOURNAL_SCHEMA = 'character-scenepacks/build';
 var SPB_BUILD_JOURNAL_MAX_CHARS = 14000;
 var SPB_BUILD_JOURNAL_MAX_CLIPS = 800;
 
+/**
+ * Writes a record marker, replacing the comment of one that already exists.
+ * Returns false only when the host refused — never on a missing collection,
+ * which callers turn into "this build is not undoable" rather than throwing.
+ */
 function spbWriteNamedMarker(sequence, name, text) {
     var markers = null;
     try { markers = sequence.markers; } catch (e) { return false; }
@@ -3430,13 +3568,23 @@ function spbWriteNamedMarker(sequence, name, text) {
     }
 }
 
+/**
+ * Removes a record marker.
+ *
+ * Returns true when the marker is gone afterwards — including when there was
+ * never one, because that is the state the caller asked for. Sibling helpers
+ * differ (spbDeleteMarker reports whether a delete was attempted), so this
+ * deliberately answers the question "is it gone?" rather than "did I act?".
+ */
 function spbDeleteNamedMarker(sequence, name) {
     var markers = null, marker;
     try { markers = sequence.markers; } catch (e) { return false; }
     if (!markers) { return false; }
     marker = spbFindNamedMarker(sequence, name);
     if (!marker) { return true; }
-    return spbDeleteMarker(markers, marker);
+    if (!spbDeleteMarker(markers, marker)) { return false; }
+    // Confirm it really went: Premiere can accept the call and keep the marker.
+    return !spbFindNamedMarker(sequence, name);
 }
 
 function spbTrackList(sequence) {
@@ -3547,6 +3695,7 @@ function spbApiBeginBuild(args) {
         });
         if (clips > SPB_BUILD_JOURNAL_MAX_CLIPS) {
             journal.available = false;
+            journal.entries = [];
             journal.reason = 'This build would touch more than ' + SPB_BUILD_JOURNAL_MAX_CLIPS +
                 ' clip(s), which is more than a marker can record for one-step undo. ' +
                 'Use "Keep a copy of the previous build" for this one.';
@@ -3579,6 +3728,21 @@ function spbApiBeginBuild(args) {
     };
 }
 
+/** Drops the build record without touching anything else on the sequence. */
+function spbApiClearBuildJournal(args) {
+    spbEnsureProject();
+    var sequence = spbResolveSequence(args.sequenceId);
+    if (!sequence) { return { cleared: false, reason: 'No sequence is selected.' }; }
+    var had = !!spbReadBuildJournal(sequence);
+    var cleared = spbDeleteNamedMarker(sequence, SPB_BUILD_JOURNAL);
+    return {
+        sequenceId: String(sequence.sequenceID),
+        cleared: cleared && had,
+        had: had,
+        reason: cleared ? '' : 'The build record could not be removed.'
+    };
+}
+
 function spbApiReadBuildJournal(args) {
     spbEnsureProject();
     var sequence = spbResolveSequence(args.sequenceId);
@@ -3604,11 +3768,13 @@ function spbApiReadBuildJournal(args) {
 }
 
 /** Clears a sequence and puts the recorded clips back at their positions. */
-function spbRestoreSnapshot(sequence, entry) {
+function spbRestoreSnapshot(sequence, entry, fps) {
     var cleared = spbClearSequence(sequence);
     if (cleared < 0) {
         throw new Error('Premiere refused to clear "' + entry.sequenceName + '".');
     }
+    // Reported timecodes must be at the project's rate, not a guess.
+    var rate = spbNum(fps) > 0 ? spbNum(fps) : spbDescribeSequence(sequence).fps;
     var list = spbTrackList(sequence), byKey = {}, i, j, clips, clip, track;
     var marks = {}, order = [], item, failures = [], restored = 0;
     for (i = 0; i < list.length; i++) { byKey[list[i].kind + ':' + list[i].index] = list[i].track; }
@@ -3637,7 +3803,7 @@ function spbRestoreSnapshot(sequence, entry) {
                 }
                 restored++;
             } catch (e) {
-                failures.push('clip at ' + spbTc(clip.start, 25) + ': ' + spbMsg(e));
+                failures.push('clip at ' + spbTc(clip.start, rate) + ': ' + spbMsg(e));
             }
         }
     }
@@ -3654,7 +3820,10 @@ function spbApiUndoBuild(args) {
     if (!journal) { throw new Error('There is no recorded build to undo on this sequence.'); }
     if (!journal.available) { throw new Error(journal.reason || 'This build was not recorded undoably.'); }
 
-    var results = [], problems = [], i, p, entry, parts, bin, node, seq, outcome;
+    var results = [], problems = [], i, p, entry, parts, node, seq, outcome;
+    // Resolved once: the source sequence's rate does not change between entries,
+    // and each describe() reads the whole sequence settings again.
+    var sourceFps = spbDescribeSequence(source).fps;
     for (i = 0; i < journal.entries.length; i++) {
         entry = journal.entries[i];
         parts = String(entry.binPath || journal.rootBinName || '').split(' / ');
@@ -3684,7 +3853,7 @@ function spbApiUndoBuild(args) {
             continue;
         }
         try {
-            outcome = spbRestoreSnapshot(seq, entry);
+            outcome = spbRestoreSnapshot(seq, entry, sourceFps);
             results.push({
                 character: entry.character,
                 action: 'restored',
@@ -3734,9 +3903,12 @@ function spbSequencesInBin(bin) {
     return out;
 }
 
-function spbCollectBins(item, prefix, out, depth) {
+function spbCollectBins(item, prefix, out, depth, state) {
     var children = null, i, child, name, path;
-    if (!item || depth > 6) { return; }
+    if (!item) { return; }
+    // Report the cut-off instead of quietly showing a truncated bin list: a
+    // deeply nested project would otherwise just look like it has fewer bins.
+    if (depth > 6) { if (state) { state.truncated++; } return; }
     try { children = item.children; } catch (e) { return; }
     if (!children) { return; }
     for (i = 0; i < children.numItems; i++) {
@@ -3745,7 +3917,7 @@ function spbCollectBins(item, prefix, out, depth) {
         name = spbItemName(child);
         path = prefix ? (prefix + ' / ' + name) : name;
         out.push({ path: path, name: name, sequenceCount: spbSequencesInBin(child).length });
-        spbCollectBins(child, path, out, depth + 1);
+        spbCollectBins(child, path, out, depth + 1, state);
     }
 }
 
@@ -3755,8 +3927,9 @@ function spbApiBinSequences(args) {
     var path = (args && args.binPath) ? String(args.binPath) : '';
     if (!path) {
         var bins = [];
-        spbCollectBins(app.project.rootItem, '', bins, 0);
-        return { bins: bins, binPath: '', sequences: [] };
+        var state = { truncated: 0 };
+        spbCollectBins(app.project.rootItem, '', bins, 0, state);
+        return { bins: bins, binPath: '', sequences: [], truncated: state.truncated };
     }
     var parts = path.split(' / '), i, node = app.project.rootItem;
     for (i = 0; i < parts.length && node; i++) { node = spbFindBin(node, parts[i]); }
@@ -3802,6 +3975,7 @@ function spbInvoke(command, argsJson) {
         else if (command === 'writeDiagnostics') { data = spbApiWriteDiagnostics(args); }
         else if (command === 'beginBuild') { data = spbApiBeginBuild(args); }
         else if (command === 'readBuildJournal') { data = spbApiReadBuildJournal(args); }
+        else if (command === 'clearBuildJournal') { data = spbApiClearBuildJournal(args); }
         else if (command === 'undoBuild') { data = spbApiUndoBuild(args); }
         else if (command === 'binSequences') { data = spbApiBinSequences(args); }
         else { throw new Error('Unknown command "' + command + '".'); }

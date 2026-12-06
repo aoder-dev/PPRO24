@@ -155,13 +155,14 @@ tools/
   package.sh                     builds dist/com.scenepack.builder-<version>.zip + SHA256SUMS.txt (no .debug, no uxp/)
   package-zxp.sh                 optional signed .zxp via ZXPSignCmd (self-signed dev cert when no cert is given)
   release-note-checksums.py      replaces only the SHA-256 block of a release body, never the hand-written notes
-  check.sh                       syntax + version + unit checks for the repo
+  check.js                       syntax + version + unit checks for the repo (Node only, runs on Windows too)
+  check.sh                       thin shim that delegates to check.js, kept for existing habits
   test-jsx.js                    runs hostscript.jsx against a stubbed Premiere DOM
   test-panel.js                  boots index.html in jsdom and drives the panel
   test-timecode.js               tick/timecode fuzz + drop-frame checks
 .zxpignore                       what a .zxp build must never contain (the scripts enforce it; ZXPSignCmd does not read it)
 .github/workflows/
-  ci.yml                         npm ci + tools/check.sh on every push
+  ci.yml                         npm ci + tools/check.js on every push
   release.yml                    on a v* tag: check, verify tag == version, attach the ZIP
 ```
 
@@ -172,7 +173,7 @@ npm ci                            # jsdom, for the headless panel tests only
 bash tools/install-cep.sh         # macOS/Git Bash: symlink into the CEP extensions folder + PlayerDebugMode commands
 #   Windows PowerShell instead:
 #   powershell -ExecutionPolicy Bypass -File tools/install-cep.ps1 -Copy
-bash tools/check.sh               # syntax, versions, wiring, host logic, timecode and the jsdom panel suite
+node tools/check.js               # syntax, versions, wiring, host logic, timecode and the jsdom panel suite
 bash tools/package.sh             # optional: dist/com.scenepack.builder-<version>.zip to copy elsewhere
 ```
 
@@ -195,8 +196,8 @@ Character Scenepack Builder**. Full steps:
 | Premiere Pro **2022–2023** | Not supported: `CSXS/manifest.xml` starts its host range at 24.0. |
 | **UXP** (25.2+) | Not supported. `extension/uxp/` is a skeleton only and is not in any release artifact. |
 
-- Verified in this repo (`tools/check.sh`): **183 host assertions + 79 panel
-  assertions + 12 timecode checks**, jsdom booting the real `index.html`, plus a
+- Verified in this repo (`tools/check.js`): **200 host assertions + 84 panel
+  assertions + 15 timecode checks**, jsdom booting the real `index.html`, plus a
   1,000-cut marker write and a 2,500-cut render. Every panel file parses, every
   version field agrees, and the release ZIP/sums are checked in CI.
   The ExtendScript host runs against a stubbed Premiere DOM — JSON shim
@@ -280,6 +281,6 @@ Character Scenepack Builder**. Full steps:
 - **The update check never gets in the way.** One cached request, no prompt, no
   blocking call, no telemetry: a newer stable tag adds a banner, anything else
   (offline, rate limit, pre-release) adds nothing or one log line.
-- **One release, one version.** `tools/check.sh` fails unless the host, panel,
+- **One release, one version.** `tools/check.js` fails unless the host, panel,
   both manifests and `package.json`/`package-lock.json` all read the same
   version, and the release workflow refuses a tag that does not match it.

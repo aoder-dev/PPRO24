@@ -249,7 +249,7 @@ created empty).
 |---|---|
 | No menu entry under **Window ▸ Extensions** | Wrong folder name (must be the bundle id `com.scenepack.builder`), or `PlayerDebugMode` not set, or Premiere was not restarted. |
 | Menu entry, panel blank | `manifest.xml` must point at `./index.html`; check the CEP log at `~/Library/Logs/CSXS/CEP11-PPRO.log` (macOS) or `%TEMP%\CEP11-PPRO.log`. |
-| `Host not connected` | `jsx/hostscript.jsx` failed to evaluate. Open DevTools (port 8092) and run `SPBHost.evalScript('$.evalFile("/full/path/to/jsx/hostscript.jsx")')` — the returned error is the actual syntax/runtime error. `tools/check.sh` catches most syntax problems before you get here. |
+| `Host not connected` | `jsx/hostscript.jsx` failed to evaluate. Open DevTools (port 8092) and run `SPBHost.evalScript('$.evalFile("/full/path/to/jsx/hostscript.jsx")')` — the returned error is the actual syntax/runtime error. `tools/check.js` catches most syntax problems before you get here. |
 | `Unreadable host response` | The JSX returned something that is not JSON — usually an uncaught error outside `spbInvoke`; reload the host with ↻ and re-check the log. |
 | Scan finds 1 cut only | The sequence was not actually split: switch *Detect from* to **Scene markers**, or re-run Scene Edit Detection with *Apply to: Sequence*. |
 | Timecodes look wrong | `fpsSource:"fallback"` in the meta line means the frame rate was unreadable and 25 fps is assumed for display only — the inserted media is unaffected. |
@@ -280,7 +280,7 @@ remove the value) if you no longer load unsigned panels.
 
 ```bash
 bash tools/bump-version.sh 1.6.0    # rewrites all 8 version fields, prints what it found; --dry-run to preview
-bash tools/check.sh                 # versions agree, syntax, host + panel + timecode tests
+node tools/check.js                 # versions agree, syntax, host + panel + timecode tests
 bash tools/package.sh               # dist/com.scenepack.builder-1.6.0.zip (no .debug, no uxp/)
 git add -A && git commit -m "chore: release 1.6.0"
 git tag v1.6.0 && git push origin main --tags

@@ -15,7 +15,9 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
-      - run: bash tools/check.sh
+      # Node-only so the same command works on Windows, where this panel is
+      # actually installed. check.sh is kept as a delegating shim.
+      - run: node tools/check.js
 
       # Packaging is otherwise only exercised on a tag push, so a broken exclude
       # or a renamed folder would first be discovered during a release.

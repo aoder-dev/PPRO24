@@ -44,7 +44,7 @@ jobs:
         run: npm ci
 
       - name: Check
-        run: bash tools/check.sh
+        run: node tools/check.js
 
       # A tag that disagrees with the version inside the panel would publish a
       # ZIP whose header says something else than the release title. An RC tag
