@@ -2715,10 +2715,26 @@ console.log('\nUndo last build');
     const panelScope = invoke(ctx, 'clearRecords', { sequenceId: 'src', scope: 'panel' });
     assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, true,
       'the panel scope deleted the build undo record');
-    const cleared = invoke(ctx, 'clearBuildJournal', { sequenceIds: ['src', 'missing'] });
-    assert.strictEqual(cleared.data.cleared, 1);
+    const cleared = invoke(ctx, 'clearRecords', { sequenceId: 'src', scope: 'build' });
+    assert.strictEqual(cleared.ok, true, cleared.error);
+    assert.ok(Array.from(cleared.data.removed).indexOf('SPB build') >= 0);
     assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, false);
-    assert.deepStrictEqual(Array.from(invoke(ctx, 'clearBuildJournal', { sequenceIds: ['src'] }).data.sequenceIds), []);
+  });
+
+  ok('a new beginBuild replaces the previous journal', () => {
+    const first = invoke(ctx, 'beginBuild', {
+      sourceSequenceId: 'src', characters: ['Lilith'], options: options
+    });
+    assert.strictEqual(first.data.available, true, first.data.reason);
+    assert.strictEqual(first.data.clipCount, 3);
+    // Rebuild with one cut, then record again: undo must describe the content
+    // that exists now, not the build before it.
+    const reshaped = build('Lilith', cuts.slice(0, 1));
+    assert.strictEqual(reshaped.ok, true, reshaped.error);
+    const second = invoke(ctx, 'beginBuild', {
+      sourceSequenceId: 'src', characters: ['Lilith'], options: options
+    });
+    assert.strictEqual(second.data.clipCount, 1);
   });
 
   ok('refuses to promise an undo for versioned builds', () => {

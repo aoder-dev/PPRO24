@@ -131,6 +131,7 @@ step('XML / JSON validity');
 /** Well-formedness only: tag balance, comments, CDATA, declarations. */
 function xmlProblem(text) {
   const stack = [];
+  let roots = 0;
   let i = 0;
   const s = String(text);
   while (i < s.length) {
@@ -167,21 +168,49 @@ function xmlProblem(text) {
     const closing = !!match && match[1] === '/';
     const name = match && match[2];
     if (!name) { return 'tag without a name at offset ' + lt; }
+    const rest = raw.slice(match[0].length);
     if (closing) {
+      if (rest.trim()) { return 'attributes on closing </' + name + '> at offset ' + lt; }
       const top = stack.pop();
       if (top !== name) {
         return 'closing </' + name + '> does not match <' + (top || 'nothing') + '>';
       }
-    } else if (!raw.endsWith('/')) {
-      stack.push(name);
+    } else {
+      const selfClosing = /\/\s*$/.test(rest);
+      const attrs = selfClosing ? rest.replace(/\/\s*$/, '') : rest;
+      if (attrs.trim() && !/^\s+(?:[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*')\s*)+$/.test(attrs)) {
+        return 'malformed attributes in <' + name + '> at offset ' + lt;
+      }
+      if (!stack.length) { roots += 1; }
+      if (!selfClosing) { stack.push(name); }
     }
     i = gt + 1;
   }
   if (stack.length) { return 'unclosed <' + stack[stack.length - 1] + '>'; }
+  if (roots !== 1) { return 'expected exactly one root element, found ' + roots; }
   return '';
 }
 
 {
+  // Prove the fallback validator can fail before trusting it to pass.
+  const fixtures = [
+    ['<a><b/></a>', ''],
+    ['<a>', 'unclosed <a>'],
+    ['<a/><b/>', 'expected exactly one root element'],
+    ['<a x=1/>', 'malformed attributes'],
+    ['<a></b>', 'does not match']
+  ];
+  let selfOk = true;
+  for (const [text, expected] of fixtures) {
+    const got = xmlProblem(text);
+    const good = expected === '' ? got === '' : got.indexOf(expected) >= 0;
+    if (!good) {
+      selfOk = false;
+      fail('XML self-check ' + JSON.stringify(text) + ' returned: ' + (got || 'accepted'));
+    }
+  }
+  if (selfOk) { console.log('  ok   validator self-check (' + fixtures.length + ' fixtures)'); }
+
   for (const file of ['extension/CSXS/manifest.xml', 'extension/.debug']) {
     if (!fs.existsSync(file)) { continue; }
     const problem = xmlProblem(fs.readFileSync(file, 'utf8'));

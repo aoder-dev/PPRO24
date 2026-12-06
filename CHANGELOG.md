@@ -34,8 +34,10 @@ placement and the release checks are fixed. See below.
 - **`clearRecords` keeps the build journal** when asked to clear marker history
   or panel data. A new `build` scope drops only the one-step undo record; `all`
   still covers everything.
-- **A batch clears stale build journals before it starts,** so "Undo last build"
-  cannot offer a record from a sequence the batch did not touch.
+- **A build journal is replaced, never merged:** `beginBuild` deletes the
+  previous record before writing the new one, and a batch only records the
+  sequences it actually builds. A failed write leaves no undo rather than an
+  older build's undo; a skipped sequence keeps the record it had.
 - **`_Previous builds` keeps the newest five copies** and deletes older ones, so
   a full clone per reuse-and-rebuild no longer grows the `.prproj` for ever.
 - **The bin list reports truncation** instead of silently hiding bins nested

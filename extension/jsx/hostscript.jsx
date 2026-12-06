@@ -908,9 +908,6 @@ function spbPrunePreviousBuilds(dir, warnings) {
                 ok = app.project.deleteSequence(seq) !== false;
             }
         } catch (e2) { ok = false; }
-        if (!ok) {
-            try { ok = rows[i].deleteBin ? rows[i].deleteBin() !== false : false; } catch (e3) { ok = false; }
-        }
         if (ok) { removed++; }
         else { warnings.push('The old copy "' + spbItemName(rows[i]) + '" could not be removed from _Previous builds; delete it by hand.'); }
     }
@@ -1223,15 +1220,16 @@ function spbCaptureMarks(item) {
         if (inPoint !== null && inPoint !== undefined) {
             rec.inTicks = spbTicks(inPoint);
             // Tick 0 is the in point of an untrimmed clip, not "no mark": the
-            // difference decides whether the build clears it afterwards.
-            rec.hasIn = isFinite(rec.inTicks);
+            // difference decides whether the build clears it afterwards. A
+            // negative value is the host's "unset" sentinel, not a mark.
+            rec.hasIn = rec.inTicks >= 0;
         }
     } catch (e) { /* no in point */ }
     try {
         var outPoint = item.getOutPoint();
         if (outPoint !== null && outPoint !== undefined) {
             rec.outTicks = spbTicks(outPoint);
-            rec.hasOut = isFinite(rec.outTicks);
+            rec.hasOut = rec.outTicks >= 0;
         }
     } catch (e2) { /* no out point */ }
     return rec;
@@ -3572,6 +3570,9 @@ function spbApiBeginBuild(args) {
     if (!source) {
         throw new Error('The Main (Cut) sequence is no longer available, so this build cannot be made undoable.');
     }
+    // Replace, never merge: if the write below fails, the previous build's
+    // record must not be offered as this build's undo.
+    spbDeleteNamedMarker(source, SPB_BUILD_JOURNAL);
     var info = spbDescribeSequence(source);
     var opts = spbNormalizeOptions(args.options);
     var rootLabel = spbSanitizeName(opts.rootBinName) || 'Character Scenepacks';
@@ -3673,22 +3674,6 @@ function spbApiReadBuildJournal(args) {
         at: journal.at || '',
         entries: rows
     };
-}
-
-/**
- * Drops the recorded build from the given sequences. The panel calls this
- * before a batch so a journal left by an earlier build cannot be offered as
- * "the last build" once the batch has rebuilt a different sequence.
- */
-function spbApiClearBuildJournal(args) {
-    spbEnsureProject();
-    var ids = (args && args.sequenceIds) || [], cleared = [], i, seq;
-    for (i = 0; i < ids.length; i++) {
-        seq = spbResolveSequence(ids[i]);
-        if (!seq || !spbFindNamedMarker(seq, SPB_BUILD_JOURNAL)) { continue; }
-        if (spbDeleteNamedMarker(seq, SPB_BUILD_JOURNAL)) { cleared.push(String(ids[i])); }
-    }
-    return { cleared: cleared.length, sequenceIds: cleared };
 }
 
 /** Clears a sequence and puts the recorded clips back at their positions. */
@@ -4005,7 +3990,6 @@ function spbInvoke(command, argsJson) {
         else if (command === 'writeDiagnostics') { data = spbApiWriteDiagnostics(args); }
         else if (command === 'beginBuild') { data = spbApiBeginBuild(args); }
         else if (command === 'readBuildJournal') { data = spbApiReadBuildJournal(args); }
-        else if (command === 'clearBuildJournal') { data = spbApiClearBuildJournal(args); }
         else if (command === 'undoBuild') { data = spbApiUndoBuild(args); }
         else if (command === 'binSequences') { data = spbApiBinSequences(args); }
         else if (command === 'renameCharacterBin') { data = spbApiRenameCharacterBin(args); }

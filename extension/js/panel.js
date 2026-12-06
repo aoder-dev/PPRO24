@@ -139,9 +139,12 @@
 
   function luminanceRgb(color) {
     var r = color.red || 0, g = color.green || 0, b = color.blue || 0;
-    // CEP reports 0-255 components; a normalized 0-1 shape is used by some
-    // hosts. Scale that up instead of painting the whole panel black.
-    if (Math.max(r, g, b) <= 1 && Math.max(r, g, b) > 0) { r *= 255; g *= 255; b *= 255; }
+    // Adobe's CEP contract is 0-255 integers; a normalized 0-1 shape shows up
+    // as floats in some hosts. Scale only the float shape: scaling every
+    // max<=1 colour would turn a near-black {1,0,0} into saturated red.
+    if (!Number.isInteger(r) || !Number.isInteger(g) || !Number.isInteger(b)) {
+      r *= 255; g *= 255; b *= 255;
+    }
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
   }
 
@@ -2184,22 +2187,11 @@
       }
       if (previous) { select.value = previous; }
       if (res.truncated) {
-        log('The bin list stops ' + (res.depthLimit || 6) + ' levels deep: ' + res.truncated +
+        log('The bin list stops ' + res.depthLimit + ' levels deep: ' + res.truncated +
           ' deeper bin(s) are not listed. Move them up a level to batch build them here.', 'warn');
       }
     }).catch(function (err) {
       log('Could not read the project bins: ' + err.message, 'warn');
-    });
-  }
-
-  /** Clears the journals an earlier build left on sequences a batch rebuilds. */
-  function clearStaleBuildJournals(seqs) {
-    return host.call('clearBuildJournal', {
-      sequenceIds: seqs.map(function (s) { return s.sequenceId; })
-    }).catch(function () { return null; }).then(function (cleared) {
-      if (cleared && cleared.cleared) {
-        log('Cleared ' + cleared.cleared + ' old undo record(s) from the sequences this batch builds.', '');
-      }
     });
   }
 
@@ -2282,18 +2274,16 @@
       log('Batch: ' + seqs.length + ' sequence(s) in "' + binPath +
         '". Each is built from the Char: markers already on it.', '');
 
-      // Journals from earlier builds are cleared before anything is rebuilt,
-      // so "Undo last build" cannot point at content the batch replaced.
-      return clearStaleBuildJournals(seqs).then(function () {
-        var chain = Promise.resolve();
-        seqs.forEach(function (seq, i) {
-          chain = chain.then(function () {
-            if (state.cancelRequested) { return null; }
-            return buildBatchSequence(seq, i, seqs.length, vtIndex, opts, results);
-          });
+      // Each sequence's beginBuild replaces its own journal; a skipped
+      // sequence keeps the journal for the build that actually made it.
+      var chain = Promise.resolve();
+      seqs.forEach(function (seq, i) {
+        chain = chain.then(function () {
+          if (state.cancelRequested) { return null; }
+          return buildBatchSequence(seq, i, seqs.length, vtIndex, opts, results);
         });
-        return chain;
       });
+      return chain;
     }).then(function () {
       var ok = 0, inserted = 0;
       results.forEach(function (r) { if (r.ok) { ok++; } inserted += (r.inserted || 0); });

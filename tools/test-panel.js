@@ -1801,14 +1801,14 @@ async function main() {
     });
     normalized.window.close();
 
-    const white = await boot({ skin: { red: 1, green: 1, blue: 1 } });
-    await settle(white.window, 2);
-    await ok('treats a fully white normalized skin as light', () => {
-      if (white.document.body.getAttribute('data-theme') !== 'light') {
-        throw new Error('theme was ' + white.document.body.getAttribute('data-theme'));
+    const nearBlack = await boot({ skin: { red: 1, green: 0, blue: 0 } });
+    await settle(nearBlack.window, 2);
+    await ok('keeps a 0-255 near-black colour dark', () => {
+      if (nearBlack.document.body.getAttribute('data-theme') !== 'dark') {
+        throw new Error('theme was ' + nearBlack.document.body.getAttribute('data-theme'));
       }
     });
-    white.window.close();
+    nearBlack.window.close();
   }
 
   console.log('\nUpdate check');
@@ -2125,10 +2125,11 @@ async function main() {
         throw new Error('no character was built');
       }
       const calls = app.calls.map((s) => commandOf(s));
-      const cleared = calls.indexOf('clearBuildJournal');
-      const began = calls.indexOf('beginBuild');
-      if (cleared < 0 || began < 0 || cleared > began) {
-        throw new Error('stale journals were not cleared before beginBuild: ' + calls.join(', '));
+      if (calls.indexOf('clearBuildJournal') >= 0) {
+        throw new Error('the batch clears journals the batch may not touch');
+      }
+      if (calls.indexOf('beginBuild') < 0) {
+        throw new Error('the batch did not record its own undo: ' + calls.join(', '));
       }
     });
     app.window.close();

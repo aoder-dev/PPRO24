@@ -307,7 +307,9 @@ uses it to decide whether there is anything to clean up.
 named markers are deleted — never a `Char:` marker, never another tool's markers
 — and the panel asks first. `markers` and `panel` deliberately leave the build
 journal alone: clearing marker history must not delete the record that undoes
-the last build.
+the last build. `beginBuild` deletes the previous `SPB build` record before
+writing the new one, so a failed write cannot leave an older build's journal
+behind to be offered as this build's undo.
 
 ### `writeMarkers` → result includes `durationMs`
 The host measures the whole write with `new Date().getTime()`, so the panel can
