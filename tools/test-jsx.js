@@ -219,23 +219,36 @@ function makeSequence(name, id, settings) {
       ['videoTracks', 'audioTracks'].forEach((kind) => {
         const src = sequence[kind][0]._clips;
         const dst = copy[kind][0]._clips;
-        src.forEach((clip) => {
-          dst.push({
+        if (sequence[kind][0]._refuseOverwrite) copy[kind][0].overwriteClip = () => false;
+        copy[kind][0]._silent = sequence[kind][0]._silent;
+        copy[kind][0]._shrinkBy = sequence[kind][0]._shrinkBy;
+        src.forEach((clip, index) => {
+          const next = {
             start: { ticks: clip.start.ticks },
             end: { ticks: clip.end.ticks },
             inPoint: { ticks: clip.inPoint.ticks },
             outPoint: { ticks: clip.outPoint.ticks },
             projectItem: clip.projectItem,
             name: clip.name,
+            effect: clip.effect,
+            _insertedIn: clip._insertedIn,
+            _insertedOut: clip._insertedOut,
             markers: collection([])
-          });
+          };
+          next.remove = function () {
+            if (sequence._failCloneRemovalAt === index) return false;
+            dst.splice(dst.indexOf(next), 1);
+            copy._recalc();
+            return true;
+          };
+          dst.push(next);
         });
       });
       copy.end.ticks = sequence.end.ticks;
       copy._ownerSequences = sequence._ownerSequences;
       if (copy._ownerSequences) copy._ownerSequences.push(copy);
       copy.projectItem._bin = sequence.projectItem._bin;
-      return copy;
+      return true;
     },
     // Documented API: the clips selected in this sequence's Timeline.
     getSelection() { return sequence._selected; },
@@ -806,10 +819,11 @@ console.log('\nReuse, versioning, settings');
   ok('reuses and rebuilds an existing sequence without duplicating clips', () => {
     assert.strictEqual(second.ok, true, second.error);
     assert.strictEqual(second.data.reused, true);
-    assert.strictEqual(second.data.sequenceId, first.data.sequenceId);
+    assert.notStrictEqual(second.data.sequenceId, first.data.sequenceId);
+    assert.strictEqual(project.sequences.find((s) => s.sequenceID === first.data.sequenceId).videoTracks[0].clips.numItems, 3);
     const sequence = project.sequences.find((s) => s.sequenceID === second.data.sequenceId);
     assert.strictEqual(sequence.videoTracks[0]._clips.length, 3);
-    assert.match(second.data.warnings.join(' '), /Reused "Lilith" and cleared 3 existing clip/);
+    assert.match(second.data.warnings.join(' '), /cleared 3 existing clip/);
   });
   ok('creates a versioned copy when asked', () => {
     const third = invoke(ctx, 'buildCharacter', {
@@ -927,6 +941,12 @@ console.log('\nPanel modules (timecode.js, state.js)');
     // Array.from() normalises the vm realm's array prototype before comparing.
     assert.deepStrictEqual(Array.from(names), ['Cinderella', 'Lilith', 'Priscilla']);
   });
+  ok('plans names that overlap object properties', () => {
+    const names = ['constructor', 'toString', '__proto__'];
+    const plan = S.buildPlan([{ index: 1 }], { 1: names });
+    assert.deepStrictEqual(Array.from(plan, (row) => row.character).sort(), names.slice().sort());
+    assert.strictEqual(S.effectiveCharacters(names, {}).length, names.length);
+  });
   ok('builds one ordered plan per character', () => {
     const cuts = [{ index: 1, start: 0 }, { index: 2, start: f(20) }];
     const plan = S.buildPlan(cuts, { 1: ['B', 'A'], 2: ['B'] });
@@ -992,7 +1012,7 @@ console.log('\nPanel modules (timecode.js, state.js)');
     S.saveSession('seq-1', 'fp', { 1: ['Lilith'], 2: ['Lilith', 'Cinderella'], 3: [] });
     const hit = S.loadSession('seq-1', 'fp');
     assert.deepStrictEqual(Array.from(hit.assignments[2]), ['Lilith', 'Cinderella']);
-    assert.strictEqual(hit.assignments[3], undefined);
+    assert.deepStrictEqual(Array.from(hit.assignments[3]), []);
     assert.strictEqual(S.loadSession('seq-1', 'other'), null);
     assert.strictEqual(S.loadSession('seq-2', 'fp'), null);
     S.saveSession('seq-1', 'fp', {});
@@ -2676,14 +2696,18 @@ console.log('\nUndo last build');
   assert.strictEqual(first.ok, true, first.error);
   assert.strictEqual(seqNamed('Lilith').videoTracks[0].clips.numItems, 3);
 
+  seqNamed('Lilith').videoTracks[0]._clips[0].effect = 'color correction';
+  build('Cancelled', cuts);
+  const untouched = seqNamed('Cancelled');
+  const untouchedClip = untouched.videoTracks[0]._clips[0];
   const journal = invoke(ctx, 'beginBuild', {
-    sourceSequenceId: 'src', characters: ['Lilith'], options: options
+    sourceSequenceId: 'src', characters: ['Lilith', 'Cancelled'], options: options
   });
   ok('records what the build is about to overwrite', () => {
     assert.strictEqual(journal.ok, true, journal.error);
     assert.strictEqual(journal.data.available, true, journal.data.reason);
-    assert.strictEqual(journal.data.entries, 1);
-    assert.strictEqual(journal.data.clipCount, 3);
+    assert.strictEqual(journal.data.entries, 2);
+    assert.strictEqual(journal.data.clipCount, 6);
   });
   ok('the journal is a record marker, not an assignment marker', () => {
     const labels = ownMarkerNames(seqNamed('Lilith')).filter((n) => n.indexOf('SPB ') !== 0);
@@ -2704,6 +2728,13 @@ console.log('\nUndo last build');
       Array.from(seqNamed('Lilith').videoTracks[0]._clips, (c) => c._insertedIn),
       [0, f(20), f(40)]
     );
+  });
+  ok('undo preserves clip effects and never touches characters skipped by cancellation', () => {
+    assert.strictEqual(seqNamed('Lilith').videoTracks[0]._clips[0].effect, 'color correction');
+    assert.strictEqual(seqNamed('Lilith').sequenceID, first.data.sequenceId);
+    assert.strictEqual(seqNamed('Cancelled'), untouched);
+    assert.strictEqual(untouched.videoTracks[0]._clips[0], untouchedClip);
+    assert.strictEqual(undo.data.results.length, 1);
   });
   ok('undo consumes the record so it cannot be replayed', () => {
     const after = invoke(ctx, 'readBuildJournal', { sequenceId: 'src' });
@@ -2731,6 +2762,7 @@ console.log('\nUndo last build');
       sourceSequenceId: 'src', characters: ['Lilith'], options: options
     });
     assert.strictEqual(recorded.data.available, true, recorded.data.reason);
+    assert.strictEqual(build('Lilith', cuts).ok, true);
     assert.ok(ownMarkerNames(project.sequences.find((s) => s.sequenceID === 'src')).indexOf('SPB build') >= 0);
     const markersOnly = invoke(ctx, 'clearRecords', { sequenceId: 'src', scope: 'markers' });
     assert.strictEqual(markersOnly.ok, true, markersOnly.error);
@@ -2750,6 +2782,7 @@ console.log('\nUndo last build');
       sourceSequenceId: 'src', characters: ['Lilith'], options: options
     });
     assert.strictEqual(recorded.data.available, true, recorded.data.reason);
+    assert.strictEqual(build('Lilith', cuts).ok, true);
     const seq = project.sequences.find((s) => s.sequenceID === 'src');
     const store = seq.markers;
     const original = store.deleteMarker;
@@ -2780,6 +2813,7 @@ console.log('\nUndo last build');
   });
 
   ok('refuses to promise an undo for versioned builds and clears the older record', () => {
+    assert.strictEqual(build('Lilith', cuts).ok, true);
     assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, true);
     const versioned = invoke(ctx, 'beginBuild', {
       sourceSequenceId: 'src', characters: ['Lilith'],
@@ -2790,6 +2824,50 @@ console.log('\nUndo last build');
     assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, false,
       'the versioned build left an older undo record on the sequence');
   });
+}
+
+{
+  const project = makeProject();
+  buildSourceSequence(project);
+  const ctx = loadHost(project);
+  const cuts = invoke(ctx, 'scanSequence', { sequenceId: 'src', mode: 'clips' }).data.cuts;
+  const opts = { existingPolicy: 'reuse', audioMode: 'none' };
+  const build = (character, options) => invoke(ctx, 'buildCharacter', {
+    sourceSequenceId: 'src', character, cuts, options
+  });
+
+  ok('keeps a complete copy at the original name after a partial clear', () => {
+    const first = build('Partial', opts);
+    assert.strictEqual(first.ok, true, first.error);
+    const original = project.sequences.find((seq) => seq.sequenceID === first.data.sequenceId);
+    original.videoTracks[0]._clips[1].effect = 'retimed';
+    original._failCloneRemovalAt = 1;
+    const fallback = build('Partial', opts);
+    assert.strictEqual(fallback.ok, true, fallback.error);
+    assert.strictEqual(fallback.data.sequenceName, 'Partial (2)');
+    const restored = project.sequences.find((seq) => seq.name === 'Partial');
+    assert.strictEqual(restored, original);
+    assert.strictEqual(restored.videoTracks[0]._clips.length, 3);
+    assert.strictEqual(restored.videoTracks[0]._clips[1].effect, 'retimed');
+  });
+
+  for (const mode of ['refused', 'silent no-op']) {
+    ok('linked audio ' + mode + ' cannot produce a complete manifest', () => {
+      const first = build(mode, opts);
+      const target = project.sequences.find((seq) => seq.sequenceID === first.data.sequenceId);
+      target.audioTracks[0]._refuseOverwrite = mode === 'refused';
+      target.audioTracks[0]._silent = mode !== 'refused';
+      const linked = { existingPolicy: 'reuse', audioMode: 'linked' };
+      const next = build(mode, linked);
+      assert.strictEqual(next.ok, true, next.error);
+      assert.strictEqual(next.data.verified, false);
+      assert.strictEqual(next.data.manifest.complete, false);
+      const validation = invoke(ctx, 'validateJob', {
+        sourceSequenceId: 'src', characters: [{ character: mode, cuts }], options: linked
+      });
+      assert.strictEqual(validation.data.characters[0].unchanged, false);
+    });
+  }
 }
 
 /* ── 29. Bins for a batch build ─────────────────────────────────────── */

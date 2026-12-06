@@ -102,13 +102,22 @@ and a clearly-marked adapter skeleton for the 25.x+ port; see
     (`SPB manifest`, `SPB markers`, `SPB settings`) on every sequence and can drop
     the panel's records from the scanned sequence in one confirmed action without
     touching the `Char:` markers or the timeline.
-12. **Undo the last build** — before a rebuild touches anything, every target
-    sequence's clips (all tracks, positions and media ranges) are recorded in an
-    `SPB build` marker on the Main (Cut). **Undo last build** then refills the
-    sequences the build emptied or deletes the ones it created, in one confirmed
-    action, and drops the record when it succeeded. A versioned build replaces
-    nothing, so it is not recorded; sequence *settings* are not part of the
-    journal.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:46c6c9e19ac5eacf1d84b5baf2550f83c37f6574f8d36ce10b08c2b411ba5e3b -->
+
+12. **Undo the last build** — a rebuild prepares a separate sequence and keeps
+    the previous sequence in `_Build undo`, including its clip edits. The
+    rebuilt sequence gets the original name and a new ID; existing references
+    still point to the previous sequence. **Undo last build** moves the original
+    back to its name and bin, or deletes a sequence created by the build. It
+    applies only to characters the build reached. Versioned builds do not
+    replace a sequence and are not recorded for undo.
+
+
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 13. **Batch a whole bin** — pick a bin and **Build bin**: every sequence in it is
     scanned for its own `Char:` markers and built from them, one character and
     one sequence at a time, with per-sequence progress and a summary. A sequence
@@ -289,10 +298,19 @@ Character Scenepack Builder**. Full steps:
 - **Undo is never lossy.** The marker history is capped on very long sequences,
   and when the snapshot itself would not fit it is dropped entirely (the button
   says so) rather than restoring a subset over markers that were just deleted.
-- **Undo is a journal, not a backup bin.** `SPB build` stores the clips each
-  target sequence held (track, position, media range) before the build replaces
-  them, so undo is exact and costs one marker; it is capped (800 clips / 14,000
-  characters) and says so instead of promising an undo it cannot keep.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b6f2c5a01e4bf5ab02c11131ae280e448896ffccda1997bf179ae1b869b06b45 -->
+
+- **Build undo keeps the original sequence.** The `SPB build` marker records
+  sequence IDs and requires the previous sequences in `_Build undo`. Keep
+  these sequences while they are referenced or needed for undo. Older records
+  that stored only clip positions and ranges cannot safely restore clip edits.
+
+
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 - **Long work is sliced, never interrupted.** ExtendScript cannot be
   interrupted, so marker writes go out in 200-cut chunks with a repaint between
   them, and the cut table renders a window of rows instead of the whole timeline.

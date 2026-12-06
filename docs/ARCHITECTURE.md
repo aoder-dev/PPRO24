@@ -476,20 +476,38 @@ chronological Main (Cut) order are structural, not a post-pass.
 
 Results are cached per `nodeId` for the session.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fedfee6624c99dfb4ce5c2de14e7741c9134dd21c54955913cca7714cfd28c1f -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c82b913f0dde1c854fc1d5c054c04be09fbde67c941c924b281f72647b24fa37 -->
+
 ### 3.4 Sequence creation with matched settings
 
 ```
 if bin/name already exists:
-    policy "reuse"   → keepPreviousBuild? clone into <root>/_Previous builds first
-                       clear every track, reuse it (reported as reused:true)
+    policy "reuse"   → optionally clone a separate copy into _Previous builds
+                       clear a staging clone; on failure keep the original and use a versioned name
+                       on success archive the original in _Build undo and promote the clone
     policy "version" → find the next free "Name (n)"
 create:
-    createNewSequenceFromClips(name, [firstSourceItem], bin)   ← media-derived settings
+    createNewSequenceFromClips(name, [firstSourceItem], bin)
         ↳ falls back to createNewSequence(name, guid()) + moveBin(bin)
     clear every track (createNewSequenceFromClips pre-fills V1/A1)
-    Sequence.setSettings(mainCut.getSettings())                ← exact match, may be ignored
+    Sequence.setSettings(mainCut.getSettings())
 verify: compareSettings(want, got) → mismatches surfaced as warnings
 ```
+
+A successful rebuild retains the name and bin with a new sequence ID. Existing
+references still point to the original. Undo restores the original by ID
+without clearing either timeline. Linked audio builds verify A1 as well as V1
+before they qualify for incremental skipping.
+
+
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `Sequence.setSettings` is not honoured by every build/media pair, so the result
 is always verified and the panel reports e.g.

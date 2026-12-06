@@ -12,6 +12,7 @@
 'use strict';
 
 const fs = require('fs');
+const assert = require('node:assert/strict');
 const path = require('path');
 const { JSDOM } = require('jsdom');
 
@@ -113,6 +114,7 @@ async function boot(options) {
   const dom = new JSDOM(html, { url: 'http://localhost/', runScripts: 'outside-only', pretendToBeVisual: true });
   const window = dom.window;
   if (opts.settings) { window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(opts.settings)); }
+  if (opts.session) { window.localStorage.setItem('scenepack.builder.session.v1', opts.session); }
   if (opts.references) { window.localStorage.setItem(REFS_KEY, JSON.stringify(opts.references)); }
   if (opts.updateCache) {
     window.localStorage.setItem('scenepack.builder.update.v1', JSON.stringify(opts.updateCache));
@@ -955,6 +957,33 @@ async function main() {
     });
     app.window.close();
   }
+
+  await ok('removing a chip persists the clear across a scan and a panel reload', async () => {
+    const onEval = (script) => {
+      if (commandOf(script) !== 'scanSequence') { return defaultEval(script); }
+      const response = JSON.parse(defaultEval(script));
+      response.data.cuts[0].markerCharacters = ['Lilith'];
+      return JSON.stringify(response);
+    };
+    const app = await boot({ onEval });
+    const chip = (panel) => panel.document.querySelector('.cut-row[data-index="1"] [data-act="unassign"]');
+    const scan = async (panel) => {
+      panel.document.getElementById('btnScan').click();
+      await settle(panel.window, 8);
+    };
+    await scan(app);
+    assert.ok(chip(app), 'the marker supplies the initial label');
+    chip(app).click();
+    const session = app.window.localStorage.getItem('scenepack.builder.session.v1');
+    await scan(app);
+    assert.strictEqual(chip(app), null);
+    app.window.close();
+
+    const reopened = await boot({ onEval, session });
+    await scan(reopened);
+    assert.strictEqual(chip(reopened), null);
+    reopened.window.close();
+  });
 
   console.log('\nXML export');
   {

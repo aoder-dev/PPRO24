@@ -500,7 +500,7 @@
     newCuts.forEach(function (cut) {
       var oldIndex = byStart[Math.round(cut.start / frame)];
       var names = (oldIndex === undefined) ? null : oldAssignments[oldIndex];
-      if (names && names.length) { out[cut.index] = names.slice(); }
+      if (names) { out[cut.index] = names.slice(); }
     });
     return out;
   }
@@ -539,21 +539,22 @@
       state.cuts = res.cuts;
       state.scanMode = res.mode;
       var remapped = remapAssignments(previousCuts, previousAssignments, res.cuts, res.sequence.fps);
-      var restored = S.restoreFromMarkers(remapped, res.cuts);
-      state.assignments = restored.assignments;
       state.fingerprint = S.fingerprintCuts(res.cuts, res.sequence.fps);
       history.past.length = 0;
       history.future.length = 0;
 
-      // The panel's own last session wins over markers (markers may be stale).
+      // Current edits and saved clears both take precedence over old markers.
       var session = S.loadSession(sequenceId, state.fingerprint);
       var fromSession = 0;
       if (session) {
         Object.keys(session.assignments).forEach(function (key) {
-          state.assignments[key] = session.assignments[key].slice();
+          if (Object.prototype.hasOwnProperty.call(remapped, key)) { return; }
+          remapped[key] = session.assignments[key].slice();
           fromSession++;
         });
       }
+      var restored = S.restoreFromMarkers(remapped, res.cuts);
+      state.assignments = restored.assignments;
       if (fromSession) {
         log('Restored ' + fromSession + ' cut assignment(s) from the last panel session on this sequence.', 'ok');
       }
@@ -991,8 +992,8 @@
 
   function setAssignments(index, names, noHistory) {
     if (!noHistory) { pushHistory('assign cut #' + index); }
-    if (names && names.length) { state.assignments[index] = names; }
-    else { delete state.assignments[index]; }
+    state.assignments[index] = names || [];
+    persistAssignments();
     renderTable();
     renderRoster();
     renderPatternPreview();
@@ -1044,8 +1045,7 @@
           if (!next.some(function (n) { return sameName(n, name); })) { next.push(name); }
         });
       }
-      if (next.length) { state.assignments[index] = next; }
-      else { delete state.assignments[index]; }
+      state.assignments[index] = next;
     });
 
     if (add) {
@@ -1261,8 +1261,7 @@
     settings.characters = settings.characters.filter(function (n) { return !sameName(n, name); });
     Object.keys(state.assignments).forEach(function (index) {
       var next = (state.assignments[index] || []).filter(function (n) { return !sameName(n, name); });
-      if (next.length) { state.assignments[index] = next; }
-      else { delete state.assignments[index]; }
+      state.assignments[index] = next;
     });
     // A removed character must not leave its photo behind: the reference key is
     // the name, so an orphan would be invisible and lie about what is stored.
@@ -1787,6 +1786,7 @@
     var skipped = 0;
     var built = 0;
     var skippedUnchanged = 0;
+    var unverified = 0;
     var aborted = false;
 
     state.cancelRequested = false;
@@ -1823,8 +1823,8 @@
         });
         var go = true;
         if (typeof window.confirm === 'function') {
-          go = window.confirm('Reuse & rebuild will empty these sequences, then rebuild them:\n\n' +
-            lines.join('\n') + '\n\nContinue?');
+          go = window.confirm('Reuse & rebuild will archive these sequences and replace them with new builds:\n\n' +
+            lines.join('\n') + '\n\nExisting references will still point to the archived sequences. Continue?');
         }
         if (!go) {
           aborted = true;
@@ -1871,6 +1871,7 @@
 
       // Record what this build is about to overwrite before touching anything,
       // so "Undo last build" has an exact state to go back to.
+      var journalId = null;
       var chain = host.call('beginBuild', {
         sourceSequenceId: sequenceId,
         characters: payload.map(function (entry) { return entry.character; }),
@@ -1878,8 +1879,8 @@
         videoTrackIndex: Number($('videoTrackSelect').value || 0)
       }).then(function (journal) {
         if (journal && journal.available) {
-          log('Undo recorded: ' + journal.clipCount + ' clip(s) across ' + journal.entries +
-            ' sequence(s) can be restored with "Undo last build".', '');
+          journalId = journal.journalId || null;
+          log('Undo is ready to record changes as each character builds.', '');
         } else if (journal && journal.reason) {
           log('This build is not undoable in one step: ' + journal.reason, '');
         }
@@ -1897,18 +1898,21 @@
             sourceSequenceId: sequenceId,
             character: entry.character,
             cuts: entry.cuts,
+            buildJournalId: journalId,
             options: opts,
             videoTrackIndex: Number($('videoTrackSelect').value || 0)
           }).then(function (res) {
             inserted += res.inserted;
             skipped += res.skipped;
             built++;
+            if (res.verified === false) { unverified++; }
             log(res.character + ': ' + res.inserted + '/' + res.requestedCuts + ' clip(s) \u2192 ' +
               res.binPath + ' / ' + res.sequenceName + ' (' + TC.humanDuration(res.durationTicks) + ')' +
-              (res.reused ? ' [reused]' : ''), res.skipped ? 'warn' : 'ok');
+              (res.reused ? ' [reused]' : ''), res.skipped || !res.verified ? 'warn' : 'ok');
             if (res.verification) {
               if (res.verified) {
-                log('  verified: ' + res.verification.clipCount + ' clip(s) on V1 match the plan.', 'ok');
+                log('  verified: ' + res.verification.clipCount + ' clip(s) on V1 match the plan' +
+                  (res.verification.audio ? ' and A1 audio verified.' : '.'), 'ok');
               } else {
                 log('  verification failed:', 'err');
                 (res.verification.issues || []).forEach(function (issue) {
@@ -1938,7 +1942,8 @@
       }
       setProgress(1, 'Done');
       if (built) {
-        setStatus('Built ' + built + ' sequence(s), inserted ' + inserted + ' clip(s).', 'ok');
+        setStatus('Built ' + built + ' sequence(s), inserted ' + inserted + ' clip(s).' +
+          (unverified ? ' ' + unverified + ' failed verification.' : ''), unverified || skipped ? 'warn' : 'ok');
         log('Finished: ' + inserted + ' clip(s) inserted, ' + skipped + ' skipped' +
           (skippedUnchanged ? ', ' + skippedUnchanged + ' unchanged character(s) left as they were' : '') + '.', 'ok');
       } else {
@@ -2129,7 +2134,7 @@
     });
     if (typeof window.confirm === 'function') {
       var go = window.confirm('Put these sequences back the way they were before the last build?\n\n  \u2022 ' +
-        names.join('\n  \u2022 ') + '\n\nWhat the build inserted is discarded.');
+        names.join('\n  \u2022 ') + '\n\nNew sequences are deleted. Rebuilt sequences are archived and the previous sequences return to their original names. Existing references still point to the renamed sequences.');
       if (!go) { log('Undo cancelled: nothing was changed.', 'warn'); return; }
     }
 
@@ -2142,6 +2147,7 @@
           row.ok ? 'ok' : 'err');
       });
       (res.problems || []).forEach(function (p) { log('  ' + p, 'err'); });
+      (res.warnings || []).forEach(function (w) { log('  ' + w, 'warn'); });
       if (res.ok) {
         log('Undo complete: ' + res.entries + ' sequence(s) put back.', 'ok');
         setStatus('Last build undone', 'ok');
@@ -2227,6 +2233,7 @@
               sourceSequenceId: seq.sequenceId,
               character: entry.character,
               cuts: entry.cuts,
+              buildJournalId: journal.journalId || null,
               options: opts,
               videoTrackIndex: vtIndex
             }).then(function (r) {
@@ -3091,7 +3098,7 @@
         // that row back clears it. A row without any character field at all
         // says nothing about the cut and is left as it is.
         if (hasCharactersField) {
-          delete imported[target.index];
+          imported[target.index] = [];
           clearedRows++;
           applied++;
         }

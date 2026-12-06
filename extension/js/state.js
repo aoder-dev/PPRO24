@@ -147,7 +147,7 @@
         var list = saved.assignments[key];
         if (!Array.isArray(list)) return;
         var clean = list.filter(function (n) { return typeof n === 'string' && n !== ''; });
-        if (clean.length) out[key] = clean;
+        if (clean.length || !list.length) { out[key] = clean; }
       });
       return { assignments: out, savedAt: saved.savedAt || '' };
     } catch (e) { return null; }
@@ -225,7 +225,7 @@
 
   /** Every stored reference, keyed by lower-cased name (never throws). */
   function loadReferences() {
-    var out = {};
+    var out = Object.create(null);
     try {
       var raw = global.localStorage && global.localStorage.getItem(REFS_KEY);
       if (!raw) { return out; }
@@ -262,7 +262,8 @@
 
   /** The stored reference for a character, or null. */
   function referenceFor(map, name) {
-    return (map || {})[referenceKey(name)] || null;
+    var key = referenceKey(name);
+    return map && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
   }
 
   /**
@@ -278,7 +279,7 @@
           Math.round(REF_PHOTO_MAX / 1024) + ' KB)'
       };
     }
-    var existing = (map || {})[referenceKey(name)];
+    var existing = referenceFor(map, name);
     if (!existing && referenceCount(map) >= REF_MAX) {
       return { ok: false, reason: 'there are already ' + REF_MAX + ' character references; remove one first' };
     }
@@ -297,7 +298,7 @@
   /** A shallow copy: entries are replaced, never mutated, so a caller can roll
    *  back by keeping the map it passed in (a failed localStorage write, say). */
   function cloneReferences(map) {
-    var out = {};
+    var out = Object.create(null);
     Object.keys(map || {}).forEach(function (k) { out[k] = map[k]; });
     return out;
   }
@@ -376,7 +377,7 @@
     Object.keys(assignments || {}).forEach(function (index) {
       var next = [];
       (assignments[index] || []).forEach(function (name) { addUnique(next, mapName(name)); });
-      if (next.length) { out[index] = next; }
+      out[index] = next;
     });
     return { characters: characters, assignments: out };
   }
@@ -473,7 +474,7 @@
 
   /** Sorted, de-duplicated union of roster + every assigned character. */
   function effectiveCharacters(roster, assignments) {
-    var seen = {};
+    var seen = Object.create(null);
     var out = [];
     (roster || []).forEach(function (name) {
       var clean = sanitizeName(name);
@@ -519,7 +520,7 @@
     (cuts || []).forEach(function (cut) {
       var fromMarkers = cut.markerCharacters || [];
       if (!fromMarkers.length) return;
-      if ((out[cut.index] || []).length) return;
+      if (Object.prototype.hasOwnProperty.call(out, cut.index)) return;
       out[cut.index] = fromMarkers.slice();
       restored++;
     });
@@ -528,7 +529,7 @@
 
   /** Character -> ordered cut list (chronological by start). */
   function buildPlan(cuts, assignments) {
-    var byChar = {};
+    var byChar = Object.create(null);
     (cuts || []).forEach(function (cut) {
       var names = assignments[cut.index] || [];
       names.forEach(function (name) {
