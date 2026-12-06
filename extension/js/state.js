@@ -5,7 +5,7 @@
 (function (global) {
   'use strict';
 
-  var VERSION = '3.5.0';
+  var VERSION = '3.6.0';
   var STORAGE_KEY = 'scenepack.builder.settings.v1';
   var SESSION_KEY = 'scenepack.builder.session.v1';
   // Character references (photo + name) live in their own key: the settings

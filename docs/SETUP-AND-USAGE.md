@@ -133,7 +133,7 @@ which ones, and `-Remove -AlsoResetDebugMode` to undo them later.
 
 1. Open a project and a sequence.
 2. **Window ▸ Extensions ▸ Character Scenepack Builder**.
-3. The header should read `Premiere Pro · hostscript v3.5.0`, with no banner
+3. The header should read `Premiere Pro · hostscript v3.6.0`, with no banner
    underneath. A banner naming two versions means a half-updated install (see
    §7); `Host not connected` also means the JSX failed to evaluate, see §7.
 4. Remote debugging (optional): with the panel open, browse

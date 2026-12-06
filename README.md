@@ -11,8 +11,8 @@ STEPS_SDR (Main Cut)                   Character Scenepacks /
  ├─ V1 cut 3  ─┘                        └─ Priscilla / Priscilla
 ```
 
-**Download:** [v3.5.0](https://github.com/aoder-dev/PPRO24/releases/tag/v3.5.0) —
-`com.scenepack.builder-3.5.0.zip`, plus `SHA256SUMS.txt` and a signed `.zxp`
+**Download:** [v3.6.0](https://github.com/aoder-dev/PPRO24/releases/tag/v3.6.0) —
+`com.scenepack.builder-3.6.0.zip`, plus `SHA256SUMS.txt` and a signed `.zxp`
 when the release has one. Unzip the archive into the CEP extensions folder as
 `com.scenepack.builder`; there is nothing to build. Tags of the form
 `v2.0.1-rc.1` are published as **pre-releases**: they are installable, but they
@@ -180,11 +180,27 @@ tools/
   test-jsx.js                    runs hostscript.jsx against a stubbed Premiere DOM
   test-panel.js                  boots index.html in jsdom and drives the panel
   test-timecode.js               tick/timecode fuzz + drop-frame checks
+  testppro2024/main.go           Windows runner: drives the open panel over its debug port, writes a log
 .zxpignore                       what a .zxp build must never contain (the scripts enforce it; ZXPSignCmd does not read it)
 .github/workflows/
   ci.yml                         npm ci + tools/check.sh on every push
   release.yml                    on a v* tag: check, verify tag == version, attach the ZIP
 ```
+
+## Shipping the Windows diagnostics tool
+
+`testppro2024.exe` is a build artifact, not source: `dist/` is git-ignored and
+nothing under it is committed. It is attached to each release, built from the
+single reviewed file `tools/testppro2024/main.go` (Go standard library only):
+
+```bash
+cd tools/testppro2024
+GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o ../../dist/testppro2024.exe .
+```
+
+It drives the panel that is already running over the CEP debug port
+(`extension/.debug`, 8092), so it needs no Premiere menu and no clipboard: see
+[docs/SMOKE-TEST.md](docs/SMOKE-TEST.md) §2.
 
 ## Quick start
 
@@ -217,7 +233,7 @@ Character Scenepack Builder**. Full steps:
 | Premiere Pro **2022–2023** | Not supported: `CSXS/manifest.xml` starts its host range at 24.0. |
 | **UXP** (25.2+) | Not supported. `extension/uxp/` is a skeleton only and is not in any release artifact. |
 
-- Verified in this repo (`tools/check.js`): **211 host assertions + 95 panel
+- Verified in this repo (`tools/check.js`): **216 host assertions + 98 panel
   assertions + 13 timecode checks**, jsdom booting the real `index.html`, plus a
   1,000-cut marker write and a 2,500-cut render. Every panel file parses, every
   version field agrees, and the release ZIP/sums are checked in CI.

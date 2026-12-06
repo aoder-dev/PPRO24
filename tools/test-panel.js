@@ -168,7 +168,7 @@ async function boot(options) {
       }
     };
   }
-  ['lib/csinterface-lite.js', 'js/timecode.js', 'js/state.js', 'js/bridge.js', 'js/panel.js'].forEach((file) => {
+  ['lib/csinterface-lite.js', 'js/timecode.js', 'js/state.js', 'js/bridge.js', 'js/panel.js', 'js/diagnostics.js'].forEach((file) => {
     window.eval(fs.readFileSync(path.join(ROOT, 'extension', file), 'utf8'));
   });
   await new Promise((resolve) => window.addEventListener('load', resolve, { once: true }));
@@ -2204,6 +2204,77 @@ async function main() {
       }
     });
     app.window.close();
+  }
+
+  console.log('\nDiagnostics (SPBDiagnostics.run)');
+  {
+    const app = await boot();
+    const window = app.window;
+    await settle(window, 4);
+    // Diagnostics asks the host more than the panel's own boot does, so the stub
+    // answers those commands here rather than changing the shared default.
+    window.cep = { fs: { writeFile() { return { err: 0 }; }, showSaveDialog() { return { err: 1 }; } } };
+    window.__adobe_cep__.getHostEnvironment = () =>
+      JSON.stringify({ appName: 'PPRO', appVersion: '24.6.0' });
+    window.__adobe_cep__.evalScript = (script, callback) => {
+      let result;
+      if (script.indexOf('app.project.sequences.numSequences') >= 0) { result = '3'; }
+      else {
+        const match = /invoke\("([^"]+)"/.exec(script);
+        const command = match && match[1];
+        if (command === 'ping') {
+          result = JSON.stringify({
+            ok: true,
+            data: { version: VERSION, app: '24.6.0', project: 'Test.prproj', projectOpen: true }
+          });
+        } else if (command === 'getSequences') {
+          result = JSON.stringify({ ok: true, data: defaultSequences() });
+        } else if (command === 'scanSequence') {
+          result = JSON.stringify({ ok: true, data: scanPayload() });
+        } else if (command === 'validateJob') {
+          result = JSON.stringify({ ok: true, data: {
+            sequence: { name: 'STEPS_SDR', fps: FPS },
+            characters: [{
+              character: 'SPB Diagnostics', requested: 3, valid: 3, failed: 0,
+              failures: [], warnings: [], exists: false,
+              sequenceName: 'SPB Diagnostics', signature: 'sig', durationTicks: f(80)
+            }],
+            totalDurationTicks: f(80), options: {}
+          } });
+        } else if (command === 'selfTest') {
+          result = JSON.stringify({ ok: true, data: {
+            allPassed: true, cleaned: true, passed: 10, failed: 0, warnings: [],
+            checks: [
+              { name: 'project is open', ok: true, detail: 'Test.prproj' },
+              { name: 'the self-test cleans up after itself', ok: true, detail: 'removed' }
+            ]
+          } });
+        } else {
+          result = defaultEval(script);
+        }
+      }
+      window.setTimeout(() => callback(result), 0);
+    };
+
+    const report = await window.SPBDiagnostics.run();
+    await ok('runs every check against the stubbed host without failures', () => {
+      const bad = report.checks.filter((c) => c.status !== 'PASS');
+      if (bad.length) throw new Error(JSON.stringify(bad, null, 2));
+      if (report.checks.length !== 12) throw new Error('expected 12 checks, ran ' + report.checks.length);
+      if (!report.text || report.text.indexOf('Character Scenepack Builder diagnostics') !== 0) {
+        throw new Error('the panel report text is missing');
+      }
+      if (report.notes.length < 2) throw new Error('no notes were collected');
+    });
+    await ok('reports the panel and host versions', () => {
+      if (report.panel !== VERSION) throw new Error('panel version is ' + report.panel);
+      if (report.host.app !== 'PPRO') throw new Error('host app is ' + report.host.app);
+      if (report.host.version !== '24.6.0') throw new Error('host version is ' + report.host.version);
+      if (report.summary.pass !== 12 || report.summary.fail !== 0) {
+        throw new Error('summary ' + JSON.stringify(report.summary));
+      }
+    });
+    window.close();
   }
 
   console.log('\n' + checks + ' panel checks passed.');

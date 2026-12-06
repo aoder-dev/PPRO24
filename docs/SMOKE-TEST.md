@@ -1,13 +1,13 @@
 # Field verification in Premiere Pro
 
 **Status: not yet field-verified.** The test suite runs `hostscript.jsx` against a
-stubbed Premiere Pro DOM — 163 host assertions, the jsdom panel suite and the plan
+stubbed Premiere Pro DOM — 216 host assertions, the jsdom panel suite and the plan
 fixtures all pass, and none of them has ever run inside Premiere Pro. This
 runbook is how that gap closes, and until a results table from a real machine is
 attached to a release, "works in Premiere Pro" means "works against a faithful
 stub of it".
 
-This document is the **gate for claiming 3.5.0 field-verified**: run it, fill in
+This document is the **gate for claiming 3.6.0 field-verified**: run it, fill in
 the results template, and fix or file everything that fails before the release is
 presented as verified.
 
@@ -32,6 +32,15 @@ presented as verified.
    These go in the report — a result without a host version is not a result.
 
 ## 2. Run the in-panel Self-test
+
+**Windows shortcut.** `testppro2024.exe` (a release asset, built from
+`tools/testppro2024/main.go`) runs this self-test plus the scan, dry run and
+environment checks without any clicking. Open the panel, then run it; it writes
+`%USERPROFILE%\Documents\ScenePack Builder\testppro2024-latest.log` and exits
+`0` (all passed), `1` (a check failed) or `2` (panel not reachable). It reads
+the panel over the CEP debug port, so it needs `PlayerDebugMode` and the panel
+installed from the same release. The log contains the panel's own Diagnostics
+text plus one line per check with a hint; send that file.
 
 1. **Window ▸ Extensions ▸ Character Scenepack Builder**.
 2. Select the Main (Cut) sequence in **① Source** (or open it in the Timeline and

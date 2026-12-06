@@ -33,7 +33,7 @@
  * ============================================================================
  */
 
-var SPB_VERSION = '3.5.0';
+var SPB_VERSION = '3.6.0';
 var SPB_TPS = 254016000000;   // Premiere's ticks per second
 var SPB_MEDIA = {};           // nodeId -> ProjectItem (live references)
 var SPB_DURATIONS = {};       // nodeId -> media duration in ticks

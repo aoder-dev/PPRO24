@@ -13,11 +13,11 @@
 -->
 <ExtensionManifest Version="7.0"
                    ExtensionBundleId="com.scenepack.builder"
-                   ExtensionBundleVersion="3.5.0"
+                   ExtensionBundleVersion="3.6.0"
                    ExtensionBundleName="Character Scenepack Builder"
                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <ExtensionList>
-    <Extension Id="com.scenepack.builder.panel" Version="3.5.0"/>
+    <Extension Id="com.scenepack.builder.panel" Version="3.6.0"/>
   </ExtensionList>
 
   <ExecutionEnvironment>

@@ -1,6 +1,7 @@
 # UI layout
 
-> 3.5.0: correctness fixes only; this layout is unchanged from 3.0.0.
+> 3.6.0: adds the diagnostics runner and the panel export it reads; this layout is
+> unchanged from 3.0.0.
 >
 > 3.0.0 additions: a **character reference** editor under the roster (photo +
 > name, **Photo…**, **Save reference**, **Rename & bin**, **Remove photo**) and
@@ -19,7 +20,7 @@ DOM (no framework) so it starts instantly and inherits the host theme.
 ```
 ┌───────────────────────────────────────────────────────────┐
 │ Character Scenepacks  [Diagnostics][Records][Self-test] ↻ │  header
-│ Premiere Pro · hostscript v3.5.0                          │
+│ Premiere Pro · hostscript v3.6.0                          │
 ├───────────────────────────────────────────────────────────┤
 │ ① MAIN (CUT) SOURCE                                       │
 │ [ STEPS_SDR  ·  active           ▾ ] [Refresh] [Active]   │

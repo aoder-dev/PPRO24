@@ -42,7 +42,7 @@ known:
 
 | Host | Status | What that means in practice |
 |---|---|---|
-| **Premiere Pro 2024 (24.x)** | **Target — the supported host** | The panel is built for its CEP 11 runtime and ExtendScript DOM. The 163 host assertions, the jsdom panel suite and the plan fixtures all run against a **stubbed** DOM, so 24.x is *self-tested*, not field-verified: no run inside Premiere Pro has been recorded yet. |
+| **Premiere Pro 2024 (24.x)** | **Target — the supported host** | The panel is built for its CEP 11 runtime and ExtendScript DOM. The 216 host assertions, the jsdom panel suite and the plan fixtures all run against a **stubbed** DOM, so 24.x is *self-tested*, not field-verified: no run inside Premiere Pro has been recorded yet. |
 | **Premiere Pro 2025 (25.x)** | **Expected to load — unverified** | 25.x still ships CEP 11, so the manifest (`[24.0,25.99]`) lets the same build load, but no call has been exercised there and the UXP port is a skeleton. Treat any 25.x result as a bug report, not a supported configuration. |
 | **Premiere Pro 2022–2023** | **Not supported** | They fall outside the manifest range on purpose. They are not known to be broken, but nothing in this repo was ever run on them, and an advertised range nobody tested is a promise the project cannot keep. Running on those hosts is unsupported and unreported. |
 | **UXP runtime (Premiere 25.2+ beta)** | **Not supported** | `extension/uxp/` holds a manifest and an adapter skeleton for a future port only. It is excluded from the release ZIP and must not be presented as a working panel. |

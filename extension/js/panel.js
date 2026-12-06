@@ -3432,6 +3432,17 @@
     });
   }
 
+  /*
+   * Machine-readable diagnostics for tools/testppro2024.exe (js/diagnostics.js).
+   * The same text the Diagnostics button copies, exposed without touching the
+   * clipboard, the log or the DOM, so an external runner can read it over the
+   * CEP debug port.
+   */
+  window.SPBDiagnosticsPanel = {
+    version: PANEL_VERSION,
+    text: function (manifest) { return diagnosticsText(manifest || null); }
+  };
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
   } else {
