@@ -6,6 +6,8 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-06
+
 ### Added
 
 - **Build info button.** Reads the `SPB manifest` off the selected sequence and
