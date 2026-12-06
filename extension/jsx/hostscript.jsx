@@ -864,6 +864,18 @@ function spbClearSequence(sequence) {
     return total;
 }
 
+/**
+ * UTC ISO-8601 timestamp. ExtendScript is ES3 and has no
+ * Date#toISOString, so the format is assembled from the UTC getters.
+ */
+function spbIsoNow() {
+    var now = new Date();
+    var ms = now.getUTCMilliseconds();
+    return now.getUTCFullYear() + '-' + spbPad2(now.getUTCMonth() + 1) + '-' + spbPad2(now.getUTCDate()) +
+        'T' + spbPad2(now.getUTCHours()) + ':' + spbPad2(now.getUTCMinutes()) + ':' + spbPad2(now.getUTCSeconds()) +
+        '.' + (ms < 10 ? '00' : (ms < 100 ? '0' : '')) + ms + 'Z';
+}
+
 /** Local timestamp for a preserved build: YYYY-MM-DD HH:mm. */
 function spbStampLabel() {
     var now = new Date();
@@ -1685,7 +1697,7 @@ function spbApiWriteMarkers(args) {
         prefix: prefix,
         previous: lastWritten,
         snapshot: snapshotForStore,
-        savedAt: new Date().toISOString()
+        savedAt: spbIsoNow()
     });
     var memorySaved = memory.saved;
     var memoryTruncated = { previous: memory.truncated.previous, snapshot: memory.truncated.snapshot };
@@ -2040,7 +2052,7 @@ function spbWriteMarkerMemory(sequence, prefix, entry) {
         previous: previous.list,
         snapshot: snapshotComplete ? snapshot.list : [],
         snapshotComplete: snapshotComplete,
-        savedAt: entry.savedAt || new Date().toISOString(),
+        savedAt: entry.savedAt || spbIsoNow(),
         truncated: { previous: previous.dropped, snapshot: snapshot.dropped }
     };
     return {
@@ -2123,7 +2135,7 @@ function spbWriteSettings(sequence, settings) {
     var markers = null;
     try { markers = sequence.markers; } catch (e) { return { saved: false, reason: 'no-markers' }; }
     if (!markers) { return { saved: false, reason: 'no-markers' }; }
-    var savedAt = new Date().toISOString();
+    var savedAt = spbIsoNow();
     var text = SPB_JSON.stringify({
         schema: SPB_SETTINGS_SCHEMA,
         version: 1,
@@ -3126,7 +3138,7 @@ function spbApiBuildCharacter(args) {
     var manifest = {
         schema: 'character-scenepacks/manifest',
         version: 1,
-        builtAt: new Date().toISOString(),
+        builtAt: spbIsoNow(),
         character: character,
         sequenceId: String(sequence.sequenceID),
         sourceSequenceId: String(source.sequenceID),
@@ -3387,7 +3399,7 @@ function spbApiSelfTest(args) {
     report.allPassed = report.failed === 0;
     report.schema = 'character-scenepacks/selftest';
     report.version = 1;
-    report.at = new Date().toISOString();
+    report.at = spbIsoNow();
     report.app = (typeof app !== 'undefined' && app.version) ? String(app.version) : '';
     report.project = (app.project && app.project.name) ? String(app.project.name) : '';
     report.projectPath = '';
@@ -3503,7 +3515,10 @@ function spbDeleteNamedMarker(sequence, name) {
     // false when there was nothing to delete, so the result answers "did this
     // remove a record?"; callers that only tidy up ignore it.
     if (!marker) { return false; }
-    return spbDeleteMarker(markers, marker);
+    if (!spbDeleteMarker(markers, marker)) { return false; }
+    // The host can accept remove()/deleteMarker() without actually removing
+    // the marker; answer from a fresh lookup rather than the call's return.
+    return !spbFindNamedMarker(sequence, name);
 }
 
 function spbTrackList(sequence) {
@@ -3571,7 +3586,9 @@ function spbApiBeginBuild(args) {
         throw new Error('The Main (Cut) sequence is no longer available, so this build cannot be made undoable.');
     }
     // Replace, never merge: if the write below fails, the previous build's
-    // record must not be offered as this build's undo.
+    // record must not be offered as this build's undo. A build that cannot be
+    // undone (versioned copies, cap) still replaces the old record, so the
+    // button never names a build older than the one just made.
     spbDeleteNamedMarker(source, SPB_BUILD_JOURNAL);
     var info = spbDescribeSequence(source);
     var opts = spbNormalizeOptions(args.options);
@@ -3580,7 +3597,7 @@ function spbApiBeginBuild(args) {
     var journal = {
         schema: SPB_BUILD_JOURNAL_SCHEMA,
         version: 1,
-        at: new Date().toISOString(),
+        at: spbIsoNow(),
         sourceSequenceId: String(source.sequenceID),
         sourceName: info.name,
         rootBinName: rootLabel,

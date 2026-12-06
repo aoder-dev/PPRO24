@@ -431,6 +431,9 @@ function loadHost(project, extra) {
     console
   }, extra || {});
   const context = vm.createContext(sandbox);
+  // ExtendScript is ES3 and has no Date#toISOString. Remove it here so the
+  // suite fails if the host script starts depending on it again.
+  vm.runInContext('delete Date.prototype.toISOString;', context);
   vm.runInContext(source, context, { filename: 'hostscript.jsx' });
   return context;
 }
@@ -714,6 +717,27 @@ console.log('\nContiguous build');
     });
     assert.strictEqual(again.ok, true, again.error);
     assert.strictEqual(media._in, 0, 'the in point at tick 0 was cleared');
+  });
+  ok('treats a negative source mark as unset, not as tick 0', () => {
+    // ExtendScript reports an unset in/out point as -1 in some hosts; only
+    // non-negative ticks are marks.
+    media._in = -1;
+    media._out = -1;
+    const again = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'NegativeMarks', cuts,
+      options: {
+        rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+        existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+        handles: { enabled: false, frames: 0 }
+      }
+    });
+    assert.strictEqual(again.ok, true, again.error);
+    assert.strictEqual(media._in, null, 'the unset in point was written as a mark');
+    assert.strictEqual(media._out, null, 'the unset out point was written as a mark');
+  });
+  ok('formats timestamps without ES5 Date#toISOString', () => {
+    assert.match(vm.runInContext('spbIsoNow()', ctx),
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
   });
 }
 
@@ -2737,13 +2761,16 @@ console.log('\nUndo last build');
     assert.strictEqual(second.data.clipCount, 1);
   });
 
-  ok('refuses to promise an undo for versioned builds', () => {
+  ok('refuses to promise an undo for versioned builds and clears the older record', () => {
+    assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, true);
     const versioned = invoke(ctx, 'beginBuild', {
       sourceSequenceId: 'src', characters: ['Lilith'],
       options: Object.assign({}, options, { existingPolicy: 'version' })
     });
     assert.strictEqual(versioned.data.available, false);
     assert.match(versioned.data.reason, /Versioned copies/);
+    assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, false,
+      'the versioned build left an older undo record on the sequence');
   });
 }
 

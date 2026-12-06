@@ -309,7 +309,9 @@ named markers are deleted — never a `Char:` marker, never another tool's marke
 journal alone: clearing marker history must not delete the record that undoes
 the last build. `beginBuild` deletes the previous `SPB build` record before
 writing the new one, so a failed write cannot leave an older build's journal
-behind to be offered as this build's undo.
+behind to be offered as this build's undo. A build that cannot be undone
+(versioned copies, or a snapshot over the cap) clears the old record too, so
+"Undo last build" never names a build older than the one just made.
 
 ### `writeMarkers` → result includes `durationMs`
 The host measures the whole write with `new Date().getTime()`, so the panel can

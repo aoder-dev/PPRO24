@@ -208,7 +208,7 @@ Character Scenepack Builder**. Full steps:
 | Premiere Pro **2022–2023** | Not supported: `CSXS/manifest.xml` starts its host range at 24.0. |
 | **UXP** (25.2+) | Not supported. `extension/uxp/` is a skeleton only and is not in any release artifact. |
 
-- Verified in this repo (`tools/check.js`): **207 host assertions + 95 panel
+- Verified in this repo (`tools/check.js`): **210 host assertions + 95 panel
   assertions + 13 timecode checks**, jsdom booting the real `index.html`, plus a
   1,000-cut marker write and a 2,500-cut render. Every panel file parses, every
   version field agrees, and the release ZIP/sums are checked in CI.

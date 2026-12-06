@@ -136,7 +136,19 @@ function xmlProblem(text) {
   const s = String(text);
   while (i < s.length) {
     const lt = s.indexOf('<', i);
-    if (lt < 0) { break; }
+    if (lt < 0) {
+      if (s.slice(i).trim()) { return 'text outside the root element at offset ' + i; }
+      break;
+    }
+    if (lt > i) {
+      const between = s.slice(i, lt);
+      if (between.trim() && !stack.length) {
+        return 'text outside the root element at offset ' + i;
+      }
+      if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/.test(between)) {
+        return 'unescaped & in text at offset ' + i;
+      }
+    }
     if (s.startsWith('<!--', lt)) {
       const end = s.indexOf('-->', lt + 4);
       if (end < 0) { return 'unterminated comment'; }
@@ -168,6 +180,9 @@ function xmlProblem(text) {
     const closing = !!match && match[1] === '/';
     const name = match && match[2];
     if (!name) { return 'tag without a name at offset ' + lt; }
+    if (!/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(name)) {
+      return 'invalid tag name <' + name + '> at offset ' + lt;
+    }
     const rest = raw.slice(match[0].length);
     if (closing) {
       if (rest.trim()) { return 'attributes on closing </' + name + '> at offset ' + lt; }
@@ -178,8 +193,20 @@ function xmlProblem(text) {
     } else {
       const selfClosing = /\/\s*$/.test(rest);
       const attrs = selfClosing ? rest.replace(/\/\s*$/, '') : rest;
-      if (attrs.trim() && !/^\s+(?:[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*')\s*)+$/.test(attrs)) {
-        return 'malformed attributes in <' + name + '> at offset ' + lt;
+      if (attrs.trim()) {
+        if (!/^\s+(?:[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*')\s*)+$/.test(attrs)) {
+          return 'malformed attributes in <' + name + '> at offset ' + lt;
+        }
+        const seen = {};
+        const attrRx = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+        let attr;
+        while ((attr = attrRx.exec(attrs))) {
+          if (seen[attr[1]]) { return 'duplicate attribute ' + attr[1] + ' in <' + name + '>'; }
+          seen[attr[1]] = true;
+          if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/.test(attr[2] || attr[3] || '')) {
+            return 'unescaped & in attribute ' + attr[1] + ' of <' + name + '>';
+          }
+        }
       }
       if (!stack.length) { roots += 1; }
       if (!selfClosing) { stack.push(name); }
@@ -198,7 +225,11 @@ function xmlProblem(text) {
     ['<a>', 'unclosed <a>'],
     ['<a/><b/>', 'expected exactly one root element'],
     ['<a x=1/>', 'malformed attributes'],
-    ['<a></b>', 'does not match']
+    ['<a></b>', 'does not match'],
+    ['<a x="1" x="2"/>', 'duplicate attribute'],
+    ['<1a/>', 'invalid tag name'],
+    ['<a/>junk', 'text outside the root element'],
+    ['<a>&</a>', 'unescaped &']
   ];
   let selfOk = true;
   for (const [text, expected] of fixtures) {

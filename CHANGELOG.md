@@ -4,6 +4,19 @@ All notable changes to Character Scenepack Builder are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Timestamps are ES3-safe.** The host script called `Date#toISOString`,
+  which ExtendScript does not provide, so marker memory, saved sessions,
+  diagnostics and build records could fail on a real host while the Node stubs
+  passed. Timestamps now come from `spbIsoNow()`, and the host suite removes
+  `Date#toISOString` before loading the script so the dependency cannot return.
+- **A marker deletion is verified.** `spbDeleteNamedMarker` re-finds the marker
+  after deleting it instead of trusting `remove()`, so a journal that survived
+  is not reported as gone.
+
 ## [3.5.0] - 2026-12-06
 
 Correctness and tooling release: no new features, but a build can no longer
