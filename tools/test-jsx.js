@@ -2745,6 +2745,24 @@ console.log('\nUndo last build');
     assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, false);
   });
 
+  ok('does not report a marker the host refused to delete', () => {
+    const recorded = invoke(ctx, 'beginBuild', {
+      sourceSequenceId: 'src', characters: ['Lilith'], options: options
+    });
+    assert.strictEqual(recorded.data.available, true, recorded.data.reason);
+    const seq = project.sequences.find((s) => s.sequenceID === 'src');
+    const store = seq.markers;
+    const original = store.deleteMarker;
+    store.deleteMarker = function () { return true; };   // claims success, removes nothing
+    const cleared = invoke(ctx, 'clearRecords', { sequenceId: 'src', scope: 'build' });
+    assert.strictEqual(cleared.ok, true, cleared.error);
+    assert.deepStrictEqual(Array.from(cleared.data.removed), [],
+      'a delete the host ignored was reported as removed');
+    store.deleteMarker = original;
+    assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, true,
+      'the record survived but was no longer readable');
+  });
+
   ok('a new beginBuild replaces the previous journal', () => {
     const first = invoke(ctx, 'beginBuild', {
       sourceSequenceId: 'src', characters: ['Lilith'], options: options

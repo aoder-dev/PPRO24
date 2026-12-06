@@ -194,13 +194,17 @@ function xmlProblem(text) {
       const selfClosing = /\/\s*$/.test(rest);
       const attrs = selfClosing ? rest.replace(/\/\s*$/, '') : rest;
       if (attrs.trim()) {
-        if (!/^\s+(?:[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*')\s*)+$/.test(attrs)) {
+        const pair = '[^\\s=/>]+\\s*=\\s*(?:"[^"]*"|\'[^\']*\')';
+        if (!new RegExp('^\\s+' + pair + '(?:\\s+' + pair + ')*\\s*$').test(attrs)) {
           return 'malformed attributes in <' + name + '> at offset ' + lt;
         }
         const seen = {};
         const attrRx = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
         let attr;
         while ((attr = attrRx.exec(attrs))) {
+          if (!/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(attr[1])) {
+            return 'invalid attribute name ' + attr[1] + ' in <' + name + '>';
+          }
           if (seen[attr[1]]) { return 'duplicate attribute ' + attr[1] + ' in <' + name + '>'; }
           seen[attr[1]] = true;
           if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/.test(attr[2] || attr[3] || '')) {
@@ -229,7 +233,9 @@ function xmlProblem(text) {
     ['<a x="1" x="2"/>', 'duplicate attribute'],
     ['<1a/>', 'invalid tag name'],
     ['<a/>junk', 'text outside the root element'],
-    ['<a>&</a>', 'unescaped &']
+    ['<a>&</a>', 'unescaped &'],
+    ['<a b="1"c="2"/>', 'malformed attributes'],
+    ['<a 1x="y"/>', 'invalid attribute name']
   ];
   let selfOk = true;
   for (const [text, expected] of fixtures) {

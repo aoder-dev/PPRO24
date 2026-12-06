@@ -1995,7 +1995,7 @@ function spbWriteMarkerMemoryStore(sequence, store) {
     if (!spbHasEntries(store.entries)) {
         if (!marker) { return true; }
         // Nothing left to remember; drop the marker when the host allows it.
-        if (spbDeleteMarker(markers, marker)) { return true; }
+        if (spbDeleteNamedMarker(sequence, SPB_MARKER_MEMORY)) { return true; }
     }
     try {
         if (!marker) {
@@ -2277,10 +2277,11 @@ function spbApiClearRecords(args) {
     if (scope === 'all' || scope === 'manifest') { names.push(SPB_MANIFEST_MARKER); }
     if (scope === 'all' || scope === 'build') { names.push(SPB_BUILD_JOURNAL); }
 
-    var removed = [], i, marker;
+    var removed = [], i;
     for (i = 0; i < names.length; i++) {
-        marker = spbFindNamedMarker(sequence, names[i]);
-        if (marker && spbDeleteMarker(markers, marker)) { removed.push(names[i]); }
+        // The verified delete reports only markers that are actually gone, so
+        // "Removed …" cannot name a record the host refused to drop.
+        if (spbDeleteNamedMarker(sequence, names[i])) { removed.push(names[i]); }
     }
     var left = spbRecordSummary(sequence);
     return {
@@ -3585,11 +3586,12 @@ function spbApiBeginBuild(args) {
     if (!source) {
         throw new Error('The Main (Cut) sequence is no longer available, so this build cannot be made undoable.');
     }
-    // Replace, never merge: if the write below fails, the previous build's
-    // record must not be offered as this build's undo. A build that cannot be
-    // undone (versioned copies, cap) still replaces the old record, so the
-    // button never names a build older than the one just made.
-    spbDeleteNamedMarker(source, SPB_BUILD_JOURNAL);
+    // Replace, never merge: the old record is removed first, and a failed new
+    // write removes it again, so a previous build is never offered as this
+    // build's undo. A build that cannot be undone (versioned copies, cap)
+    // still replaces the old record, so the button never names an older build.
+    var hadJournal = spbFindNamedMarker(source, SPB_BUILD_JOURNAL) !== null;
+    var journalCleared = spbDeleteNamedMarker(source, SPB_BUILD_JOURNAL);
     var info = spbDescribeSequence(source);
     var opts = spbNormalizeOptions(args.options);
     var rootLabel = spbSanitizeName(opts.rootBinName) || 'Character Scenepacks';
@@ -3657,6 +3659,11 @@ function spbApiBeginBuild(args) {
     }
 
     var saved = spbWriteNamedMarker(source, SPB_BUILD_JOURNAL, payload);
+    if (!saved && hadJournal && !journalCleared) {
+        // The write failed and the removal before it did not take; try once
+        // more rather than leave a stale record that reads as this build's.
+        spbDeleteNamedMarker(source, SPB_BUILD_JOURNAL);
+    }
     return {
         sequenceId: String(source.sequenceID),
         sequenceName: info.name,
