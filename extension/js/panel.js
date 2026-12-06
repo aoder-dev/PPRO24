@@ -138,7 +138,11 @@
   }
 
   function luminanceRgb(color) {
-    return (0.2126 * (color.red || 0) + 0.7152 * (color.green || 0) + 0.0722 * (color.blue || 0)) / 255;
+    var r = color.red || 0, g = color.green || 0, b = color.blue || 0;
+    // CEP reports 0-255 components; a normalized 0-1 shape is used by some
+    // hosts. Scale that up instead of painting the whole panel black.
+    if (Math.max(r, g, b) <= 1 && Math.max(r, g, b) > 0) { r *= 255; g *= 255; b *= 255; }
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
   }
 
   function applyTheme() {
@@ -1985,7 +1989,7 @@
    * arrive as prose. This gathers the versions, the scanned source, the
    * settings and the tail of the activity log into one paste.
    */
-  function diagnosticsText() {
+  function diagnosticsText(manifest) {
     var lines = [];
     lines.push('Character Scenepack Builder diagnostics');
     lines.push('panel: v' + PANEL_VERSION);
@@ -2010,6 +2014,11 @@
     var memory = cachedMarkerMemory($('seqSelect').value, $('markerPrefix').value);
     lines.push('marker history: ' + (memory && memory.snapshot && memory.snapshot.length
       ? memory.snapshot.length + ' marker(s) to undo' : 'none'));
+    lines.push('build manifest: ' + (manifest
+      ? (manifest.character || '?') + ' \u00b7 ' + (manifest.cutCount || 0) + ' cut(s) \u00b7 built ' +
+        (manifest.builtAt || '?') + ' \u00b7 ' + (manifest.verified ? 'verified' : 'not verified') +
+        (manifest.complete === false ? ' \u00b7 incomplete' : '')
+      : 'none on the selected sequence'));
     lines.push('--- recent log ---');
     lines.push(($('logBody') ? $('logBody').textContent : '').slice(-2000));
     return lines.join('\n');
@@ -2038,30 +2047,38 @@
     return false;
   }
 
-    function diagnostics() {
-    var text = diagnosticsText();
-    // Clipboard first (instant feedback), then a file next to the project so the
-    // report can be attached instead of retyped.
+  /** The selected sequence's build manifest, or null; never rejects. */
+  function readBuildManifest(sequenceId) {
+    if (!sequenceId) { return Promise.resolve(null); }
+    return host.call('readManifest', { sequenceId: sequenceId }).then(function (res) {
+      return (res && res.manifest) ? res.manifest : null;
+    }, function () { return null; });
+  }
+
+  /** Clipboard first (instant), then a file next to the project (attachable). */
+  function sendDiagnostics(text) {
     var copied = copyText(text);
     if (copied) {
-      // Reported immediately: the clipboard is the fast path and must not wait
-      // on a host round trip.
       log('Diagnostics copied (' + text.length + ' characters). Paste them into the report.', 'ok');
       setStatus('Diagnostics copied', 'ok');
     } else {
-      // Same reason, opposite outcome: the report goes into the log now, and the
-      // file write below only adds to it.
       log('The clipboard is not available here; the diagnostics follow.', 'warn');
       log(text, '');
       setStatus('Diagnostics written to the log', 'warn');
     }
-    host.call('writeDiagnostics', { text: text, fileName: 'SPB-diagnostics.txt' }).then(function (res) {
+    return host.call('writeDiagnostics', { text: text, fileName: 'SPB-diagnostics.txt' }).then(function (res) {
       if (!res || !res.path) { throw new Error('the host reported no file path'); }
       log('Also saved to ' + res.path + ' (' + res.bytes + ' characters, ' + res.where + ' folder).', 'ok');
       if (copied) { setStatus('Diagnostics copied and saved', 'ok'); }
       else { setStatus('Diagnostics saved', 'ok'); }
     }).catch(function (err) {
       log('The diagnostics file could not be written: ' + err.message, 'warn');
+    });
+  }
+
+  function diagnostics() {
+    readBuildManifest($('seqSelect').value).then(function (manifest) {
+      sendDiagnostics(diagnosticsText(manifest));
     });
   }
 
@@ -2166,8 +2183,80 @@
         select.appendChild(empty);
       }
       if (previous) { select.value = previous; }
+      if (res.truncated) {
+        log('The bin list stops ' + (res.depthLimit || 6) + ' levels deep: ' + res.truncated +
+          ' deeper bin(s) are not listed. Move them up a level to batch build them here.', 'warn');
+      }
     }).catch(function (err) {
       log('Could not read the project bins: ' + err.message, 'warn');
+    });
+  }
+
+  /** Clears the journals an earlier build left on sequences a batch rebuilds. */
+  function clearStaleBuildJournals(seqs) {
+    return host.call('clearBuildJournal', {
+      sequenceIds: seqs.map(function (s) { return s.sequenceId; })
+    }).catch(function () { return null; }).then(function (cleared) {
+      if (cleared && cleared.cleared) {
+        log('Cleared ' + cleared.cleared + ' old undo record(s) from the sequences this batch builds.', '');
+      }
+    });
+  }
+
+  /** Scans one bin sequence and builds every character its markers name. */
+  function buildBatchSequence(seq, index, total, vtIndex, opts, results) {
+    setProgress(index / total, (index + 1) + '/' + total + ' \u00b7 ' + seq.name);
+    setStatus('Batch: ' + seq.name + '\u2026');
+    return host.call('scanSequence', {
+      sequenceId: seq.sequenceId, mode: 'auto', videoTrackIndex: vtIndex
+    }).then(function (scan) {
+      var cuts = scan.cuts || [];
+      var plan = S.buildPlan(cuts, S.restoreFromMarkers({}, cuts).assignments);
+      if (!plan.length) {
+        log(seq.name + ': no Char: markers on it; skipped.', 'warn');
+        results.push({ name: seq.name, ok: true, inserted: 0, note: 'no labelled cuts' });
+        return null;
+      }
+      return host.call('beginBuild', {
+        sourceSequenceId: seq.sequenceId,
+        characters: plan.map(function (p) { return p.character; }),
+        options: opts,
+        videoTrackIndex: vtIndex
+      }).then(function (journal) {
+        if (!journal.available && journal.reason) {
+          log('  ' + seq.name + ': undo not available \u2014 ' + journal.reason, 'warn');
+        }
+        var inserted = 0, failed = 0, built = 0;
+        var chain = Promise.resolve();
+        plan.forEach(function (entry) {
+          chain = chain.then(function () {
+            if (state.cancelRequested) { return null; }
+            return host.call('buildCharacter', {
+              sourceSequenceId: seq.sequenceId,
+              character: entry.character,
+              cuts: entry.cuts,
+              options: opts,
+              videoTrackIndex: vtIndex
+            }).then(function (r) {
+              built++;
+              inserted += r.inserted;
+              if (!r.verified) { failed++; }
+              log('  ' + seq.name + ' / ' + r.character + ': ' + r.inserted + '/' +
+                r.requestedCuts + ' clip(s) \u2192 ' + r.sequenceName,
+                (r.skipped || !r.verified) ? 'warn' : 'ok');
+            }, function (err) {
+              failed++;
+              log('  ' + seq.name + ' / ' + entry.character + ' failed: ' + err.message, 'err');
+            }).then(nextFrame);
+          });
+        });
+        return chain.then(function () {
+          results.push({ name: seq.name, ok: failed === 0, built: built, inserted: inserted, failed: failed });
+        });
+      });
+    }, function (err) {
+      results.push({ name: seq.name, ok: false, inserted: 0, error: err.message });
+      log(seq.name + ': scan failed \u2014 ' + err.message, 'err');
     });
   }
 
@@ -2193,69 +2282,18 @@
       log('Batch: ' + seqs.length + ' sequence(s) in "' + binPath +
         '". Each is built from the Char: markers already on it.', '');
 
-      var chain = Promise.resolve();
-      seqs.forEach(function (seq, i) {
-        chain = chain.then(function () {
-          if (state.cancelRequested) { return null; }
-          setProgress(i / seqs.length, (i + 1) + '/' + seqs.length + ' \u00b7 ' + seq.name);
-          setStatus('Batch: ' + seq.name + '\u2026');
-          return host.call('scanSequence', {
-            sequenceId: seq.sequenceId,
-            mode: 'auto',
-            videoTrackIndex: vtIndex
-          }).then(function (scan) {
-            var cuts = scan.cuts || [];
-            var restored = S.restoreFromMarkers({}, cuts);
-            var plan = S.buildPlan(cuts, restored.assignments);
-            if (!plan.length) {
-              log(seq.name + ': no Char: markers on it; skipped.', 'warn');
-              results.push({ name: seq.name, ok: true, inserted: 0, note: 'no labelled cuts' });
-              return null;
-            }
-            return host.call('beginBuild', {
-              sourceSequenceId: seq.sequenceId,
-              characters: plan.map(function (p) { return p.character; }),
-              options: opts,
-              videoTrackIndex: vtIndex
-            }).then(function (journal) {
-              if (!journal.available && journal.reason) {
-                log('  ' + seq.name + ': undo not available \u2014 ' + journal.reason, 'warn');
-              }
-              var inserted = 0, failed = 0, built = 0;
-              var inner = Promise.resolve();
-              plan.forEach(function (entry) {
-                inner = inner.then(function () {
-                  if (state.cancelRequested) { return null; }
-                  return host.call('buildCharacter', {
-                    sourceSequenceId: seq.sequenceId,
-                    character: entry.character,
-                    cuts: entry.cuts,
-                    options: opts,
-                    videoTrackIndex: vtIndex
-                  }).then(function (r) {
-                    built++;
-                    inserted += r.inserted;
-                    if (!r.verified) { failed++; }
-                    log('  ' + seq.name + ' / ' + r.character + ': ' + r.inserted + '/' +
-                      r.requestedCuts + ' clip(s) \u2192 ' + r.sequenceName,
-                      (r.skipped || !r.verified) ? 'warn' : 'ok');
-                  }, function (err) {
-                    failed++;
-                    log('  ' + seq.name + ' / ' + entry.character + ' failed: ' + err.message, 'err');
-                  }).then(nextFrame);
-                });
-              });
-              return inner.then(function () {
-                results.push({ name: seq.name, ok: failed === 0, built: built, inserted: inserted, failed: failed });
-              });
-            });
-          }, function (err) {
-            results.push({ name: seq.name, ok: false, inserted: 0, error: err.message });
-            log(seq.name + ': scan failed \u2014 ' + err.message, 'err');
+      // Journals from earlier builds are cleared before anything is rebuilt,
+      // so "Undo last build" cannot point at content the batch replaced.
+      return clearStaleBuildJournals(seqs).then(function () {
+        var chain = Promise.resolve();
+        seqs.forEach(function (seq, i) {
+          chain = chain.then(function () {
+            if (state.cancelRequested) { return null; }
+            return buildBatchSequence(seq, i, seqs.length, vtIndex, opts, results);
           });
         });
+        return chain;
       });
-      return chain;
     }).then(function () {
       var ok = 0, inserted = 0;
       results.forEach(function (r) { if (r.ok) { ok++; } inserted += (r.inserted || 0); });
@@ -2349,9 +2387,22 @@
     banner.hidden = false;
   }
 
+  /** A dismissal belongs to one panel version and expires after a week. */
+  var UPDATE_DISMISS_MS = 7 * 24 * 60 * 60 * 1000;
+
+  function updateIsDismissed(cached) {
+    if (!cached || !cached.dismissedVersion) { return false; }
+    if (cached.dismissedVersion !== cached.version) { return false; }
+    if (cached.dismissedPanel && cached.dismissedPanel !== PANEL_VERSION) { return false; }
+    var at = Number(cached.dismissedAt) || 0;
+    return at > 0 && (new Date().getTime() - at) < UPDATE_DISMISS_MS;
+  }
+
   function dismissUpdate() {
     var cached = readUpdateCache() || {};
     cached.dismissedVersion = cached.version || '';
+    cached.dismissedAt = new Date().getTime();
+    cached.dismissedPanel = PANEL_VERSION;
     cached.checkedAt = cached.checkedAt || new Date().getTime();
     writeUpdateCache(cached);
     var banner = $('updateBanner');
@@ -2363,7 +2414,7 @@
     var now = new Date().getTime();
     if (cached && (now - cached.checkedAt) < UPDATE_TTL_MS) {
       var known = cached.version && S.compareVersions(cached.version, PANEL_VERSION) > 0;
-      if (known && cached.dismissedVersion !== cached.version) { showUpdateBanner(cached); }
+      if (known && !updateIsDismissed(cached)) { showUpdateBanner(cached); }
       return Promise.resolve(cached);
     }
     return requestJson(UPDATE_URL, 6000).then(function (release) {
@@ -2372,8 +2423,12 @@
       var info = {
         version: version,
         url: (release && release.html_url) || '',
-        checkedAt: now,
-        dismissedVersion: (cached && cached.dismissedVersion) || ''
+        // Stamped after the request, not before it: a slow response must not
+        // write a cache entry that is already older than its TTL.
+        checkedAt: new Date().getTime(),
+        dismissedVersion: (cached && cached.dismissedVersion) || '',
+        dismissedAt: (cached && cached.dismissedAt) || 0,
+        dismissedPanel: (cached && cached.dismissedPanel) || ''
       };
       writeUpdateCache(info);
       if (version && S.compareVersions(version, PANEL_VERSION) > 0) { showUpdateBanner(info); }
@@ -2458,10 +2513,23 @@
     return markerMemoryCache[markerMemoryKey(sequenceId, prefix)] || null;
   }
 
+  /**
+   * The cache only saves a host round trip, but a long session over many
+   * sequences would grow it for ever. Keep the last few, oldest out first.
+   */
+  var MARKER_MEMORY_CACHE_LIMIT = 8;
+
   function setCachedMarkerMemory(sequenceId, prefix, memory) {
     var key = markerMemoryKey(sequenceId, prefix);
-    if (memory) { markerMemoryCache[key] = memory; }
-    else { delete markerMemoryCache[key]; }
+    // Re-insert so the key moves to the end: Object.keys() is insertion order,
+    // so the first key is the least recently used one.
+    delete markerMemoryCache[key];
+    if (!memory) { return; }
+    markerMemoryCache[key] = memory;
+    var keys = Object.keys(markerMemoryCache);
+    while (keys.length > MARKER_MEMORY_CACHE_LIMIT) {
+      delete markerMemoryCache[keys.shift()];
+    }
   }
 
   function loadMarkerMemory(sequenceId, prefix) {

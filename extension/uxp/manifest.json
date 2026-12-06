@@ -2,7 +2,7 @@
   "manifestVersion": 5,
   "id": "com.scenepack.builder.uxp",
   "name": "Character Scenepack Builder",
-  "version": "3.0.0",
+  "version": "3.5.0",
   "main": "index.html",
   "host": [
     {

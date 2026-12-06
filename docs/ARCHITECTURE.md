@@ -301,10 +301,13 @@ is reported with `error` instead of aborting the list. The panel prints it and
 uses it to decide whether there is anything to clean up.
 
 ### `clearRecords` → args `{sequenceId, scope}`
-`scope` is `markers` (undo history), `settings`, `panel` (both), `manifest` or
-`all`. Returns `{sequenceId, scope, removed:[names], remaining:{…}}`. Only the
-panel's own named markers are deleted — never a `Char:` marker, never another
-tool's markers — and the panel asks first.
+`scope` is `markers` (undo history), `settings`, `panel` (both), `manifest`,
+`build` (the one-step undo record) or `all`. Returns
+`{sequenceId, scope, removed:[names], remaining:{…}}`. Only the panel's own
+named markers are deleted — never a `Char:` marker, never another tool's markers
+— and the panel asks first. `markers` and `panel` deliberately leave the build
+journal alone: clearing marker history must not delete the record that undoes
+the last build.
 
 ### `writeMarkers` → result includes `durationMs`
 The host measures the whole write with `new Date().getTime()`, so the panel can
@@ -494,7 +497,10 @@ panel, so `keepPreviousBuild` clones the sequence before clearing it:
 `<name> YYYY-MM-DD HH:mm` and moves its `projectItem` into
 `<root>/_Previous builds`. If the clone or the move fails, that is a warning on
 an otherwise successful build — the clear still happens, exactly as before, and
-the user is told the copy was not made.
+the user is told the copy was not made. The bin keeps the newest five copies
+(`SPB_PREVIOUS_KEEP`); older ones are deleted after each new clone, so a clone
+per reuse-and-rebuild does not grow the `.prproj` for ever. A copy that
+cannot be deleted is reported and left for the user.
 
 Sequence settings are read through the shapes Premiere actually returns:
 `videoFrameRate` and `audioSampleRate` are `Time` objects describing **one

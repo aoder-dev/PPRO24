@@ -164,10 +164,25 @@ ok('timecodeToTicks rejects unparseable input', () => {
   assert.ok(TC.timecodeToTicks(' 00:00:01:00 ', 24) >= 0, 'surrounding spaces should be tolerated');
 });
 
+ok('timecodeToTicks rejects impossible timecode', () => {
+  // The regex only proves the shape: these must not become cut positions.
+  assert.strictEqual(TC.timecodeToTicks('99:99:99:99', 24), -1);
+  assert.strictEqual(TC.timecodeToTicks('00:60:00:00', 24), -1);
+  assert.strictEqual(TC.timecodeToTicks('00:00:60:00', 24), -1);
+  assert.strictEqual(TC.timecodeToTicks('00:00:00:24', 24), -1, 'frame 24 does not exist at 24 fps');
+  assert.strictEqual(TC.timecodeToTicks('00:00:00:30', 29.97), -1);
+  assert.ok(TC.timecodeToTicks('00:00:00:23', 24) >= 0);
+  assert.ok(TC.timecodeToTicks('00:59:59:23', 24) >= 0);
+  assert.ok(TC.timecodeToTicks('00:00:00:29', 29.97) >= 0);
+});
+
 ok('humanDuration boundaries', () => {
   assert.strictEqual(TC.humanDuration(0), '0.0s');
   assert.strictEqual(TC.humanDuration(TPS * 3.2), '3.2s');
   assert.strictEqual(TC.humanDuration(Math.round(TPS * 59.9)), '59.9s');
+  // 59.96s used to print "60.0s" because the branch came before the rounding.
+  assert.strictEqual(TC.humanDuration(TPS * 59.96), '1:00');
+  assert.strictEqual(TC.humanDuration(TPS * 59.99), '1:00');
   assert.strictEqual(TC.humanDuration(TPS * 60), '1:00');
   assert.strictEqual(TC.humanDuration(TPS * 61), '1:01');
   assert.strictEqual(TC.humanDuration(TPS * 3661), '61:01');

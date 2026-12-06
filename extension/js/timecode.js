@@ -70,6 +70,9 @@
     if (!m) return -1;
     var nominal = Math.max(1, Math.round(fps || 25));
     var hh = +m[1], mm = +m[2], ss = +m[3], ff = +m[4];
+    // The regex only proves the shape: "99:99:99:99" would otherwise become a
+    // real cut position far past the end of the timeline. Reject it instead.
+    if (mm > 59 || ss > 59 || ff >= nominal) return -1;
     var frames = (hh * 3600 + mm * 60 + ss) * nominal + ff;
     if (isDropFrame(fps)) {
       // Drop-frame timecode skips numbers, not actual frames. Undo the skip
@@ -85,7 +88,9 @@
   /** Compact duration for meta lines: "3.2s", "1:04", "12:03" */
   function humanDuration(ticks) {
     var secs = ticks / TICKS_PER_SECOND;
-    if (secs < 60) return secs.toFixed(1) + 's';
+    // Round before branching: 59.96s must print "1:00", not "60.0s".
+    var tenths = Math.round(secs * 10) / 10;
+    if (tenths < 60) return tenths.toFixed(1) + 's';
     var total = Math.round(secs);
     var m = Math.floor(total / 60);
     var s = total % 60;

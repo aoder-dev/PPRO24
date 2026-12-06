@@ -133,7 +133,7 @@ which ones, and `-Remove -AlsoResetDebugMode` to undo them later.
 
 1. Open a project and a sequence.
 2. **Window ▸ Extensions ▸ Character Scenepack Builder**.
-3. The header should read `Premiere Pro · hostscript v3.0.0`, with no banner
+3. The header should read `Premiere Pro · hostscript v3.5.0`, with no banner
    underneath. A banner naming two versions means a half-updated install (see
    §7); `Host not connected` also means the JSX failed to evaluate, see §7.
 4. Remote debugging (optional): with the panel open, browse
@@ -189,6 +189,10 @@ what a failure means and which fallback kicks in.
      what they show, so a re-scan never overwrites work in progress; the log
      says how many cuts were restored, and warns if markers no longer line up
      with a cut start (the sequence was re-cut after labelling).
+     Re-scanning also carries the panel's own labels across, but only for a cut
+     that still starts on the exact same frame: a cut that moved by even one
+     frame comes back unlabelled rather than inheriting the label of a shot it
+     no longer is. Use **Write markers** first if a re-cut has to keep them.
 3. **③ Bins & names** — set the root bin, decide on per-character sub-bins and
    the sequence pattern. The preview line shows the exact path:
    `Character Scenepacks / Lilith / Lilith`.
@@ -273,7 +277,7 @@ pictures have to be added again there.
 |---|---|
 | No menu entry under **Window ▸ Extensions** | Wrong folder name (must be the bundle id `com.scenepack.builder`), or `PlayerDebugMode` not set, or Premiere was not restarted. |
 | Menu entry, panel blank | `manifest.xml` must point at `./index.html`; check the CEP log at `~/Library/Logs/CSXS/CEP11-PPRO.log` (macOS) or `%TEMP%\CEP11-PPRO.log`. |
-| `Host not connected` | `jsx/hostscript.jsx` failed to evaluate. Open DevTools (port 8092) and run `SPBHost.evalScript('$.evalFile("/full/path/to/jsx/hostscript.jsx")')` — the returned error is the actual syntax/runtime error. `tools/check.sh` catches most syntax problems before you get here. |
+| `Host not connected` | `jsx/hostscript.jsx` failed to evaluate. Open DevTools (port 8092) and run `SPBHost.evalScript('$.evalFile("/full/path/to/jsx/hostscript.jsx")')` — the returned error is the actual syntax/runtime error. `npm run check` catches most syntax problems before you get here. |
 | `Unreadable host response` | The JSX returned something that is not JSON — usually an uncaught error outside `spbInvoke`; reload the host with ↻ and re-check the log. |
 | Scan finds 1 cut only | The sequence was not actually split: switch *Detect from* to **Scene markers**, or re-run Scene Edit Detection with *Apply to: Sequence*. |
 | Timecodes look wrong | `fpsSource:"fallback"` in the meta line means the frame rate was unreadable and 25 fps is assumed for display only — the inserted media is unaffected. |
@@ -306,7 +310,7 @@ remove the value) if you no longer load unsigned panels.
 
 ```bash
 bash tools/bump-version.sh 1.6.0    # rewrites all 8 version fields, prints what it found; --dry-run to preview
-bash tools/check.sh                 # versions agree, syntax, host + panel + timecode tests
+npm run check                      # versions agree, syntax, host + panel + timecode tests
 bash tools/package.sh               # dist/com.scenepack.builder-1.6.0.zip (no .debug, no uxp/)
 git add -A && git commit -m "chore: release 1.6.0"
 git tag v1.6.0 && git push origin main --tags

@@ -700,6 +700,21 @@ console.log('\nContiguous build');
   ok('opens the new sequence in the timeline', () => {
     assert.strictEqual(project.activeSequence.sequenceID, res.data.sequenceId);
   });
+  ok('keeps an in point at tick 0 instead of clearing it', () => {
+    // An untrimmed clip's in point is 0, which is a mark, not "no mark".
+    media._in = 0;
+    media._out = null;
+    const again = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'TickZero', cuts,
+      options: {
+        rootBinName: 'Character Scenepacks', perCharBin: true, namePattern: '{character}',
+        existingPolicy: 'reuse', placement: 'contiguous', audioMode: 'none',
+        handles: { enabled: false, frames: 0 }
+      }
+    });
+    assert.strictEqual(again.ok, true, again.error);
+    assert.strictEqual(media._in, 0, 'the in point at tick 0 was cleared');
+  });
 }
 
 /* ── 7. handles, timecode placement, linked audio ───────────────────── */
@@ -799,6 +814,18 @@ console.log('\nReuse, versioning, settings');
     });
     assert.strictEqual(mismatch.ok, true, mismatch.error);
     assert.match(mismatch.data.warnings.join(' '), /fps is 30, Main \(Cut\) is 24/);
+  });
+  ok('does not call an unread setting (0) a mismatch', () => {
+    // A sequence made moments ago can report audioSampleRate 0 until its audio
+    // is loaded; warning about that on every build is noise, not a finding.
+    project._nextSequenceSettings = makeSettings(1920, 1080, FPS, 2);
+    project._nextSequenceSettings.audioSampleRate = { ticks: 0, seconds: 0 };
+    project._ignoreSetSettings = true;
+    const zero = invoke(ctx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'ZeroRate', cuts, options
+    });
+    assert.strictEqual(zero.ok, true, zero.error);
+    assert.doesNotMatch(zero.data.warnings.join(' '), /audioSampleRate is 0/);
   });
 }
 
@@ -922,6 +949,21 @@ console.log('\nPanel modules (timecode.js, state.js)');
     assert.notStrictEqual(a, S.fingerprintCuts([{ start: 0 }, { start: 100 }], 25));
     assert.notStrictEqual(a, S.fingerprintCuts([{ start: 0 }], 24));
   });
+  ok('orders prereleases numerically, not as text', () => {
+    // rc.10 is newer than rc.9; a string compare says the opposite.
+    assert.strictEqual(S.compareVersions('2.0.1-rc.10', '2.0.1-rc.9'), 1);
+    assert.strictEqual(S.compareVersions('2.0.1-rc.9', '2.0.1-rc.10'), -1);
+    assert.strictEqual(S.compareVersions('2.0.1-rc.2', '2.0.1-rc.10'), -1);
+    assert.strictEqual(S.compareVersions('2.0.1-rc.1', '2.0.1'), -1);
+    assert.strictEqual(S.compareVersions('2.0.1', '2.0.1-rc.1'), 1);
+    assert.strictEqual(S.compareVersions('2.0.1-alpha', '2.0.1-beta'), -1);
+    assert.strictEqual(S.compareVersions('2.0.1-rc', '2.0.1-rc.1'), -1);
+    assert.strictEqual(S.compareVersions('2.0.1-rc.1', '2.0.1-rc.1'), 0);
+    assert.strictEqual(S.compareVersions('v3.0.0', '3.0.0'), 0);
+    assert.strictEqual(S.compareVersions('3.0.0', '2.9.9'), 1);
+    assert.strictEqual(S.compareVersions('nope', '3.0.0'), 0);
+  });
+
   ok('round-trips an assignment session and rejects a mismatch', () => {
     S.saveSession('seq-1', 'fp', { 1: ['Lilith'], 2: ['Lilith', 'Cinderella'], 3: [] });
     const hit = S.loadSession('seq-1', 'fp');
@@ -1409,6 +1451,17 @@ console.log('\nPrevious build backup');
     const copy = project.sequences.find((s) => s.name === copyName);
     assert.ok(copy, 'the cloned sequence is not in the project');
     assert.strictEqual(copy.videoTracks[0]._clips.length, 3);
+  });
+  ok('keeps _Previous builds bounded instead of growing for ever', () => {
+    for (let i = 0; i < 6; i++) {
+      invoke(ctx, 'buildCharacter', {
+        sourceSequenceId: 'src', character: 'Lilith', cuts,
+        options: Object.assign({}, base, { keepPreviousBuild: true })
+      });
+    }
+    const root = project.rootItem._children.find((b) => b.name === 'Character Scenepacks');
+    const dir = root._children.find((b) => b.name === '_Previous builds');
+    assert.strictEqual(dir._children.length, 5, 'the bin holds ' + dir._children.length + ' copies');
   });
 
   ok('the rebuilt sequence is still complete', () => {
@@ -2509,12 +2562,15 @@ console.log('\nDiagnostics file');
 {
   const project = makeProject();
   buildSourceSequence(project);
-  project.path = '/tmp/proj';
+  // A real project path is the .prproj FILE, not its folder.
+  project.path = '/tmp/proj/STEPS.prproj';
 
   const writes = [];
   function FakeFolder(p) {
     this.fsName = String(p);
-    this.exists = true;
+    // A .prproj path is a file: exists true here would hide the bug this test
+    // exists for. Folders under /missing are gone, for the fallback case.
+    this.exists = !/\.prproj$/i.test(this.fsName) && this.fsName.indexOf('/missing/') !== 0;
   }
   FakeFolder.desktop = { fsName: '/home/user/Desktop', exists: true };
   FakeFolder.temp = { fsName: '/tmp', exists: true };
@@ -2523,6 +2579,7 @@ console.log('\nDiagnostics file');
     this.encoding = '';
     this.length = 0;
     this._open = false;
+    this.parent = new FakeFolder(String(p).replace(/[\\/][^\\/]*$/, ''));
   }
   FakeFile.prototype.open = function (mode) { this._open = mode === 'w'; return this._open; };
   FakeFile.prototype.write = function (text) {
@@ -2557,6 +2614,15 @@ console.log('\nDiagnostics file');
     const fallback = invoke(host2, 'writeDiagnostics', { text: 'x' });
     assert.strictEqual(fallback.data.where, 'desktop');
     assert.strictEqual(fallback.data.path, '/home/user/Desktop/SPB-diagnostics.txt');
+  });
+  ok('falls back to the desktop when the project folder is gone', () => {
+    const moved = makeProject();
+    buildSourceSequence(moved);
+    moved.path = '/missing/folder/STEPS.prproj';
+    const host3 = loadHost(moved, { Folder: FakeFolder, File: FakeFile });
+    const fallback = invoke(host3, 'writeDiagnostics', { text: 'x' });
+    assert.strictEqual(fallback.ok, true, fallback.error);
+    assert.strictEqual(fallback.data.where, 'desktop');
   });
 }
 
@@ -2636,6 +2702,25 @@ console.log('\nUndo last build');
     assert.strictEqual(seqNamed('Cinderella'), undefined);
   });
 
+  ok('marker cleanup keeps the build journal; only the build scope drops it', () => {
+    const recorded = invoke(ctx, 'beginBuild', {
+      sourceSequenceId: 'src', characters: ['Lilith'], options: options
+    });
+    assert.strictEqual(recorded.data.available, true, recorded.data.reason);
+    assert.ok(ownMarkerNames(project.sequences.find((s) => s.sequenceID === 'src')).indexOf('SPB build') >= 0);
+    const markersOnly = invoke(ctx, 'clearRecords', { sequenceId: 'src', scope: 'markers' });
+    assert.strictEqual(markersOnly.ok, true, markersOnly.error);
+    assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, true,
+      'clearing marker history deleted the build undo record');
+    const panelScope = invoke(ctx, 'clearRecords', { sequenceId: 'src', scope: 'panel' });
+    assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, true,
+      'the panel scope deleted the build undo record');
+    const cleared = invoke(ctx, 'clearBuildJournal', { sequenceIds: ['src', 'missing'] });
+    assert.strictEqual(cleared.data.cleared, 1);
+    assert.strictEqual(invoke(ctx, 'readBuildJournal', { sequenceId: 'src' }).data.available, false);
+    assert.deepStrictEqual(Array.from(invoke(ctx, 'clearBuildJournal', { sequenceIds: ['src'] }).data.sequenceIds), []);
+  });
+
   ok('refuses to promise an undo for versioned builds', () => {
     const versioned = invoke(ctx, 'beginBuild', {
       sourceSequenceId: 'src', characters: ['Lilith'],
@@ -2677,6 +2762,18 @@ console.log('\nBins for a batch build');
     const missing = invoke(ctx, 'binSequences', { binPath: 'Character Scenepacks / Nope' });
     assert.strictEqual(missing.ok, false);
     assert.match(missing.error, /no longer in the project/);
+  });
+  ok('says how many bins a deep project hides', () => {
+    const deep = makeProject();
+    buildSourceSequence(deep);
+    let node = deep.rootItem;
+    for (let i = 0; i < 9; i++) { node = node.createBin('L' + i); }
+    node.createBin('Hidden');
+    const host = loadHost(deep);
+    const res = invoke(host, 'binSequences', {});
+    assert.strictEqual(res.ok, true, res.error);
+    assert.strictEqual(res.data.depthLimit, 6);
+    assert.ok(res.data.truncated >= 1, 'the hidden bins were not reported');
   });
 }
 

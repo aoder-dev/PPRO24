@@ -4,7 +4,63 @@ All notable changes to Character Scenepack Builder are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [3.5.0] - 2026-12-06
+
+Correctness and tooling release: no new features, but a build can no longer
+change your master clips' marks, a batch can no longer leave a misleading undo
+record, and version/prerelease comparison, timecode validation, diagnostics
+placement and the release checks are fixed. See below.
+
+### Fixed
+
+- **Prerelease versions compare numerically.** `compareVersions('2.0.1-rc.10',
+  '2.0.1-rc.9')` returned -1, so a tester on `rc.9` was never offered `rc.10`;
+  the suffix is now compared segment by segment with numeric segments as numbers.
+- **Diagnostics writes next to the project again.** `app.project.path` is the
+  `.prproj` file and `new Folder(file).exists` is false, so the "next to the
+  project" branch never fired and every report silently went to the desktop; the
+  file now goes into the project file's parent folder.
+- **An in point at tick 0 survives a build.** An untrimmed clip starts at 0,
+  which was captured as "no mark" and cleared afterwards — the build mutated the
+  master clips' source marks for the commonest case on every run.
+- **Source marks are restored in a `finally`.** If anything escaped the insert
+  loop, the build's in/out points stayed on the user's media.
+- **`59.96s` prints `1:00`,** not `60.0s`: the duration is rounded (to one
+  decimal) before the one-minute branch.
+- **`timecodeToTicks` rejects impossible timecode** (`99:99:99:99`, or frame 24
+  at 24 fps) instead of silently turning a typo into a cut position.
+- **A sequence reporting `audioSampleRate` 0 no longer warns** on every build;
+  the fps comparison was already guarded this way.
+- **`clearRecords` keeps the build journal** when asked to clear marker history
+  or panel data. A new `build` scope drops only the one-step undo record; `all`
+  still covers everything.
+- **A batch clears stale build journals before it starts,** so "Undo last build"
+  cannot offer a record from a sequence the batch did not touch.
+- **`_Previous builds` keeps the newest five copies** and deletes older ones, so
+  a full clone per reuse-and-rebuild no longer grows the `.prproj` for ever.
+- **The bin list reports truncation** instead of silently hiding bins nested
+  more than six levels deep.
+- **Undo-build failure messages use the sequence's real frame rate** instead of a
+  hardcoded 25 fps.
+- **A dismissed update expires after a week or a panel version change,** and the
+  update cache is stamped after the request rather than before it.
+- **`spbDeleteNamedMarker` reports whether it removed anything,** and both
+  branches are covered.
+- **The build journal's clip cap is checked before an entry is recorded,** not
+  after it.
+
+### Changed
+
+- `npm run check` works on Windows: the checks live in `tools/check.js`, and
+  `tools/check.sh` is a thin wrapper that calls it (CI unchanged).
+- Diagnostics includes the selected sequence's build manifest, so `readManifest`
+  is no longer a host command the panel never calls.
+- A host that reports skin colours as normalized 0-1 floats is scaled to 0-255
+  instead of painting the panel dark; both shapes are tested.
+- The panel's in-memory marker-memory cache is bounded (the record persisted on
+  the sequence was already capped at 500 entries per list).
+- Documented that a re-scan carries a label over only when the cut still starts
+  on the same frame.
 
 ## [3.0.0] - 2026-12-06
 

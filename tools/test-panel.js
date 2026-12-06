@@ -114,6 +114,9 @@ async function boot(options) {
   const window = dom.window;
   if (opts.settings) { window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(opts.settings)); }
   if (opts.references) { window.localStorage.setItem(REFS_KEY, JSON.stringify(opts.references)); }
+  if (opts.updateCache) {
+    window.localStorage.setItem('scenepack.builder.update.v1', JSON.stringify(opts.updateCache));
+  }
   const calls = [];
   window.__adobe_cep__ = {
     evalScript(script, callback) {
@@ -125,7 +128,8 @@ async function boot(options) {
     },
     getSystemPath() { return 'file:///C:/extension'; },
     getHostEnvironment() {
-      return JSON.stringify({ appSkinInfo: { panelBackgroundColor: { color: { red: 35, green: 35, blue: 35 } } } });
+      const color = opts.skin || { red: 35, green: 35, blue: 35 };
+      return JSON.stringify({ appSkinInfo: { panelBackgroundColor: { color: color } } });
     },
     addEventListener() {},
     getExtensionId() { return 'com.scenepack.builder.panel'; }
@@ -1324,6 +1328,7 @@ async function main() {
     const d = app.document;
     d.execCommand = () => true;
     d.getElementById('btnDiagnostics').click();
+    await settle(app.window, 6);
     await ok('copies a diagnostic report to the clipboard', () => {
       if (d.getElementById('logBody').textContent.indexOf('Diagnostics copied') < 0) {
         throw new Error('the copy was not reported: ' + d.getElementById('logBody').textContent);
@@ -1336,6 +1341,7 @@ async function main() {
     const app = await boot();
     const d = app.document;
     d.getElementById('btnDiagnostics').click();
+    await settle(app.window, 6);
     await ok('falls back to the activity log when there is no clipboard', () => {
       const text = d.getElementById('logBody').textContent;
       if (text.indexOf('clipboard is not available') < 0) { throw new Error('no fallback message: ' + text); }
@@ -1775,6 +1781,36 @@ async function main() {
     app.window.close();
   }
 
+  console.log('\nHost theme');
+  {
+    const dark = await boot({ skin: { red: 35, green: 35, blue: 35 } });
+    await settle(dark.window, 2);
+    await ok('reads 0-255 host colours as dark', () => {
+      if (dark.document.body.getAttribute('data-theme') !== 'dark') {
+        throw new Error('theme was ' + dark.document.body.getAttribute('data-theme'));
+      }
+    });
+    dark.window.close();
+
+    const normalized = await boot({ skin: { red: 0.95, green: 0.95, blue: 0.95 } });
+    await settle(normalized.window, 2);
+    await ok('scales normalized 0-1 host colours instead of going dark', () => {
+      if (normalized.document.body.getAttribute('data-theme') !== 'light') {
+        throw new Error('theme was ' + normalized.document.body.getAttribute('data-theme'));
+      }
+    });
+    normalized.window.close();
+
+    const white = await boot({ skin: { red: 1, green: 1, blue: 1 } });
+    await settle(white.window, 2);
+    await ok('treats a fully white normalized skin as light', () => {
+      if (white.document.body.getAttribute('data-theme') !== 'light') {
+        throw new Error('theme was ' + white.document.body.getAttribute('data-theme'));
+      }
+    });
+    white.window.close();
+  }
+
   console.log('\nUpdate check');
   {
     const app = await boot({ release: { tag_name: 'v9.9.0', html_url: 'https://example.invalid/release' } });
@@ -1794,6 +1830,60 @@ async function main() {
       const cache = JSON.parse(app.window.localStorage.getItem('scenepack.builder.update.v1'));
       if (!cache || cache.dismissedVersion !== '9.9.0') {
         throw new Error('the dismissal was not stored: ' + JSON.stringify(cache));
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const now = Date.now();
+    const app = await boot({
+      release: { tag_name: 'v9.9.0', html_url: 'https://example.invalid/release' },
+      updateCache: {
+        version: '9.9.0', url: 'https://example.invalid/release', checkedAt: now - 1000,
+        dismissedVersion: '9.9.0', dismissedAt: now - 1000, dismissedPanel: VERSION
+      }
+    });
+    await settle(app.window, 6);
+    await ok('keeps a fresh dismissal hidden', () => {
+      if (!app.document.getElementById('updateBanner').hidden) {
+        throw new Error('a fresh dismissal was ignored');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const now = Date.now();
+    const app = await boot({
+      release: { tag_name: 'v9.9.0', html_url: 'https://example.invalid/release' },
+      updateCache: {
+        version: '9.9.0', url: 'https://example.invalid/release', checkedAt: now - 1000,
+        dismissedVersion: '9.9.0', dismissedAt: now - 8 * 24 * 60 * 60 * 1000, dismissedPanel: VERSION
+      }
+    });
+    await settle(app.window, 6);
+    await ok('offers the update again once a dismissal expires', () => {
+      if (app.document.getElementById('updateBanner').hidden) {
+        throw new Error('an expired dismissal still hides the update');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    const now = Date.now();
+    const app = await boot({
+      release: { tag_name: 'v9.9.0', html_url: 'https://example.invalid/release' },
+      updateCache: {
+        version: '9.9.0', url: 'https://example.invalid/release', checkedAt: now - 1000,
+        dismissedVersion: '9.9.0', dismissedAt: now - 1000, dismissedPanel: '0.0.1'
+      }
+    });
+    await settle(app.window, 6);
+    await ok('offers the update again after the panel version changes', () => {
+      if (app.document.getElementById('updateBanner').hidden) {
+        throw new Error('a dismissal from another panel version still hides the update');
       }
     });
     app.window.close();
@@ -2034,6 +2124,12 @@ async function main() {
       if (!app.calls.some((s) => s.indexOf('buildCharacter') >= 0)) {
         throw new Error('no character was built');
       }
+      const calls = app.calls.map((s) => commandOf(s));
+      const cleared = calls.indexOf('clearBuildJournal');
+      const began = calls.indexOf('beginBuild');
+      if (cleared < 0 || began < 0 || cleared > began) {
+        throw new Error('stale journals were not cleared before beginBuild: ' + calls.join(', '));
+      }
     });
     app.window.close();
   }
@@ -2041,15 +2137,25 @@ async function main() {
   console.log('\nDiagnostics file');
   {
     const app = await boot({
-      onEval: (script) => (script.indexOf('writeDiagnostics') >= 0
+      onEval: (script) => (script.indexOf('readManifest') >= 0
         ? JSON.stringify({
           ok: true,
           data: {
-            path: '/tmp/SPB-diagnostics.txt', folder: '/tmp', where: 'project',
-            bytes: 12, fileName: 'SPB-diagnostics.txt'
+            manifest: {
+              character: 'Lilith', cutCount: 3, builtAt: '2026-12-01T10:00:00.000Z',
+              verified: true, complete: true
+            }
           }
         })
-        : defaultEval(script))
+        : (script.indexOf('writeDiagnostics') >= 0
+          ? JSON.stringify({
+            ok: true,
+            data: {
+              path: '/tmp/SPB-diagnostics.txt', folder: '/tmp', where: 'project',
+              bytes: 12, fileName: 'SPB-diagnostics.txt'
+            }
+          })
+          : defaultEval(script)))
     });
     const d = app.document;
     d.execCommand = () => true;
@@ -2059,6 +2165,12 @@ async function main() {
       const text = d.getElementById('logBody').textContent;
       if (text.indexOf('/tmp/SPB-diagnostics.txt') < 0) {
         throw new Error('the file path was not reported: ' + text);
+      }
+    });
+    await ok('includes the build manifest in the report', () => {
+      const call = app.calls.find((s) => s.indexOf('writeDiagnostics') >= 0);
+      if (!call || call.indexOf('build manifest: Lilith') < 0) {
+        throw new Error('the manifest is missing from the written report');
       }
     });
     app.window.close();

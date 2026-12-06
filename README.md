@@ -11,8 +11,8 @@ STEPS_SDR (Main Cut)                   Character Scenepacks /
  ├─ V1 cut 3  ─┘                        └─ Priscilla / Priscilla
 ```
 
-**Download:** [v3.0.0](https://github.com/aoder-dev/PPRO24/releases/tag/v3.0.0) —
-`com.scenepack.builder-3.0.0.zip`, plus `SHA256SUMS.txt` and a signed `.zxp`
+**Download:** [v3.5.0](https://github.com/aoder-dev/PPRO24/releases/tag/v3.5.0) —
+`com.scenepack.builder-3.5.0.zip`, plus `SHA256SUMS.txt` and a signed `.zxp`
 when the release has one. Unzip the archive into the CEP extensions folder as
 `com.scenepack.builder`; there is nothing to build. Tags of the form
 `v2.0.1-rc.1` are published as **pre-releases**: they are installable, but they
@@ -167,7 +167,7 @@ tools/
   package.sh                     builds dist/com.scenepack.builder-<version>.zip + SHA256SUMS.txt (no .debug, no uxp/)
   package-zxp.sh                 optional signed .zxp via ZXPSignCmd (self-signed dev cert when no cert is given)
   release-note-checksums.py      replaces only the SHA-256 block of a release body, never the hand-written notes
-  check.sh                       syntax + version + unit checks for the repo
+  check.js                       syntax + version + wiring + unit checks (npm run check); check.sh just calls it
   test-jsx.js                    runs hostscript.jsx against a stubbed Premiere DOM
   test-panel.js                  boots index.html in jsdom and drives the panel
   test-timecode.js               tick/timecode fuzz + drop-frame checks
@@ -184,7 +184,8 @@ npm ci                            # jsdom, for the headless panel tests only
 bash tools/install-cep.sh         # macOS/Git Bash: symlink into the CEP extensions folder + PlayerDebugMode commands
 #   Windows PowerShell instead:
 #   powershell -ExecutionPolicy Bypass -File tools/install-cep.ps1 -Copy
-bash tools/check.sh               # syntax, versions, wiring, host logic, timecode and the jsdom panel suite
+npm run check                     # syntax, versions, wiring, host logic, timecode and the jsdom panel suite
+#   (node tools/check.js; runs on Windows too, no bash needed)
 bash tools/package.sh             # optional: dist/com.scenepack.builder-<version>.zip to copy elsewhere
 ```
 
@@ -202,13 +203,13 @@ Character Scenepack Builder**. Full steps:
 
 | Runtime | Status |
 |---|---|
-| Premiere Pro **2024 (24.x)** | The target. Every assertion below runs against a **stubbed** Premiere DOM; the field run on real hardware is still pending — [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md) is the runbook and   the results template, and it is the gate for calling 3.0.0 field-verified. |
+| Premiere Pro **2024 (24.x)** | The target. Every assertion below runs against a **stubbed** Premiere DOM; the field run on real hardware is still pending — [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md) is the runbook and   the results template, and it is the gate for calling 3.5.0 field-verified. |
 | Premiere Pro **2025 (25.x)** | Expected to load (CEP 11, same panel runtime). Never run. |
 | Premiere Pro **2022–2023** | Not supported: `CSXS/manifest.xml` starts its host range at 24.0. |
 | **UXP** (25.2+) | Not supported. `extension/uxp/` is a skeleton only and is not in any release artifact. |
 
-- Verified in this repo (`tools/check.sh`): **200 host assertions + 88 panel
-  assertions + 12 timecode checks**, jsdom booting the real `index.html`, plus a
+- Verified in this repo (`tools/check.js`): **207 host assertions + 95 panel
+  assertions + 13 timecode checks**, jsdom booting the real `index.html`, plus a
   1,000-cut marker write and a 2,500-cut render. Every panel file parses, every
   version field agrees, and the release ZIP/sums are checked in CI.
   The ExtendScript host runs against a stubbed Premiere DOM — JSON shim
@@ -298,6 +299,6 @@ Character Scenepack Builder**. Full steps:
 - **The update check never gets in the way.** One cached request, no prompt, no
   blocking call, no telemetry: a newer stable tag adds a banner, anything else
   (offline, rate limit, pre-release) adds nothing or one log line.
-- **One release, one version.** `tools/check.sh` fails unless the host, panel,
+- **One release, one version.** `tools/check.js` fails unless the host, panel,
   both manifests and `package.json`/`package-lock.json` all read the same
   version, and the release workflow refuses a tag that does not match it.

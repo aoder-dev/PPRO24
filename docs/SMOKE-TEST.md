@@ -7,7 +7,7 @@ runbook is how that gap closes, and until a results table from a real machine is
 attached to a release, "works in Premiere Pro" means "works against a faithful
 stub of it".
 
-This document is the **gate for claiming 3.0.0 field-verified**: run it, fill in
+This document is the **gate for claiming 3.5.0 field-verified**: run it, fill in
 the results template, and fix or file everything that fails before the release is
 presented as verified.
 
@@ -201,7 +201,8 @@ availability.
    Press **Scan cuts** → the chip is back, logged as restored from the panel session.
 9. **Keep a copy of the previous build**: turn it on, rebuild a character →
    `<root>/_Previous builds/<name> YYYY-MM-DD HH:mm` holds a clone of the old
-   sequence, and the log names the path.
+   sequence, and the log names the path. Rebuild a few more times: the bin keeps
+   the newest five copies and deletes the rest (the log says how many).
 10. **Build** with handles on → the result is contiguous, and no clip contains
     frames from the shot next door (scrub the cut points). The log ends with
     `verified: N clip(s) on V1 match the plan`.

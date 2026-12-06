@@ -5,7 +5,7 @@
 (function (global) {
   'use strict';
 
-  var VERSION = '3.0.0';
+  var VERSION = '3.5.0';
   var STORAGE_KEY = 'scenepack.builder.settings.v1';
   var SESSION_KEY = 'scenepack.builder.session.v1';
   // Character references (photo + name) live in their own key: the settings
@@ -408,6 +408,32 @@
    * A prerelease suffix sorts before the release it belongs to, and anything
    * unparseable compares equal so a bad tag can never offer a fake update.
    */
+  /**
+   * Prerelease comparison, segment by segment. `rc.10` is newer than `rc.9`:
+   * a plain string compare says the opposite because "1" < "9". Numeric
+   * segments compare as numbers, a numeric segment sorts before a word (the
+   * semver rule), and a shorter suffix sorts first (`rc` < `rc.1`).
+   */
+  function comparePrerelease(left, right) {
+    var a = String(left).split('.'), b = String(right).split('.');
+    var n = Math.max(a.length, b.length);
+    for (var i = 0; i < n; i++) {
+      var x = a[i], y = b[i];
+      if (x === undefined) { return -1; }
+      if (y === undefined) { return 1; }
+      var xNum = /^\d+$/.test(x), yNum = /^\d+$/.test(y);
+      if (xNum && yNum) {
+        var dx = Number(x), dy = Number(y);
+        if (dx !== dy) { return dx < dy ? -1 : 1; }
+      } else if (xNum !== yNum) {
+        return xNum ? -1 : 1;
+      } else if (x !== y) {
+        return x < y ? -1 : 1;
+      }
+    }
+    return 0;
+  }
+
   function compareVersions(a, b) {
     function parse(value) {
       var match = String(value == null ? '' : value).replace(/^v/i, '')
@@ -423,7 +449,7 @@
     if (left.pre === right.pre) { return 0; }
     if (!left.pre) { return 1; }
     if (!right.pre) { return -1; }
-    return left.pre < right.pre ? -1 : 1;
+    return comparePrerelease(left.pre, right.pre);
   }
 
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
