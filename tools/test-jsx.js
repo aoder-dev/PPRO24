@@ -2028,6 +2028,41 @@ console.log('\nVerification order and rebuild safety');
     assert.strictEqual(broken.data.manifest.verified, false);
     assert.strictEqual(broken.data.manifest.complete, false);
   });
+  /*
+   * "verified: false" alone is a dead end once the activity log has scrolled:
+   * the manifest is the only surviving record, so it has to carry the reason.
+   */
+  ok('the manifest says why the build came out incomplete', () => {
+    const m = broken.data.manifest;
+    assert.ok(Array.isArray(m.problems), 'no problems list on the manifest');
+    assert.ok(m.problems.length > 0, 'the problems list is empty');
+    assert.ok(m.problems.every((p) => typeof p === 'string' && p.length > 0));
+    assert.strictEqual(typeof m.requestedCuts, 'number');
+    assert.strictEqual(typeof m.insertedCount, 'number');
+  });
+  ok('a clean build records an empty problems list', () => {
+    const cleanProject = makeProject();
+    buildSourceSequence(cleanProject);
+    const cleanCtx = loadHost(cleanProject);
+    const cleanCuts = invoke(cleanCtx, 'scanSequence', {
+      sequenceId: 'src', videoTrackIndex: 0, mode: 'clips'
+    }).data.cuts;
+    const good = invoke(cleanCtx, 'buildCharacter', {
+      sourceSequenceId: 'src', character: 'Clean',
+      cuts: cleanCuts.slice(0, 3), options
+    });
+    assert.strictEqual(good.ok, true, good.error);
+    assert.strictEqual(good.data.manifest.complete, true);
+    assert.deepStrictEqual(Array.from(good.data.manifest.problems), []);
+  });
+  ok('the problems list survives a host reload', () => {
+    // The manifest is read back off the sequence, not from the response.
+    const manifest = invoke(ctx, 'readManifest', { sequenceId: broken.data.sequenceId }).data.manifest;
+    assert.ok(manifest, 'no manifest was read back');
+    assert.strictEqual(manifest.complete, false);
+    assert.ok(Array.isArray(manifest.problems) && manifest.problems.length > 0,
+      'the reason did not persist with the sequence');
+  });
   ok('never reports a failed build as unchanged', () => {
     const again = invoke(ctx, 'validateJob', {
       sourceSequenceId: 'src',

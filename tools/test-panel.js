@@ -164,7 +164,12 @@ async function boot(options) {
           return opts.openFile ? { err: 0, data: [opts.openFile.path] } : { err: 0, data: [] };
         },
         writeFile() { return { err: 0 }; },
-        readFile() { return { err: 0, data: opts.openFile ? opts.openFile.data : '' }; }
+        readFile() { return { err: 0, data: opts.openFile ? opts.openFile.data : '' }; },
+        // Only present when a test asks for it: a real CEP host may or may not
+        // have fs.stat, and the panel has to work both ways.
+        ...(opts.statSize !== undefined
+          ? { stat() { return { err: 0, data: { size: opts.statSize } }; } }
+          : {})
       }
     };
   }
@@ -1121,6 +1126,73 @@ async function main() {
       if (!chips.some((t) => t.indexOf('Lilith') >= 0)) { throw new Error('a valid name was not added'); }
     });
     app.window.close();
+  }
+
+  console.log('\nReference photo size guard');
+  {
+    /*
+     * A 40 MP phone photo used to be base64-encoded in full and decoded into an
+     * <img> before the stored-size cap was ever consulted, blocking the panel
+     * and then rejecting the pick. The file is refused before a byte is read.
+     */
+    const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const big = 40 * 1024 * 1024;
+
+    const app = await boot({
+      files: true,
+      statSize: big,
+      openFile: { path: 'C:\\refs\\Huge.png', data: PNG_BASE64 },
+      settings: { characters: [] },
+      onEval: (script) => defaultEval(script)
+    });
+    const d = app.document;
+    await settle(app.window, 4);
+    d.getElementById('btnRefPhoto').click();
+    await settle(app.window, 8);
+
+    await ok('refuses an oversized photo before reading it', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('the limit for a reference is') < 0) {
+        throw new Error('the size was not explained: ' + text);
+      }
+      // The read must not have happened: no data URL was built from the file.
+      if (text.indexOf('Reference photo ready') >= 0) {
+        throw new Error('the oversized photo was accepted');
+      }
+    });
+    await ok('leaves the reference editor empty after a refused photo', () => {
+      if (d.getElementById('refThumb').hidden !== true) {
+        throw new Error('a thumbnail was shown for a refused photo');
+      }
+    });
+    app.window.close();
+  }
+
+  {
+    // No fs.stat on this host: the guard after the read still has to hold.
+    const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const app = await boot({
+      files: true,
+      openFile: { path: 'C:\\refs\\Huge.png', data: 'A'.repeat(20 * 1024 * 1024) },
+      settings: { characters: [] },
+      onEval: (script) => defaultEval(script)
+    });
+    const d = app.document;
+    await settle(app.window, 4);
+    d.getElementById('btnRefPhoto').click();
+    await settle(app.window, 10);
+
+    await ok('a host without fs.stat still refuses a huge read', () => {
+      const text = d.getElementById('logBody').textContent;
+      if (text.indexOf('reference limit') < 0) {
+        throw new Error('the oversized read was not refused: ' + text);
+      }
+      if (text.indexOf('Reference photo ready') >= 0) {
+        throw new Error('the oversized read was accepted');
+      }
+    });
+    app.window.close();
+    void PNG_BASE64;
   }
 
   console.log('\nCharacter references (photo + name)');

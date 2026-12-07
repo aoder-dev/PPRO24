@@ -1290,6 +1290,18 @@
    */
   var pendingPhoto = '';   // picked but not saved yet
   var REF_PHOTO_PX = 128;
+  /*
+   * The largest file worth reading at all. The stored thumbnail is capped at
+   * REF_PHOTO_MAX, but that cap was only consulted *after* the whole file had
+   * been base64-encoded and decoded into an <img>: picking a 40 MP phone photo
+   * blocked the panel for seconds and then reported "not a small image". A
+   * photo shrinks to 128 px, so anything bigger than this is refused before a
+   * byte is read.
+   */
+  var REF_SOURCE_MAX = 12 * 1024 * 1024;
+  /* Base64 is ~4/3 of the file size; a read that lands past this was too big
+   * even when the host could not answer stat() first. */
+  var REF_BASE64_MAX = Math.ceil(REF_SOURCE_MAX * 4 / 3) + 4096;
 
   function referenceEntry(name) { return S.referenceFor(references, name); }
 
@@ -1376,21 +1388,59 @@
     });
   }
 
-  /** Reads the picked photo with the CEP file API and keeps it as a data URL. */
+  /** Bytes, or -1 when the host cannot tell. CEP's fs.stat is not universal. */
+  function fileSize(fs, file) {
+    try {
+      if (!fs || typeof fs.stat !== 'function') { return -1; }
+      var out = fs.stat(file);
+      if (!out || out.err !== 0) { return -1; }
+      var size = Number(out.data && out.data.size !== undefined ? out.data.size : out.data);
+      return isFinite(size) && size >= 0 ? size : -1;
+    } catch (e) {
+      return -1;
+    }
+  }
+
+  /**
+   * Reads the picked photo with the CEP file API and keeps it as a data URL.
+   *
+   * The size is checked before the read so an oversized photo costs nothing:
+   * the file is shrunk to 128 px, so there is no reason to base64 a 40 MB JPEG
+   * and decode it just to discard it.
+   */
   function chooseReferencePhoto() {
     var fs = cepFs();
     if (!fs) { log('File dialogs are not available in this host build.', 'err'); return Promise.resolve(''); }
     var res = fs.showOpenDialog(false, false, 'Character reference photo', '', ['png', 'jpg', 'jpeg', 'webp', 'gif']);
     if (!res || res.err !== 0 || !res.data || !res.data.length) { return Promise.resolve(''); }
     var file = String(res.data[0]);
+
+    var size = fileSize(fs, file);
+    if (size > REF_SOURCE_MAX) {
+      log('That photo is ' + (size / (1024 * 1024)).toFixed(1) + ' MB; the limit for a reference is ' +
+        Math.round(REF_SOURCE_MAX / (1024 * 1024)) + ' MB. It is shrunk to ' + REF_PHOTO_PX +
+        ' px anyway, so a smaller crop or an export works just as well.', 'warn');
+      setStatus('That photo is too large', 'warn');
+      return Promise.resolve('');
+    }
+
     var read = fs.readFile(file, 'Base64');
     if (!read || read.err !== 0 || !read.data) {
       log('Could not read the photo "' + file + '".', 'err');
       return Promise.resolve('');
     }
+    var raw = String(read.data).replace(/\s+/g, '');
+    // Second guard: a host without stat() still cannot make the panel decode a
+    // file that is plainly too big.
+    if (raw.length > REF_BASE64_MAX) {
+      log('That photo is larger than the ' + Math.round(REF_SOURCE_MAX / (1024 * 1024)) +
+        ' MB reference limit; pick a smaller image.', 'warn');
+      setStatus('That photo is too large', 'warn');
+      return Promise.resolve('');
+    }
     var ext = (file.match(/\.([A-Za-z0-9]+)$/) || ['', 'png'])[1].toLowerCase();
     if (ext === 'jpeg') { ext = 'jpg'; }
-    var dataUrl = 'data:image/' + ext + ';base64,' + String(read.data).replace(/\s+/g, '');
+    var dataUrl = 'data:image/' + ext + ';base64,' + raw;
     return shrinkPhoto(dataUrl).then(function (photo) {
       if (!photo) {
         log('That file could not be read as a PNG/JPEG/WebP/GIF image: ' + file, 'warn');
@@ -2027,6 +2077,16 @@
         (manifest.builtAt || '?') + ' \u00b7 ' + (manifest.verified ? 'verified' : 'not verified') +
         (manifest.complete === false ? ' \u00b7 incomplete' : '')
       : 'none on the selected sequence'));
+    // The manifest records why an incomplete build came out that way; printing
+    // only "incomplete" left the reader to guess after the log had scrolled.
+    if (manifest && manifest.problems && manifest.problems.length) {
+      manifest.problems.slice(0, 10).forEach(function (problem) {
+        lines.push('  build problem: ' + problem);
+      });
+      if (manifest.problems.length > 10) {
+        lines.push('  \u2026and ' + (manifest.problems.length - 10) + ' more build problem(s)');
+      }
+    }
     lines.push('--- recent log ---');
     lines.push(($('logBody') ? $('logBody').textContent : '').slice(-2000));
     return lines.join('\n');

@@ -6,6 +6,40 @@ and the project aims to follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-06
+
+### Added
+
+- **The build manifest records why a build came out incomplete.** It already
+  said `verified: false` / `complete: false`, but the reasons only existed in the
+  activity log — once that scrolled away, or the panel was reopened, an
+  incomplete sequence carried no explanation. A `problems` list (capped at 20,
+  one line per failed cut or verification issue) now travels with the sequence,
+  alongside `requestedCuts` and `insertedCount`, and the diagnostics report
+  prints it under the build-manifest line. Older manifests simply lack the key.
+- **CI compiles the Windows diagnostics runner.** `tools/testppro2024` was only
+  ever built inside `release.yml`, so a Go compile error or `go vet` finding was
+  first discovered during a tagged release, on the one artifact that exists
+  solely as a build product. Every push now runs `go vet` and a
+  `GOOS=windows` cross-build.
+
+### Fixed
+
+- **A large reference photo is refused before it is read.** Picking a 40 MP
+  photo base64-encoded the whole file and decoded it into an `<img>` before the
+  400 KB stored-size cap was consulted, blocking the panel and then reporting
+  "not a small image". The file size is checked first (`fs.stat` where the host
+  provides it, with a post-read length guard for hosts that do not) and anything
+  over 12 MB is refused with an explanation, since the photo is shrunk to 128 px
+  regardless.
+
+### Changed
+
+- The panel's diagnostics report prints each recorded build problem under the
+  manifest line, so a copy-paste bug report carries the reason too.
+
+## [3.6.0] - 2026-12-06
+
 ### Fixed
 
 - **Timestamps are ES3-safe.** The host script called `Date#toISOString`,

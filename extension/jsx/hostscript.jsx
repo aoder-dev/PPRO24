@@ -33,7 +33,7 @@
  * ============================================================================
  */
 
-var SPB_VERSION = '3.6.0';
+var SPB_VERSION = '4.0.0';
 var SPB_TPS = 254016000000;   // Premiere's ticks per second
 var SPB_MEDIA = {};           // nodeId -> ProjectItem (live references)
 var SPB_DURATIONS = {};       // nodeId -> media duration in ticks
@@ -3232,6 +3232,24 @@ function spbApiBuildCharacter(args) {
             ' problem(s): ' + verification.issues[0].detail);
     }
 
+    // Why the build did not come out clean. The manifest used to record only
+    // `verified: false` / `complete: false`, so "why?" was answerable only while
+    // the activity log was still on screen — after a panel reload the record
+    // said nothing. Kept short and human-readable; the full lists stay in the
+    // response.
+    var problems = [], pi;
+    for (pi = 0; pi < failures.length && problems.length < 20; pi++) {
+        problems.push('cut #' + failures[pi].index + ': ' + failures[pi].reason);
+    }
+    if (!verification.ok && verification.issues) {
+        for (pi = 0; pi < verification.issues.length && problems.length < 20; pi++) {
+            problems.push(verification.issues[pi].detail);
+        }
+    }
+    if (!verification.ok && !problems.length) {
+        problems.push('post-build verification failed without a detail');
+    }
+
     var manifest = {
         schema: 'character-scenepacks/manifest',
         version: 1,
@@ -3244,10 +3262,14 @@ function spbApiBuildCharacter(args) {
         optionsKey: spbOptionsKey(opts),
         signature: spbSignatureOf(args.cuts || []),
         cutCount: plan.steps.length,
+        requestedCuts: (args.cuts || []).length,
+        insertedCount: inserted,
         durationTicks: sequenceEnd,
         verified: verification.ok,
         audioVerified: opts.audioMode === 'linked' && verification.ok,
-        complete: verification.ok && failures.length === 0 && inserted === plan.steps.length
+        complete: verification.ok && failures.length === 0 && inserted === plan.steps.length,
+        // Empty on a clean build. Older manifests do not have this key at all.
+        problems: problems
     };
     spbWriteManifest(sequence, manifest);
 

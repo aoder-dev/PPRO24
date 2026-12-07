@@ -17,6 +17,24 @@ jobs:
       - run: npm ci
       - run: bash tools/check.sh
 
+      # The Windows diagnostics runner is a release asset built from
+      # tools/testppro2024, but nothing else compiles it: without this step a
+      # Go error is first discovered during a tagged release, on the one artifact
+      # that exists only as a build product. vet + a cross-build, no artifact.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/testppro2024/go.mod
+          cache: false
+
+      - name: Go checks (Windows diagnostics runner)
+        run: |
+          set -euo pipefail
+          cd tools/testppro2024
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o /tmp/testppro2024.exe .
+          test -s /tmp/testppro2024.exe
+          echo "built $(wc -c < /tmp/testppro2024.exe) byte testppro2024.exe"
+
       # Packaging is otherwise only exercised on a tag push, so a broken exclude
       # or a renamed folder would first be discovered during a release.
       - name: Package smoke
